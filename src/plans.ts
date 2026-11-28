@@ -4213,7 +4213,7 @@ export function redriveJobs (schema: string, table: string): string {
 // resolves ON CONFLICT, so which one it keeps is arbitrary; only the counts are the same there.
 export function selectRedriveCandidates (schema: string, table: string): string {
   return `
-    SELECT j.id, gen_random_uuid() AS new_id
+    SELECT j.id, gen_random_uuid() AS new_id, j.source_name, j.source_id, COALESCE($2, j.source_name) AS new_name
     FROM ${schema}.${table} j
     WHERE ${redriveWhere(schema, table)}
       AND EXISTS (SELECT 1 FROM ${schema}.queue q WHERE q.name = COALESCE($2, j.source_name))
@@ -4235,6 +4235,19 @@ export function insertRedrivenJobs (schema: string, table: string): string {
     ORDER BY m.created_on
     ON CONFLICT DO NOTHING
     RETURNING id
+  `
+}
+
+// Moves the dependency rows of the jobs that failed to the jobs that replaced them. Used by the
+// distributed redrive, where it follows insertRedrivenJobs in the same transaction. $1 and $2 are
+// the queue and id of each failed job, $3 and $4 the queue and id of its replacement, in the same order.
+export function repointRedrivenDependencies (schema: string): string {
+  return `
+    UPDATE ${schema}.job_dependency d
+    SET parent_name = r.new_name, parent_id = r.new_id
+    FROM unnest($1::text[], $2::uuid[], $3::text[], $4::uuid[]) AS r (old_name, old_id, new_name, new_id)
+    WHERE d.parent_name = r.old_name
+      AND d.parent_id = r.old_id
   `
 }
 

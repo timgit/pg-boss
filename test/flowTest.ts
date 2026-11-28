@@ -615,7 +615,7 @@ describe('flows', function () {
 
   // A redriven job gets a new id. The dependency rows follow it, so the dependents of a
   // dead-lettered parent wait for the redriven copy.
-  for (const distributed of [false]) {
+  for (const distributed of [false, true]) {
     const suffix = distributed ? ' (distributed)' : ''
 
     async function startWithDeadLetter () {
