@@ -585,10 +585,10 @@ job keeps its ordering weight and stays subject to its group concurrency limits.
 jobs that are not currently being processed (still in the `created`/`retry` state)
 are moved.
 
-Jobs that were part of a flow cannot be recovered with `redrive()`. A dead-lettered
-parent never reaches the `completed` state, so its dependents stay blocked, and the
-re-created job has a new id that the existing dependency rows do not point at. Redriving
-such a job runs it again standalone; the original flow does not resume.
+A dead-lettered flow parent resumes its flow when it is redriven. The dependency rows move to
+the re-created job, which completes the flow like the original would have. Its dependents stay
+blocked until it completes, and a dependent with several parents also waits for the others.
+`getDependents()` lists the dependents under the new id.
 
 `options`:
 
