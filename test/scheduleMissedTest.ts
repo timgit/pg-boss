@@ -1,5 +1,5 @@
 import { expect, vi } from 'vitest'
-import { CronExpression } from 'cron-parser'
+import { CronDate, CronExpression } from 'cron-parser'
 import { delay } from '../src/tools.ts'
 import * as helper from './testHelper.ts'
 import * as plans from '../src/plans.ts'
@@ -184,8 +184,8 @@ describe('schedule missed', function () {
 
   it('reads forwards through the second copy of a repeated hour when prev() cannot read back', function () {
     const tk = makeTk()
-    const missed = (cron: string) =>
-      (tk as any).missedOccurrence(row(cron, 'once', { timezone: 'America/New_York' }), plans.SCHEDULE_KINDS.cron, Date.parse('2026-11-01T04:00:00Z'), Date.parse('2026-11-01T06:45:00Z'))?.toISOString()
+    const missed = (cron: string, from = '2026-11-01T04:00:00Z') =>
+      (tk as any).missedOccurrence(row(cron, 'once', { timezone: 'America/New_York' }), plans.SCHEDULE_KINDS.cron, Date.parse(from), Date.parse('2026-11-01T06:45:00Z'))?.toISOString()
 
     // prev() throws after a time the clocks skipped, and the read goes forwards. Here it throws on
     // every call. 01:30 comes round at 05:30 and at 06:30 UTC on 2026-11-01.
@@ -194,9 +194,56 @@ describe('schedule missed', function () {
     try {
       expect(missed('*/30 0-3 * * *')).toBe('2026-11-01T06:30:00.000Z')
       expect(missed('30 1 * * *')).toBe('2026-11-01T05:30:00.000Z')
+
+      // The second copy alone holds nothing `30 1 * * *` sends at.
+      expect(missed('30 1 * * *', '2026-11-01T06:00:00Z')).toBeUndefined()
     } finally {
       prev.mockRestore()
     }
+  })
+
+  // The missed occurrence read with prev() answering each call from `answers` in turn.
+  function missedWithPrev (cron: string, timezone: string, from: string, until: string, answers: string[]) {
+    const tk = makeTk()
+    const prev = vi.spyOn(CronExpression.prototype, 'prev')
+
+    for (const answer of answers) {
+      prev.mockImplementationOnce(() => new CronDate(Date.parse(answer), timezone))
+    }
+
+    try {
+      return (tk as any).missedOccurrence(row(cron, 'once', { timezone }), plans.SCHEDULE_KINDS.cron, Date.parse(from), Date.parse(until))?.toISOString()
+    } finally {
+      prev.mockRestore()
+    }
+  }
+
+  // cron-parser 5.10.6 answers prev() with the second copy of a repeated hour that an expression
+  // naming one hour runs in once, and the call after it steps past the earlier twin to the day
+  // before. These stub those two answers.
+  it('takes the first copy when prev() answers with the second copy and then skips the first', function () {
+    // 01:30 comes round at 05:30 and at 06:30 UTC in New York on 2026-11-01.
+    expect(missedWithPrev('30 1 * * *', 'America/New_York', '2026-11-01T04:00:00Z', '2026-11-01T06:45:00Z',
+      ['2026-11-01T06:30:00Z', '2026-10-31T05:30:00Z'])).toBe('2026-11-01T05:30:00.000Z')
+
+    // Lord Howe Island shows 01:50 at 14:50 and at 15:20 UTC on 2026-04-04.
+    expect(missedWithPrev('50 1 * * *', 'Australia/Lord_Howe', '2026-04-04T14:00:00Z', '2026-04-04T15:24:30Z',
+      ['2026-04-04T15:20:00Z', '2026-04-03T14:50:00Z'])).toBe('2026-04-04T14:50:00.000Z')
+
+    // Troll shows 02:30 at 00:30 and at 02:30 UTC on 2026-10-25.
+    expect(missedWithPrev('30 2 * * *', 'Antarctica/Troll', '2026-10-24T22:00:00Z', '2026-10-25T02:45:00Z',
+      ['2026-10-25T02:30:00Z', '2026-10-24T00:30:00Z'])).toBe('2026-10-25T00:30:00.000Z')
+  })
+
+  it('reads on past a prev() answer the expression does not send at', function () {
+    // 01:40 EST, in the second copy. `30 1 * * *` does not match it, and nothing in the first copy
+    // from its twin to the end of that copy matches either.
+    expect(missedWithPrev('30 1 * * *', 'America/New_York', '2026-11-01T04:00:00Z', '2026-11-01T06:45:00Z',
+      ['2026-11-01T06:40:00Z', '2026-11-01T05:30:00Z'])).toBe('2026-11-01T05:30:00.000Z')
+
+    // 07:00 EDT on a day with no change of clocks.
+    expect(missedWithPrev('30 1 * * *', 'America/New_York', '2026-06-10T04:00:00Z', '2026-06-10T12:00:00Z',
+      ['2026-06-10T11:00:00Z', '2026-06-10T05:30:00Z'])).toBe('2026-06-10T05:30:00.000Z')
   })
 
   it('reads a recurrence rule backwards over the gap', async function () {
