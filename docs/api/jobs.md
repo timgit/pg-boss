@@ -416,7 +416,7 @@ const flow = await boss.flow([
 const loadJobId = flow.load
 ```
 
-Dependent jobs are created in a `blocked` state and won't be eligible for fetching until all parent jobs have completed. If a parent job fails or is cancelled, the child remains blocked. You can explicitly `cancel` or `fail` the blocked child if needed.
+Dependent jobs are created in a `blocked` state and won't be eligible for fetching until all parent jobs have completed. If a parent job fails or is cancelled, the child remains blocked. You can explicitly `cancel` or `fail` the blocked child if needed. A parent that failed into a dead letter queue resumes its flow when it's [redriven](#redrive-name-options).
 
 When a dependent job uses `startAfter`, both conditions must be met: all dependencies completed and `startAfter` has passed. When its last dependency is resolved, a dependent job's `startAfter` moves up to that moment unless it is already later, so it reads as the time the job could first run, and its wait in [`getQueueStats()`](./queues.md#getqueuestats-name-options) counts from then.
 
@@ -588,7 +588,10 @@ are moved.
 A dead-lettered flow parent resumes its flow when it is redriven. The dependency rows move to
 the re-created job, which completes the flow like the original would have. Its dependents stay
 blocked until it completes, and a dependent with several parents also waits for the others.
-`getDependents()` lists the dependents under the new id.
+`getDependents()` lists the dependents under the new id. The rows move only while the failed job
+is still in its source queue. That queue deletes it once its
+[`deleteAfterSeconds`](./queues.md#createqueue-name-queue) passes, and maintenance then removes its
+dependency rows. A redrive after that leaves the dependents blocked.
 
 `options`:
 
