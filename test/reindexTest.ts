@@ -774,7 +774,7 @@ helper.describePostgresOnly('reindex', { timeout: blockTimeout }, function () {
     const sql = getIndexBloatPlans('pgboss')
 
     expect(sql).toContain('pg_has_role')
-    expect(sql).toContain("n.nspname = 'pgboss'")
+    expect(sql).toContain("n.nspname = E'pgboss'")
     expect(sql).toContain('i.relpages > 128')
     expect(sql).toContain('i.relpages > 4 * GREATEST(ceil((i.reltuples * (w.key_width + 20)) / 8192.0), 1)')
     expect(getIndexBloatPlans('pgboss', { minPages: 4, maxEntriesPerPage: 2 })).toContain('i.relpages > 4')

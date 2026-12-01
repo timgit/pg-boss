@@ -704,6 +704,31 @@ describe('Job Queries', () => {
       expect((jobs[0] as Record<string, unknown>)['data.tenantId']).toBe('acme')
     })
 
+    // The session setting turns a backslash in a plain '' literal into an escape character.
+    // PostgreSQL 19 refuses the setting's off value, and the test skips there.
+    it('keeps a custom column path inside its literal with standard_conforming_strings off', async (context) => {
+      const { rows } = await getBoss().getDb().executeSql('SHOW server_version_num')
+      if (Number(rows[0].server_version_num) >= 190000) context.skip()
+
+      await createTestQueue('test-queue')
+      await sendTestJob('test-queue', { "x\\'y": 'hit' })
+
+      const url = new URL(ctx.connectionString)
+      url.searchParams.set('options', '-c standard_conforming_strings=off')
+
+      const jobs = (await getJobs(url.toString(), ctx.schema, 'test-queue', {
+        limit: L,
+        jobColumns: [
+          { path: "data.x\\'y", name: 'Key' },
+          { path: "data.\\'] as v, (SELECT current_user) as injected --", name: 'Payload' },
+        ],
+      })).rows
+
+      expect(jobs).toHaveLength(1)
+      expect((jobs[0] as Record<string, unknown>)["data.x\\'y"]).toBe('hit')
+      expect(jobs[0]).not.toHaveProperty('injected')
+    })
+
     it('filters jobs by state', async () => {
       await createTestQueue('test-queue')
       await sendTestJob('test-queue', { task: 'created' })

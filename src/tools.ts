@@ -119,6 +119,14 @@ function resolveSchemaName (schema: string): string {
   return isQuoted(schema) ? schema.slice(1, -1) : schema.toLowerCase()
 }
 
+// A SQL string literal for a value that can't be a bind parameter, as in a multi-statement batch.
+// The E'' form doubles backslashes as well as quotes. The literal then reads the same whether
+// standard_conforming_strings is on or off. A plain '' literal with only its quotes doubled ends
+// early when the setting is off and the value holds a backslash before a quote.
+function sqlLiteral (value: string): string {
+  return `E'${value.replaceAll('\\', '\\\\').replaceAll("'", "''")}'`
+}
+
 /**
  * Canonicalizes a configured schema string for the values pg-boss *derives* from it rather than
  * looks up: the notify channel name and the advisory lock key.
@@ -181,5 +189,6 @@ export {
   normalizeSchemaName,
   resolveSchemaName,
   resolveWithinSeconds,
+  sqlLiteral,
   unwrapSQLResult
 }

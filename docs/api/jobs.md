@@ -420,7 +420,7 @@ const flow = await boss.flow([
 const loadJobId = flow.load
 ```
 
-Dependent jobs are created in a `blocked` state. `fetch()` skips them until all their parent jobs have completed. If a parent job fails or is cancelled, the child stays blocked. You can `cancel` or `fail` the blocked child yourself.
+Dependent jobs are created in a `blocked` state. `fetch()` skips them until all their parent jobs have completed. If a parent job fails or is cancelled, the child stays blocked. You can `cancel` or `fail` the blocked child yourself. A parent that failed into a dead letter queue resumes its flow when it's [redriven](#redrive-name-options).
 
 A dependent job with `startAfter` can be fetched only once all its dependencies have completed and `startAfter` has passed. When its last dependency resolves, its `startAfter` moves up to that moment unless it's already later. `startAfter` then reads as the time the job could first run. The job's wait in [`getQueueStats()`](./queues.md#getqueuestats-name-options) counts from that time.
 
@@ -595,10 +595,13 @@ and group concurrency limits stay in effect. Only
 jobs that aren't being processed (still in the `created`/`retry` state)
 are moved.
 
-`redrive()` can't recover jobs that were part of a flow. The dependents of a dead-lettered
-parent stay blocked, because the parent doesn't reach the `completed` state. The
-re-created job also has a new id that the existing dependency rows don't point at. Redriving
-such a job runs it again on its own without resuming the original flow.
+A dead-lettered flow parent resumes its flow when it is redriven. The dependency rows move to
+the re-created job, which completes the flow like the original would have. Its dependents stay
+blocked until it completes, and a dependent with several parents also waits for the others.
+`getDependents()` lists the dependents under the new id. The rows move only while the failed job
+is still in its source queue. That queue deletes it once its
+[`deleteAfterSeconds`](./queues.md#createqueue-name-queue) passes, and maintenance then removes its
+dependency rows. A redrive after that leaves the dependents blocked.
 
 `options`:
 

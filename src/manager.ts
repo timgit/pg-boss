@@ -2585,7 +2585,7 @@ class Manager extends EventEmitter implements types.EventsMixin {
 
     const db = this.assertDb(options)
 
-    const { table, policy } = await this.getQueueCache(name)
+    const { table, policy, notify } = await this.getQueueCache(name)
 
     const fetchOptions = {
       ...options,
@@ -2641,6 +2641,21 @@ class Manager extends EventEmitter implements types.EventsMixin {
         if (rows.length === 0 && attempt < 3 && !options.db) {
           await delay(Math.random() * 50)
           return this.#fetch(name, options, attempt + 1)
+        }
+
+        // Every racing fetch may have given its jobs back. Restoring them sends no NOTIFY.
+        // Ask for another round before the free slot waits out the polling interval. A batch
+        // that kept other jobs asks too, because its given-back jobs wait the same way.
+        if (givenBack.size > 0) {
+          if (this.#notifyEnabled(notify)) {
+            await db.executeSql(plans.notifyQueue(this.config.schema, name))
+          }
+
+          // A caller's transaction has not committed the restore. Skip the local wake.
+          // resumeQueue() notifies after its own statement has committed.
+          if (!options.db) {
+            this.notifyQueue(name)
+          }
         }
       }
     }
@@ -3082,8 +3097,8 @@ class Manager extends EventEmitter implements types.EventsMixin {
     const db = this.assertDb(options)
     const { table } = await this.getQueueCache(name)
 
-    // CockroachDB rejects the single-statement version (a DELETE and an INSERT on one table), so
-    // the same move runs as statements in one transaction. See plans.selectRedriveCandidates.
+    // CockroachDB rejects the single-statement version, which has a DELETE and an INSERT on one
+    // table. The same move runs as statements in one transaction. See plans.selectRedriveCandidates.
     if (this.config.noMultiMutationCte) {
       return this.ensureTransaction(db, async (tx) => {
         const { rows } = await tx.executeSql(plans.selectRedriveCandidates(this.config.schema, table), [name, ...filter, limit])
@@ -3098,7 +3113,11 @@ class Manager extends EventEmitter implements types.EventsMixin {
         const moved = ids.filter((_, i) => created.has(newIds[i]))
         const conflicted = ids.filter((_, i) => !created.has(newIds[i]))
 
-        if (moved.length) await tx.executeSql(plans.deleteJobsByIds(this.config.schema, table).text, [moved.map(() => name), moved])
+        if (moved.length) {
+          const movedNewIds = newIds.filter(id => created.has(id))
+          await tx.executeSql(plans.repointRedrivenDependencies(this.config.schema, table), [moved, filter[0], movedNewIds, name])
+          await tx.executeSql(plans.deleteJobsByIds(this.config.schema, table).text, [moved.map(() => name), moved])
+        }
         if (conflicted.length) await tx.executeSql(plans.failRedriveConflicts(this.config.schema, table), [conflicted, filter[0], name])
 
         return moved.length
