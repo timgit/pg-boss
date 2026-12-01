@@ -218,6 +218,76 @@ describe('findJobs', function () {
     expect((await ctx.boss.findJobs(ctx.schema, { limit: 2 })).map(j => j.id)).toEqual(ids.slice(0, 2))
   })
 
+  it('should find the most recently started completed job before applying the limit', async function () {
+    ctx.boss = await helper.start(ctx.bossConfig)
+
+    const failed = (await ctx.boss.send(ctx.schema, { schedule: 'hourly' }))!
+    const latest = (await ctx.boss.send(ctx.schema, { schedule: 'hourly' }))!
+    const earliest = (await ctx.boss.send(ctx.schema, { schedule: 'hourly' }))!
+    const other = (await ctx.boss.send(ctx.schema, { schedule: 'daily' }))!
+
+    const db = ctx.boss.getDb()
+    const { table } = (await ctx.boss.getQueue(ctx.schema))!
+    for (const [id, time, state] of [
+      [earliest, '2026-01-01T01:00:00Z', 'completed'],
+      [latest, '2026-01-01T02:00:00Z', 'completed'],
+      [failed, '2026-01-01T03:00:00Z', 'failed'],
+      [other, '2026-01-01T04:00:00Z', 'completed']
+    ]) {
+      await db.executeSql(`update ${ctx.schema}.${table} set started_on = $3::timestamptz, state = $4::${ctx.schema}.job_state where name = $1 and id = $2`, [ctx.schema, id, time, state])
+    }
+
+    const matches = await ctx.boss.findJobs(ctx.schema, {
+      data: { schedule: 'hourly' },
+      state: 'completed',
+      orderBy: { field: 'startedOn', direction: 'desc' },
+      limit: 1
+    })
+    expect(matches.map(job => job.id)).toEqual([latest])
+  })
+
+  it('should page through start times with ties, microseconds and unstarted jobs', async function () {
+    ctx.boss = await helper.start(ctx.bossConfig)
+
+    const ids = Array.from({ length: 5 }, (_, i) => `10000000-0000-4000-8000-${String(i).padStart(12, '0')}`)
+    await ctx.boss.insert(ctx.schema, ids.map(id => ({ id })))
+    const db = ctx.boss.getDb()
+    const { table } = (await ctx.boss.getQueue(ctx.schema))!
+    for (const [id, time] of [
+      [ids[0], '2026-01-01T01:00:00.000001Z'],
+      [ids[1], '2026-01-01T01:00:00.000002Z'],
+      [ids[2], '2026-01-01T01:00:00.000002Z']
+    ]) {
+      await db.executeSql(`update ${ctx.schema}.${table} set started_on = $3::timestamptz where name = $1 and id = $2`, [ctx.schema, id, time])
+    }
+
+    for (const [direction, indexes] of [
+      ['asc', [0, 1, 2, 3, 4]],
+      ['desc', [2, 1, 0, 4, 3]]
+    ] as const) {
+      const orderBy = { field: 'startedOn', direction } as const
+      let after: string | undefined
+      for (const expectedIndex of indexes) {
+        const page = await ctx.boss.findJobs(ctx.schema, { orderBy, limit: 1, after })
+        expect(page.map(job => job.id)).toEqual([ids[expectedIndex]])
+        after = page[0].id
+      }
+      expect(await ctx.boss.findJobs(ctx.schema, { orderBy, limit: 1, after })).toEqual([])
+    }
+  })
+
+  it('should page by creation time in descending order', async function () {
+    ctx.boss = await helper.start(ctx.bossConfig)
+
+    const first = (await ctx.boss.send(ctx.schema))!
+    const second = (await ctx.boss.send(ctx.schema))!
+    const third = (await ctx.boss.send(ctx.schema))!
+    const orderBy = { field: 'createdOn', direction: 'desc' } as const
+
+    expect((await ctx.boss.findJobs(ctx.schema, { orderBy, limit: 2 })).map(job => job.id)).toEqual([third, second])
+    expect((await ctx.boss.findJobs(ctx.schema, { orderBy, after: second })).map(job => job.id)).toEqual([first])
+  })
+
   it('should combine all filters together', async function () {
     ctx.boss = await helper.start(ctx.bossConfig)
 

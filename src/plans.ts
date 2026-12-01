@@ -1,5 +1,5 @@
 import assert from 'node:assert'
-import type { IndexBloatOptions, JobMatchStrategy, ManagedIndex, ManagedFunction } from './types.ts'
+import type { FindJobsOrder, IndexBloatOptions, JobMatchStrategy, ManagedIndex, ManagedFunction } from './types.ts'
 import {
   indexKeysRaw,
   indexIncludeRaw,
@@ -5251,17 +5251,28 @@ export function assertMigration (schema: string, version: number) {
   return `SELECT version::int/(version::int-${version}) from ${schema}.version`
 }
 
-// Ordered by created_on, then id: jobs written in one transaction share a created_on, and id keeps
-// their order the same on every page. job_i15 supplies created_on, or job_i17 for queued jobs by key,
-// so only the jobs that share one are sorted. Queued jobs without a key have no index in created_on
-// order (job_i14's state list does not match state < 'active'), so that read sorts the queue's
-// queued jobs on every page. With `after`, a page continues past that job: the caller reads its
-// created_on first with findJobsAnchor and passes it with the id. A literal rather than a subquery,
-// because CockroachDB cannot start a scan at a subquery's value and would read the queue from the
-// start on every page. The created_on bound beside the row comparison is what lets the index scan
-// start there.
-export function findJobs (schema: string, table: string, options: { queued: boolean, byKey: boolean, byData: boolean, byId: boolean, after?: boolean }) {
-  const { queued, byKey, byData, byId, after } = options
+function findJobsOrderColumn (field?: FindJobsOrder['field']): 'created_on' | 'started_on' {
+  return field === 'startedOn' ? 'started_on' : 'created_on'
+}
+
+// The ID makes timestamp ties stable across pages. The default creation-time query can use
+// job_i15, or job_i17 for queued jobs by key. The extra bound on created_on lets CockroachDB
+// start the scan at the cursor. Start-time order sorts jobs with no start time last.
+export function findJobs (schema: string, table: string, options: {
+  queued: boolean
+  byKey: boolean
+  byData: boolean
+  byId: boolean
+  byState: boolean
+  orderBy?: FindJobsOrder
+  cursor?: 'timed' | 'unstarted'
+}) {
+  const { queued, byKey, byData, byId, byState, orderBy, cursor } = options
+  const column = findJobsOrderColumn(orderBy?.field)
+  const started = column === 'started_on'
+  const desc = orderBy?.direction === 'desc'
+  const direction = desc ? 'DESC' : 'ASC'
+  const comparison = desc ? '<' : '>'
 
   let paramIndex = 1
   const whereConditions = []
@@ -5285,11 +5296,21 @@ export function findJobs (schema: string, table: string, options: { queued: bool
     whereConditions.push(`AND state < '${JOB_STATES.active}'`)
   }
 
-  if (after) {
-    const createdOn = `$${++paramIndex}::timestamptz`
+  if (byState) {
+    whereConditions.push(`AND state = $${++paramIndex}::${schema}.job_state`)
+  }
+
+  if (cursor === 'timed') {
+    const timestamp = `$${++paramIndex}::timestamptz`
     const id = `$${++paramIndex}::uuid`
-    whereConditions.push(`AND created_on >= ${createdOn}`)
-    whereConditions.push(`AND (created_on, id) > (${createdOn}, ${id})`)
+    if (started) {
+      whereConditions.push(`AND ((started_on, id) ${comparison} (${timestamp}, ${id}) OR started_on IS NULL)`)
+    } else {
+      whereConditions.push(`AND created_on ${comparison}= ${timestamp}`)
+      whereConditions.push(`AND (created_on, id) ${comparison} (${timestamp}, ${id})`)
+    }
+  } else if (cursor === 'unstarted') {
+    whereConditions.push(`AND started_on IS NULL AND id ${comparison} $${++paramIndex}::uuid`)
   }
 
   return `
@@ -5297,7 +5318,7 @@ export function findJobs (schema: string, table: string, options: { queued: bool
     FROM ${schema}.${table}
     WHERE name = $1
       ${whereConditions.join('\n      ')}
-    ORDER BY created_on, id
+    ORDER BY ${column} ${direction}${started ? ' NULLS LAST' : ''}, id ${direction}
     LIMIT $${++paramIndex}
     `
 }
@@ -5398,10 +5419,10 @@ export function cleanupDependencies (schema: string, table: string, name: string
   return locked(schema, sql, table + 'cleanupDependencies', noAdvisoryLocks)
 }
 
-// The created_on of the job findJobs' `after` names, as UTC ISO text with the microseconds a JS Date
-// drops. No row when that job was deleted. $1 and $2 are the queue and job id.
-export function findJobsAnchor (schema: string, table: string) {
-  return `SELECT ${utcIsoText('created_on')} AS "createdOn" FROM ${schema}.${table} WHERE name = $1 AND id = $2::uuid`
+// Keep the cursor timestamp's microseconds in UTC ISO text. A JS Date would drop them.
+// The query returns no row when the anchor was deleted.
+export function findJobsAnchor (schema: string, table: string, field?: FindJobsOrder['field']) {
+  return `SELECT ${utcIsoText(findJobsOrderColumn(field))} AS "orderedAt" FROM ${schema}.${table} WHERE name = $1 AND id = $2::uuid`
 }
 
 // With `after`, $2 is the last key of the previous page and the limit moves to $3.
