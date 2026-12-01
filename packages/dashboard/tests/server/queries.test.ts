@@ -613,6 +613,27 @@ describe('Job Queries', () => {
       expect((jobs[0] as Record<string, unknown>)['data.tenantId']).toBe('acme')
     })
 
+    // The session setting turns a backslash in a plain '' literal into an escape character.
+    it('keeps a custom column path inside its literal with standard_conforming_strings off', async () => {
+      await createTestQueue('test-queue')
+      await sendTestJob('test-queue', { "x\\'y": 'hit' })
+
+      const url = new URL(ctx.connectionString)
+      url.searchParams.set('options', '-c standard_conforming_strings=off')
+
+      const jobs = (await getJobs(url.toString(), ctx.schema, 'test-queue', {
+        limit: L,
+        jobColumns: [
+          { path: "data.x\\'y", name: 'Key' },
+          { path: "data.\\'] as v, (SELECT current_user) as injected --", name: 'Payload' },
+        ],
+      })).rows
+
+      expect(jobs).toHaveLength(1)
+      expect((jobs[0] as Record<string, unknown>)["data.x\\'y"]).toBe('hit')
+      expect(jobs[0]).not.toHaveProperty('injected')
+    })
+
     it('filters jobs by state', async () => {
       await createTestQueue('test-queue')
       await sendTestJob('test-queue', { task: 'created' })

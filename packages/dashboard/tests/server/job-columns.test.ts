@@ -18,11 +18,13 @@ describe('job columns', () => {
     expect(jobColumnPathToSql('data')).toBe('data')
     expect(jobColumnPathToSql('output')).toBe('output')
     expect(jobColumnPathToSql('data.tenant.id'))
-      .toBe("data #>> ARRAY['tenant','id']")
+      .toBe("data #>> ARRAY[E'tenant',E'id']")
     expect(jobColumnPathToSql('data.tenantId'))
-      .toBe("data #>> ARRAY['tenantId']")
+      .toBe("data #>> ARRAY[E'tenantId']")
     expect(jobColumnPathToSql("data.tenant's.id"))
-      .toBe("data #>> ARRAY['tenant''s','id']")
+      .toBe("data #>> ARRAY[E'tenant''s',E'id']")
+    expect(jobColumnPathToSql("data.a\\'b"))
+      .toBe("data #>> ARRAY[E'a\\\\''b']")
     expect(buildJobColumnProjections([
       { path: 'id', name: 'ID' },
       { path: 'data.name', name: 'Job name' },
@@ -31,10 +33,10 @@ describe('job columns', () => {
       { path: 'data.bad-key', name: 'Quoted' },
       { path: 'groupId', name: 'Group' },
     ])).toEqual([
-      'data #>> ARRAY[\'name\'] as "data.name"',
-      'data #>> ARRAY[\'tenant\',\'id\'] as "data.tenant.id"',
-      'data #>> ARRAY[\'tenantId\'] as "data.tenantId"',
-      'data #>> ARRAY[\'bad-key\'] as "data.bad-key"',
+      'data #>> ARRAY[E\'name\'] as "data.name"',
+      'data #>> ARRAY[E\'tenant\',E\'id\'] as "data.tenant.id"',
+      'data #>> ARRAY[E\'tenantId\'] as "data.tenantId"',
+      'data #>> ARRAY[E\'bad-key\'] as "data.bad-key"',
       'group_id as "groupId"',
     ])
   })

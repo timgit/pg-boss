@@ -210,8 +210,10 @@ function quoteSqlIdentifier (identifier: string): string {
   return `"${identifier.replace(/"/g, '""')}"`
 }
 
+// The E'' form doubles backslashes as well as quotes. The literal then reads the same whether
+// standard_conforming_strings is on or off.
 function quoteSqlString (value: string): string {
-  return `'${value.replace(/'/g, "''")}'`
+  return `E'${value.replaceAll('\\', '\\\\').replaceAll("'", "''")}'`
 }
 
 // Get queues with cached stats, with optional pagination, filtering, and search
