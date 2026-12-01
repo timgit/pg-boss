@@ -4081,8 +4081,8 @@ function redriveWhere (schema: string, table: string): string {
 // is the same value send() falls back to, so a second terminal failure re-enters the DLQ.
 // Job-identity columns (priority, singleton_key, group_id, group_tier) are carried over instead.
 //
-// `blocking` is set when the job that failed still has dependents, so the flow resolver releases
-// them when the redriven job completes. The same redrive moves the dependency rows to the new job.
+// `blocking` is set when the job that failed still has dependents. The same redrive moves the
+// dependency rows to the new job, and the flow resolver releases the dependents when it completes.
 const REDRIVE_INSERT_COLUMNS = `(id, name, data, priority, retry_limit, retry_backoff, retry_delay, retry_delay_max,
        expire_seconds, start_after, created_on, keep_until, deletion_seconds, policy, singleton_key, group_id, group_tier,
        heartbeat_seconds, dead_letter, source_root_id, trace_context, blocking)`
@@ -4208,15 +4208,19 @@ export function redriveJobs (schema: string, table: string): string {
 }
 
 // Distributed redrive (noMultiMutationCte). CockroachDB refuses redriveJobs' DELETE and INSERT on
-// one table in one statement, so the manager runs the steps below in a transaction instead: lock
-// the candidates and give each its new id, re-create them, delete the ones that were re-created,
-// and fail the rest in place. Same predicate, same order, same limit, so the two
-// paths move the same jobs. Both inserts run oldest-first, so on Postgres the older of two
-// colliding jobs is the one kept, on either path. CockroachDB does not honor that ORDER BY when it
-// resolves ON CONFLICT, so which one it keeps is arbitrary; only the counts are the same there.
+// one table in one statement. The manager runs these steps in a transaction instead:
+//   1. lock the candidates and give each its new id
+//   2. re-create them
+//   3. move the dependency rows of the ones that were re-created
+//   4. delete the ones that were re-created
+//   5. fail the rest in place
+// Both paths use the same predicate, order and limit, and move the same jobs. Both inserts run
+// oldest-first. On Postgres the older of two colliding jobs is the one kept, on either path.
+// CockroachDB doesn't honor that ORDER BY when it resolves ON CONFLICT. Which job it keeps is
+// arbitrary there, and only the counts match.
 export function selectRedriveCandidates (schema: string, table: string): string {
   return `
-    SELECT j.id, gen_random_uuid() AS new_id, j.source_name, j.source_id, COALESCE($2, j.source_name) AS new_name
+    SELECT j.id, gen_random_uuid() AS new_id
     FROM ${schema}.${table} j
     WHERE ${redriveWhere(schema, table)}
       AND EXISTS (SELECT 1 FROM ${schema}.queue q WHERE q.name = COALESCE($2, j.source_name))
@@ -4241,16 +4245,18 @@ export function insertRedrivenJobs (schema: string, table: string): string {
   `
 }
 
-// Moves the dependency rows of the jobs that failed to the jobs that replaced them. Used by the
-// distributed redrive, where it follows insertRedrivenJobs in the same transaction. $1 and $2 are
-// the queue and id of each failed job, $3 and $4 the queue and id of its replacement, in the same order.
-export function repointRedrivenDependencies (schema: string): string {
+// Moves the dependency rows of the jobs that failed to the jobs that replaced them. Takes
+// insertRedrivenJobs' parameters, with $1 and $3 cut down to the jobs it created. Runs in the same
+// transaction, before the dead letter rows are deleted. A job with no source_id matches no
+// dependency row.
+export function repointRedrivenDependencies (schema: string, table: string): string {
   return `
     UPDATE ${schema}.job_dependency d
-    SET parent_name = r.new_name, parent_id = r.new_id
-    FROM unnest($1::text[], $2::uuid[], $3::text[], $4::uuid[]) AS r (old_name, old_id, new_name, new_id)
-    WHERE d.parent_name = r.old_name
-      AND d.parent_id = r.old_id
+    SET parent_name = COALESCE($2, m.source_name), parent_id = p.new_id
+    FROM unnest($1::uuid[], $3::uuid[]) AS p (id, new_id)
+      JOIN ${schema}.${table} m ON m.name = $4 AND m.id = p.id
+    WHERE d.parent_name = m.source_name
+      AND d.parent_id = m.source_id
   `
 }
 

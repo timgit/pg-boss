@@ -3097,8 +3097,8 @@ class Manager extends EventEmitter implements types.EventsMixin {
     const db = this.assertDb(options)
     const { table } = await this.getQueueCache(name)
 
-    // CockroachDB rejects the single-statement version (a DELETE and an INSERT on one table), so
-    // the same move runs as statements in one transaction. See plans.selectRedriveCandidates.
+    // CockroachDB rejects the single-statement version, which has a DELETE and an INSERT on one
+    // table. The same move runs as statements in one transaction. See plans.selectRedriveCandidates.
     if (this.config.noMultiMutationCte) {
       return this.ensureTransaction(db, async (tx) => {
         const { rows } = await tx.executeSql(plans.selectRedriveCandidates(this.config.schema, table), [name, ...filter, limit])
@@ -3114,17 +3114,9 @@ class Manager extends EventEmitter implements types.EventsMixin {
         const conflicted = ids.filter((_, i) => !created.has(newIds[i]))
 
         if (moved.length) {
+          const movedNewIds = newIds.filter(id => created.has(id))
+          await tx.executeSql(plans.repointRedrivenDependencies(this.config.schema, table), [moved, filter[0], movedNewIds, name])
           await tx.executeSql(plans.deleteJobsByIds(this.config.schema, table).text, [moved.map(() => name), moved])
-
-          const replaced = rows.filter((_: unknown, i: number) => created.has(newIds[i]) && rows[i].source_id)
-          if (replaced.length) {
-            await tx.executeSql(plans.repointRedrivenDependencies(this.config.schema), [
-              replaced.map((row: { source_name: string }) => row.source_name),
-              replaced.map((row: { source_id: string }) => row.source_id),
-              replaced.map((row: { new_name: string }) => row.new_name),
-              replaced.map((row: { new_id: string }) => row.new_id)
-            ])
-          }
         }
         if (conflicted.length) await tx.executeSql(plans.failRedriveConflicts(this.config.schema, table), [conflicted, filter[0], name])
 
