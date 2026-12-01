@@ -628,6 +628,7 @@ describe('flows', function () {
 
     it(`should release the dependents of a redriven parent when it completes${suffix}`, async function () {
       const deadLetter = await startWithDeadLetter()
+      assertTruthy(ctx.boss)
 
       const flow = await ctx.boss.flow([
         { ref: 'parent', name: ctx.schema },
@@ -662,6 +663,7 @@ describe('flows', function () {
 
     it(`should keep a fan-in child blocked until a redriven parent completes${suffix}`, async function () {
       const deadLetter = await startWithDeadLetter()
+      assertTruthy(ctx.boss)
 
       const flow = await ctx.boss.flow([
         { ref: 'p1', name: ctx.schema, data: { n: 1 } },
@@ -696,6 +698,7 @@ describe('flows', function () {
 
     it(`should follow a parent that fails and is redriven more than once${suffix}`, async function () {
       const deadLetter = await startWithDeadLetter()
+      assertTruthy(ctx.boss)
 
       const flow = await ctx.boss.flow([
         { ref: 'parent', name: ctx.schema },
@@ -726,6 +729,7 @@ describe('flows', function () {
 
     it(`should point the dependents at a parent redriven to another queue${suffix}`, async function () {
       const deadLetter = await startWithDeadLetter()
+      assertTruthy(ctx.boss)
       const other = `${ctx.schema}_other`
       await ctx.boss.createQueue(other)
 
