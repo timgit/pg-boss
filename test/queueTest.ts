@@ -370,6 +370,25 @@ describe('queues', function () {
     await ctx.boss.createQueue(ctx.schema)
   })
 
+  it('createQueue keeps a quote in an option inside the options literal', async function () {
+    ctx.boss = await helper.start({ ...ctx.bossConfig, noDefault: true })
+
+    const breakOut = "'::pg_catalog.char::int::text::jsonb || jsonb_build_object('policy', 'standard') -> 1);"
+    const options = { name: `${breakOut} CREATE TABLE ${ctx.schema}.injected (); --`, note: "Bob's queue" }
+
+    await ctx.boss.createQueue(ctx.schema, options as any)
+
+    expect(await ctx.boss.getQueue(ctx.schema)).toBeTruthy()
+
+    const db = await helper.getDb()
+    try {
+      const { rows } = await db.executeSql(`SELECT to_regclass('${ctx.schema}.injected') IS NOT NULL AS found`)
+      expect(rows[0].found).toBe(false)
+    } finally {
+      await db.close()
+    }
+  })
+
   it('should reject a queue with invalid characters', async function () {
     ctx.boss = await helper.start({ ...ctx.bossConfig, noDefault: true })
     const queue = `*${ctx.bossConfig.schema}`

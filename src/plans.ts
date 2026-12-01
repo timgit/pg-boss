@@ -1289,7 +1289,7 @@ function deleteQueueFunction (schema: string, noPartitioning = false) {
 }
 
 export function createQueue (schema: string, name: string, options: unknown, noAdvisoryLocks?: boolean) {
-  const sql = `SELECT ${schema}.create_queue('${name}', '${JSON.stringify(options)}'::jsonb)`
+  const sql = `SELECT ${schema}.create_queue('${name}', ${serializeJsonParam(options)}::jsonb)`
   return locked(schema, sql, 'create-queue', noAdvisoryLocks)
 }
 
