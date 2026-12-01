@@ -28,7 +28,7 @@ async function rawListener (schema: string) {
 // After the claim statement, marks the group's other job active so the recount gives the claim
 // back, then returns that job to created once the recount has read it. The slot is free again and
 // every attempt gives its job back.
-async function armGiveBack (boss: PgBoss, schema: string, name: string, ids: string[]) {
+async function armGiveBack (boss: PgBoss, schema: string, name: string, ids: string[], maxClaims = 3) {
   const queue = await boss.getQueue(name)
   assertTruthy(queue)
   const countSql = plans.getActiveGroupCounts(schema, queue.table)
@@ -42,7 +42,7 @@ async function armGiveBack (boss: PgBoss, schema: string, name: string, ids: str
     const result = await executeSql.call(db, text, values)
     const claimed = result.rows?.find((row: { id?: string }) => row.id != null && ids.includes(row.id))
 
-    if (claimed?.id && claims < 3 && text !== countSql) {
+    if (claimed?.id && claims < maxClaims && text !== countSql) {
       claims++
       otherId = ids.find(id => id !== claimed.id) ?? null
       assertTruthy(otherId)
@@ -705,6 +705,44 @@ describe('groupConcurrency', function () {
 
     // The slot is free and both jobs are created. The worker must not wait out the 30s poll.
     await helper.until(() => seen.length > 0, 2000)
+  })
+
+  it('should wake a worker when a batch fetch gives back some of its jobs', async function () {
+    const boss = ctx.boss = await helper.start(ctx.bossConfig)
+    const seen: string[] = []
+
+    await boss.work(ctx.schema, {
+      groupConcurrency: 1,
+      pollingIntervalSeconds: 30
+    }, async ([job]) => {
+      seen.push(job.id)
+    })
+
+    await helper.until(() => boss.getWipData().some(worker => worker.name === ctx.schema && worker.lastFetchedOn != null))
+
+    // Sent first, so the batch of two takes it and one of the raced group's jobs.
+    const other = await boss.send(ctx.schema, {}, { group: { id: 'tenant-456' } })
+    const raced = { id: 'tenant-123' }
+    const job1 = await boss.send(ctx.schema, {}, { group: raced })
+    const job2 = await boss.send(ctx.schema, {}, { group: raced })
+    assertTruthy(job1)
+    assertTruthy(job2)
+    assertTruthy(other)
+
+    // One claim only. The wake reaches the worker before restore() runs, and its fetch must not
+    // be given back too.
+    const race = await armGiveBack(boss, ctx.schema, ctx.schema, [job1, job2], 1)
+
+    try {
+      // The raced group's job is given back and the other group's job is kept.
+      const jobs = await boss.fetch(ctx.schema, { groupConcurrency: 1, batchSize: 2 })
+      expect(jobs.map(job => job.id)).toEqual([other])
+    } finally {
+      race.restore()
+    }
+
+    // The raced group's slot is free. The worker must not wait out the 30s poll.
+    await helper.until(() => seen.some(id => id === job1 || id === job2), 2000)
   })
 
   it.skipIf(helper.isPglite || helper.isCockroachDb || helper.isYugabyteDb)('should emit a NOTIFY when a fetch gives every claimed job back', async function () {

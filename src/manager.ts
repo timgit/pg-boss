@@ -2644,8 +2644,9 @@ class Manager extends EventEmitter implements types.EventsMixin {
         }
 
         // Every racing fetch may have given its jobs back. Restoring them sends no NOTIFY.
-        // Ask for another round before the free slot waits out the polling interval.
-        if (rows.length === 0) {
+        // Ask for another round before the free slot waits out the polling interval. A batch
+        // that kept other jobs asks too, because its given-back jobs wait the same way.
+        if (givenBack.size > 0) {
           if (this.#notifyEnabled(notify)) {
             await db.executeSql(plans.notifyQueue(this.config.schema, name))
           }
