@@ -32,7 +32,8 @@ export const events: types.Events = Object.freeze({
   wip: 'wip',
   stopped: 'stopped',
   bam: 'bam',
-  flow: 'flow'
+  flow: 'flow',
+  listening: 'listening'
 })
 
 export function getConstructionPlans (schema?: string, options?: types.ConstructionPlanOptions) {
@@ -840,6 +841,7 @@ export type {
   JobStates,
   Events,
   JobWithMetadata,
+  ListeningEvent,
   ListOptions,
   MaintenanceOptions,
   ManagedIndex,
