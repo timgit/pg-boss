@@ -2186,13 +2186,12 @@ function createIndexQueueStatsRetention (schema: string): string {
   return `CREATE INDEX queue_stats_i2 ON ${schema}.queue_stats (captured_on, id)`
 }
 
-// Idempotently create the daily partitions for today and tomorrow (UTC). Both the day suffix and
-// the range bounds are derived in SQL from the UTC calendar date, and the bounds are emitted as
-// explicit `+00` timestamptz literals. This keeps partitioning correct regardless of the database
-// session TimeZone (a bare date literal like '2026-06-25' would otherwise be cast to timestamptz in
-// the session TZ, so rows written near UTC midnight could fall outside every existing partition).
-// Computing the date in SQL (rather than interpolating new Date()) also keeps emitted DDL, including
-// the v35 migration and exported create plans, deterministic and apply-time accurate.
+// Creates the daily partitions for today and tomorrow (UTC) when they're missing. SQL derives the day
+// suffix and the range bounds from the UTC calendar date, and writes the bounds as explicit `+00`
+// timestamptz literals. Partitioning then holds in any session TimeZone. A bare date literal such as
+// '2026-06-25' would be cast in the session's zone, and rows written near UTC midnight could fall
+// outside every partition. The date is read in SQL when the statement runs. The emitted DDL is then
+// the same on every call, including in the v35 migration and the exported create plans.
 // A missing partition takes the parent lock that CREATE TABLE ... PARTITION OF requires.
 // IF NOT EXISTS then sees any partition committed while the supervisor waited for that lock.
 export function ensureQueueStatsPartitions (schema: string): string {
