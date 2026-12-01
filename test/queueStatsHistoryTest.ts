@@ -4,6 +4,7 @@ import { randomUUID } from 'node:crypto'
 import pg from 'pg'
 import { ctx } from './hooks.ts'
 import { delay } from '../src/tools.ts'
+import { TestClock } from '../src/clock.ts'
 import * as plans from '../src/plans.ts'
 import * as migrationStore from '../src/migrationStore.ts'
 
@@ -463,6 +464,34 @@ describe('queueStatsHistory', function () {
     )
     await db.close()
     expect(rows.length).toBe(1)
+  })
+
+  it.skipIf(helper.isPglite || helper.isCockroachDb || helper.isYugabyteDb)('provisions the next daily partition with a competing supervisor', async function () {
+    const clock = new TestClock('2030-01-01T23:59:00Z')
+    ctx.boss = await helper.start({ ...ctx.bossConfig, clock, persistQueueStats: true })
+    await ctx.boss.supervise()
+    await clock.setTime('2030-01-02T00:00:00Z')
+
+    const first = new pg.Client({ connectionString: helper.getConnectionString() })
+    await first.connect()
+    try {
+      await first.query(plans.enableClockOverride())
+      await first.query('BEGIN')
+      await first.query(plans.ensureQueueStatsPartitions(ctx.schema))
+      // The new partition stays invisible to the second supervisor until the first commits.
+      const second = Promise.allSettled([ctx.boss.supervise()])
+      await helper.until(async () => {
+        const result = await first.query('SELECT 1 FROM pg_locks WHERE NOT granted AND pg_backend_pid() = ANY(pg_blocking_pids(pid))')
+        return result.rows.length > 0
+      })
+      await first.query('COMMIT')
+      const [result] = await second
+      if (result.status === 'rejected') throw result.reason
+      const { rows } = await first.query(`SELECT tableoid::regclass::text AS partition FROM ${ctx.schema}.queue_stats WHERE name = $1`, [ctx.schema])
+      expect(rows).toContainEqual({ partition: `${ctx.schema}.queue_stats_20300102` })
+    } finally {
+      await first.end()
+    }
   })
 
   helper.itPostgresOnly('should drop old partitions during maintenance', async function () {

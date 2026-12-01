@@ -2193,6 +2193,8 @@ function createIndexQueueStatsRetention (schema: string): string {
 // the session TZ, so rows written near UTC midnight could fall outside every existing partition).
 // Computing the date in SQL (rather than interpolating new Date()) also keeps emitted DDL, including
 // the v35 migration and exported create plans, deterministic and apply-time accurate.
+// A missing partition takes the parent lock that CREATE TABLE ... PARTITION OF requires.
+// IF NOT EXISTS then sees any partition committed while the supervisor waited for that lock.
 export function ensureQueueStatsPartitions (schema: string): string {
   return `
     DO $$
@@ -2209,8 +2211,9 @@ export function ensureQueueStatsPartitions (schema: string): string {
           JOIN pg_namespace n ON n.oid = c.relnamespace
           WHERE n.nspname = '${resolveSchemaName(schema)}' AND c.relname = part_name
         ) THEN
+          LOCK TABLE ONLY ${schema}.queue_stats IN ACCESS EXCLUSIVE MODE;
           EXECUTE format(
-            'CREATE TABLE ${schema}.%I PARTITION OF ${schema}.queue_stats FOR VALUES FROM (%L) TO (%L)',
+            'CREATE TABLE IF NOT EXISTS ${schema}.%I PARTITION OF ${schema}.queue_stats FOR VALUES FROM (%L) TO (%L)',
             part_name,
             to_char(d, 'YYYY-MM-DD') || ' 00:00:00+00',
             to_char(d + 1, 'YYYY-MM-DD') || ' 00:00:00+00'
