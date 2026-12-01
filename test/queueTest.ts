@@ -391,8 +391,13 @@ describe('queues', function () {
 
   // The session setting turns a backslash in a plain '' literal into an escape character. The schema
   // installs on a connection with the default setting first, because the install itself needs it on.
-  it.skipIf(helper.isPglite || helper.isCockroachDb || helper.isYugabyteDb)('inlined literals keep backslashes and quotes with standard_conforming_strings off', async function () {
+  // PostgreSQL 19 refuses the setting's off value, and the test skips there.
+  it.skipIf(helper.isPglite || helper.isCockroachDb || helper.isYugabyteDb)('inlined literals keep backslashes and quotes with standard_conforming_strings off', async function (context) {
     ctx.boss = await helper.start({ ...ctx.bossConfig, noDefault: true })
+
+    const { rows } = await ctx.boss.getDb().executeSql('SHOW server_version_num')
+    if (Number(rows[0].server_version_num) >= 190000) context.skip()
+
     const off = await helper.start({ ...ctx.bossConfig, noDefault: true, options: '-c standard_conforming_strings=off' } as any)
 
     try {

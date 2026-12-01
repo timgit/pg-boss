@@ -614,7 +614,11 @@ describe('Job Queries', () => {
     })
 
     // The session setting turns a backslash in a plain '' literal into an escape character.
-    it('keeps a custom column path inside its literal with standard_conforming_strings off', async () => {
+    // PostgreSQL 19 refuses the setting's off value, and the test skips there.
+    it('keeps a custom column path inside its literal with standard_conforming_strings off', async (context) => {
+      const { rows } = await getBoss().getDb().executeSql('SHOW server_version_num')
+      if (Number(rows[0].server_version_num) >= 190000) context.skip()
+
       await createTestQueue('test-queue')
       await sendTestJob('test-queue', { "x\\'y": 'hit' })
 
