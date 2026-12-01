@@ -684,7 +684,7 @@ describe('bam', function () {
       const _db = await helper.getDb()
       const failingDb = Object.create(_db)
       failingDb.executeSql = async (text: string, values?: unknown[]) => {
-        if (/SET status = 'pending'/i.test(text)) {
+        if (/SET status = E'pending'/i.test(text)) {
           throw new Error('connection terminated while releasing the claim')
         }
         return _db.executeSql(text, values)

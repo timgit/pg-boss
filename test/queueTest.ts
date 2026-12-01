@@ -389,6 +389,28 @@ describe('queues', function () {
     }
   })
 
+  // The session setting turns a backslash in a plain '' literal into an escape character. The schema
+  // installs on a connection with the default setting first, because the install itself needs it on.
+  it.skipIf(helper.isPglite || helper.isCockroachDb || helper.isYugabyteDb)('inlined literals keep backslashes and quotes with standard_conforming_strings off', async function () {
+    ctx.boss = await helper.start({ ...ctx.bossConfig, noDefault: true })
+    const off = await helper.start({ ...ctx.bossConfig, noDefault: true, options: '-c standard_conforming_strings=off' } as any)
+
+    try {
+      const value = "a\\'b\\\\c'd"
+
+      await off.createQueue(ctx.schema, { note: value } as any)
+
+      const ids = await off.flow([
+        { ref: 'parent', name: ctx.schema, data: { value } },
+        { ref: 'child', name: ctx.schema, data: { value }, dependsOn: ['parent'] }
+      ])
+
+      expect((await off.getJobById(ctx.schema, ids.child))?.data).toEqual({ value })
+    } finally {
+      await off.stop({ graceful: false })
+    }
+  })
+
   it('should reject a queue with invalid characters', async function () {
     ctx.boss = await helper.start({ ...ctx.bossConfig, noDefault: true })
     const queue = `*${ctx.bossConfig.schema}`

@@ -10,7 +10,7 @@ import {
 } from './drifter.ts'
 import type { ExpectedColumns, ExpectedConstraints } from './drifter.ts'
 import schemaManifest from './schema.json' with { type: 'json' }
-import { normalizeSchemaName, resolveSchemaName } from './tools.ts'
+import { normalizeSchemaName, resolveSchemaName, sqlLiteral } from './tools.ts'
 
 export interface SqlQuery {
   text: string
@@ -28,7 +28,6 @@ export const PG_ERROR = {
 export const DEFAULT_SCHEMA = 'pgboss'
 export const MIGRATE_RACE_MESSAGE = 'division by zero'
 export const CREATE_RACE_MESSAGE = 'already exists'
-export const SINGLE_QUOTE_REGEX = /'/g
 const FIFTEEN_MINUTES = 60 * 15
 const FORTEEN_DAYS = 60 * 60 * 24 * 14
 const SEVEN_DAYS = 60 * 60 * 24 * 7
@@ -335,7 +334,7 @@ export function getClockFunctionSource (schema: string) {
     SELECT p.prosrc AS source
     FROM pg_proc p
     JOIN pg_namespace n ON n.oid = p.pronamespace
-    WHERE n.nspname = '${resolveSchemaName(schema).replace(SINGLE_QUOTE_REGEX, "''")}'
+    WHERE n.nspname = ${sqlLiteral(resolveSchemaName(schema))}
       AND p.proname = 'job_now'
   `
 }
@@ -1289,7 +1288,7 @@ function deleteQueueFunction (schema: string, noPartitioning = false) {
 }
 
 export function createQueue (schema: string, name: string, options: unknown, noAdvisoryLocks?: boolean) {
-  const sql = `SELECT ${schema}.create_queue('${name}', ${serializeJsonParam(options)}::jsonb)`
+  const sql = `SELECT ${schema}.create_queue(${sqlLiteral(name)}, ${serializeJsonParam(options)}::jsonb)`
   return locked(schema, sql, 'create-queue', noAdvisoryLocks)
 }
 
@@ -2208,7 +2207,7 @@ export function ensureQueueStatsPartitions (schema: string): string {
         IF NOT EXISTS (
           SELECT 1 FROM pg_class c
           JOIN pg_namespace n ON n.oid = c.relnamespace
-          WHERE n.nspname = '${resolveSchemaName(schema)}' AND c.relname = part_name
+          WHERE n.nspname = ${sqlLiteral(resolveSchemaName(schema))} AND c.relname = part_name
         ) THEN
           LOCK TABLE ONLY ${schema}.queue_stats IN ACCESS EXCLUSIVE MODE;
           EXECUTE format(
@@ -2239,7 +2238,7 @@ export function dropOldQueueStatsPartitions (schema: string, days: number): stri
         JOIN pg_class p ON p.oid = i.inhparent
         JOIN pg_class c ON c.oid = i.inhrelid
         JOIN pg_namespace n ON n.oid = p.relnamespace
-        WHERE n.nspname = '${resolveSchemaName(schema)}' AND p.relname = 'queue_stats'
+        WHERE n.nspname = ${sqlLiteral(resolveSchemaName(schema))} AND p.relname = 'queue_stats'
       LOOP
         suffix := substring(r.relname FROM 'queue_stats_(.*)$');
         IF suffix ~ '^[0-9]{8}$' THEN
@@ -2270,8 +2269,8 @@ function utcIsoText (column: string) {
 // utcIsoText, since the next batch can run on another connection.
 export function deleteOldQueueStats (schema: string, days: number, options: { after?: string, batchSize?: number } = {}): string {
   const { after, batchSize = DELETION_BATCH_SIZE } = options
-  const [capturedOn, id] = (after ?? '').replace(SINGLE_QUOTE_REGEX, "''").split('|')
-  const cursor = after ? `AND (captured_on, id) > ('${capturedOn}'::timestamptz, '${id}'::uuid)` : ''
+  const [capturedOn, id = ''] = (after ?? '').split('|')
+  const cursor = after ? `AND (captured_on, id) > (${sqlLiteral(capturedOn)}::timestamptz, ${sqlLiteral(id)}::uuid)` : ''
 
   return `
     WITH batch AS (
@@ -2580,12 +2579,12 @@ export function versionTableExists (schema: string) {
 // mis-spelled the quoting that their data is next door, rather than silently installing a second,
 // empty schema beside the populated one.
 export function getSchemaCaseVariants (schema: string): string {
-  const resolved = resolveSchemaName(schema).replace(SINGLE_QUOTE_REGEX, "''")
+  const resolved = sqlLiteral(resolveSchemaName(schema))
   return `
     SELECT n.nspname as name
     FROM pg_namespace n
     JOIN pg_class c ON c.relnamespace = n.oid AND c.relname = 'version' AND c.relkind IN ('r', 'p')
-    WHERE lower(n.nspname) = lower('${resolved}') AND n.nspname <> '${resolved}'
+    WHERE lower(n.nspname) = lower(${resolved}) AND n.nspname <> ${resolved}
     ORDER BY n.nspname
   `
 }
@@ -4361,8 +4360,8 @@ function walkBatchBound (column: string, keys: string, batchSize: number, backen
 // transaction. The result row is told apart from the advisory lock's by "walkCursor".
 function deleteJobsBatch (schema: string, table: string, name: string, predicate: string, options: WalkBatchOptions & { retainedBefore?: number }): string {
   const { after, batchSize = DELETION_BATCH_SIZE, retainedBefore, backend } = options
-  const queue = `'${name.replace(SINGLE_QUOTE_REGEX, "''")}'`
-  const cursor = after ? `AND id > '${after.replace(SINGLE_QUOTE_REGEX, "''")}'::uuid` : ''
+  const queue = sqlLiteral(name)
+  const cursor = after ? `AND id > ${sqlLiteral(after)}::uuid` : ''
   const range = `name = ${queue} ${cursor}
         AND ${walkBatchBound('id', `SELECT id FROM ${schema}.${table} WHERE name = ${queue} ${cursor}`, batchSize, backend)}`
   const held = `${RETAINED_STATES} AND completed_on <= (SELECT retained_on FROM ${schema}.queue WHERE name = ${queue})`
@@ -5211,13 +5210,12 @@ export function refreshQueueStats (schema: string, table: string, name: string, 
 
 // Serialize a string array for embedding directly in SQL as PostgreSQL array literal
 export function serializeArrayParam (values: string[]): string {
-  const escaped = values.map(v => `'${v.replace(SINGLE_QUOTE_REGEX, "''")}'`)
-  return `ARRAY[${escaped.join(',')}]::text[]`
+  return `ARRAY[${values.map(sqlLiteral).join(',')}]::text[]`
 }
 
 // Serialize a JSON-serializable value for embedding directly in SQL as a quoted literal
 export function serializeJsonParam (value: unknown): string {
-  return `'${JSON.stringify(value).replace(SINGLE_QUOTE_REGEX, "''")}'`
+  return sqlLiteral(JSON.stringify(value))
 }
 
 export function transaction (query: string | string[]): string {
@@ -5400,10 +5398,10 @@ export const DEPENDENCY_CLEANUP_BATCH_SIZE = 10000
 // whether or not anything is orphaned.
 export function cleanupDependencies (schema: string, table: string, name: string, side: 'child' | 'parent', options: WalkBatchOptions & { noAdvisoryLocks?: boolean } = {}): string {
   const { after, batchSize = DEPENDENCY_CLEANUP_BATCH_SIZE, noAdvisoryLocks, backend } = options
-  const queue = `'${name.replace(SINGLE_QUOTE_REGEX, "''")}'`
-  const cursor = after ? `AND ${side}_id > '${after.replace(SINGLE_QUOTE_REGEX, "''")}'::uuid` : ''
+  const queue = sqlLiteral(name)
+  const cursor = after ? `AND ${side}_id > ${sqlLiteral(after)}::uuid` : ''
 
-  const jobCursor = after ? `AND j.id > '${after.replace(SINGLE_QUOTE_REGEX, "''")}'::uuid` : ''
+  const jobCursor = after ? `AND j.id > ${sqlLiteral(after)}::uuid` : ''
   const edge = `COALESCE((SELECT id FROM edge), '${MAX_UUID}'::uuid)`
 
   const sql = `
@@ -5554,7 +5552,7 @@ export function getNextBamCommand (schema: string, { useLiveness = false, pendin
       AND l.granted
       AND l.mode = 'ShareUpdateExclusiveLock'
       AND l.database = (SELECT oid FROM pg_database WHERE datname = current_database())
-      AND l.relation = to_regclass(quote_ident('${resolveSchemaName(schema)}') || '.' || quote_ident(${tableCol}))
+      AND l.relation = to_regclass(quote_ident(${sqlLiteral(resolveSchemaName(schema))}) || '.' || quote_ident(${tableCol}))
   )`
   const stale = (startedCol: string, tableCol: string) => `(
     ${startedCol} < ${schema}.job_now() - interval '${BAM_LIVENESS_GRACE_SECONDS} seconds'
@@ -5636,7 +5634,7 @@ export function bamHealProbe (schema: string, command: string): string | null {
     FROM pg_class c
     JOIN pg_index i ON i.indexrelid = c.oid
     JOIN pg_namespace n ON n.oid = c.relnamespace
-    WHERE n.nspname = '${resolveSchemaName(schema).replace(SINGLE_QUOTE_REGEX, "''")}' AND c.relname = '${match[1].replace(SINGLE_QUOTE_REGEX, "''")}'
+    WHERE n.nspname = ${sqlLiteral(resolveSchemaName(schema))} AND c.relname = ${sqlLiteral(match[1])}
   `
 }
 
@@ -5651,7 +5649,7 @@ export function releaseBamCommand (schema: string, id: string, priorStatus: stri
   // SQL rather than round-tripping a JS Date), so it carries its offset and full precision back.
   const startedOn = priorStartedOn == null
     ? 'NULL'
-    : `'${priorStartedOn.replace(SINGLE_QUOTE_REGEX, "''")}'::timestamptz`
+    : `${sqlLiteral(priorStartedOn)}::timestamptz`
 
   // Compare-and-swap on the claim this runner actually took, not on the id alone. The timeout-only
   // claim has no SKIP LOCKED, so two overlapping claims can both return the
@@ -5661,10 +5659,10 @@ export function releaseBamCommand (schema: string, id: string, priorStatus: stri
   // a no-op unless the claim is still ours.
   return `
     UPDATE ${schema}.bam
-    SET status = '${priorStatus.replace(SINGLE_QUOTE_REGEX, "''")}', started_on = ${startedOn}
+    SET status = ${sqlLiteral(priorStatus)}, started_on = ${startedOn}
     WHERE id = '${id}'
       AND status = 'in_progress'
-      AND started_on = '${claimedStartedOn.replace(SINGLE_QUOTE_REGEX, "''")}'::timestamptz
+      AND started_on = ${sqlLiteral(claimedStartedOn)}::timestamptz
   `
 }
 
@@ -5712,10 +5710,9 @@ export function cancelBamCommand (id: string) {
 }
 
 export function setBamFailed (schema: string, id: string, error: string) {
-  const escapedError = error.replace(/'/g, "''")
   return `
     UPDATE ${schema}.bam
-    SET status = 'failed', error = '${escapedError}', completed_on = ${schema}.job_now()
+    SET status = 'failed', error = ${sqlLiteral(error)}, completed_on = ${schema}.job_now()
     WHERE id = '${id}'
   `
 }
@@ -6091,7 +6088,7 @@ export function getBloatedIndexes (schema: string, tables?: string[], options?: 
     JOIN pg_class t ON t.oid = x.indrelid
     JOIN pg_namespace n ON n.oid = i.relnamespace
     ${INDEX_WIDTH_JOIN}
-    WHERE n.nspname = '${resolveSchemaName(schema).replace(SINGLE_QUOTE_REGEX, "''")}'
+    WHERE n.nspname = ${sqlLiteral(resolveSchemaName(schema))}
       AND i.relkind = 'i'
       AND x.indisvalid
       AND ${jobTableScope(schema, tables)}
@@ -6119,7 +6116,7 @@ export function getJobIndexes (schema: string, tables?: string[]): string {
     JOIN pg_index x ON x.indexrelid = i.oid
     JOIN pg_class t ON t.oid = x.indrelid
     JOIN pg_namespace n ON n.oid = i.relnamespace
-    WHERE n.nspname = '${resolveSchemaName(schema).replace(SINGLE_QUOTE_REGEX, "''")}'
+    WHERE n.nspname = ${sqlLiteral(resolveSchemaName(schema))}
       AND i.relkind = 'i'
       AND x.indisvalid
       AND ${jobTableScope(schema, tables)}
@@ -6159,7 +6156,7 @@ export function getReindexLeftovers (schema: string, tables?: string[], noIndexP
     JOIN pg_index x ON x.indexrelid = i.oid
     JOIN pg_class t ON t.oid = x.indrelid
     JOIN pg_namespace n ON n.oid = i.relnamespace
-    WHERE n.nspname = '${resolveSchemaName(schema).replace(SINGLE_QUOTE_REGEX, "''")}'
+    WHERE n.nspname = ${sqlLiteral(resolveSchemaName(schema))}
       AND i.relkind = 'i'
       AND NOT x.indisvalid
       AND i.relname ~ '_ccnew[0-9]*$'
@@ -6337,7 +6334,7 @@ export function getJobTableGarbage (schema: string, tables?: string[]): string {
     FROM pg_catalog.pg_class t
     JOIN pg_catalog.pg_namespace n ON n.oid = t.relnamespace
     JOIN pg_catalog.pg_stat_user_tables s ON s.relid = t.oid
-    WHERE n.nspname = '${resolveSchemaName(schema).replace(SINGLE_QUOTE_REGEX, "''")}'
+    WHERE n.nspname = ${sqlLiteral(resolveSchemaName(schema))}
       AND t.relkind = 'r'
       AND ${jobTableScope(schema, tables)}
   `

@@ -153,8 +153,8 @@ describe('quoted schema names', function () {
     it('compares against the resolved name in catalog lookups', function () {
       const sql = plans.create('"My-Schema"', 37, { createSchema: true })
 
-      expect(sql).toContain("nspname = 'My-Schema'")
-      expect(sql).not.toContain('nspname = \'"My-Schema"\'')
+      expect(sql).toContain("nspname = E'My-Schema'")
+      expect(sql).not.toContain('nspname = E\'"My-Schema"\'')
     })
 
     it('derives the same advisory lock for redundantly quoted names', function () {
@@ -168,9 +168,9 @@ describe('quoted schema names', function () {
     it('probes for case variants using the resolved name', function () {
       // The catalog holds the folded name, so the comparison has to be against that, not the
       // configured spelling - and the configured spelling itself must be excluded from the match.
-      expect(plans.getSchemaCaseVariants('MySchema')).toContain("lower(n.nspname) = lower('myschema')")
-      expect(plans.getSchemaCaseVariants('MySchema')).toContain("n.nspname <> 'myschema'")
-      expect(plans.getSchemaCaseVariants('"MySchema"')).toContain("n.nspname <> 'MySchema'")
+      expect(plans.getSchemaCaseVariants('MySchema')).toContain("lower(n.nspname) = lower(E'myschema')")
+      expect(plans.getSchemaCaseVariants('MySchema')).toContain("n.nspname <> E'myschema'")
+      expect(plans.getSchemaCaseVariants('"MySchema"')).toContain("n.nspname <> E'MySchema'")
     })
 
     it('derives the channel and lock from the name exactly as configured', function () {
