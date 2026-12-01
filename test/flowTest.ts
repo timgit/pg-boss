@@ -612,4 +612,145 @@ describe('flows', function () {
     expect(fetched2.length).toBe(1)
     expect(fetched2[0].id).toBe(childId)
   })
+
+  // A redriven job gets a new id. The dependency rows follow it, so the dependents of a
+  // dead-lettered parent wait for the redriven copy.
+  for (const distributed of [false, true]) {
+    const suffix = distributed ? ' (distributed)' : ''
+
+    async function startWithDeadLetter () {
+      ctx.boss = await helper.start({ ...ctx.bossConfig, noDefault: true, __test__distributed: distributed })
+      const deadLetter = `${ctx.schema}_dlq`
+      await ctx.boss.createQueue(deadLetter)
+      await ctx.boss.createQueue(ctx.schema, { deadLetter, retryLimit: 0 })
+      return deadLetter
+    }
+
+    it(`should release the dependents of a redriven parent when it completes${suffix}`, async function () {
+      const deadLetter = await startWithDeadLetter()
+      assertTruthy(ctx.boss)
+
+      const flow = await ctx.boss.flow([
+        { ref: 'parent', name: ctx.schema },
+        { ref: 'child', name: ctx.schema, dependsOn: ['parent'] }
+      ])
+
+      const [failed] = await ctx.boss.fetch(ctx.schema)
+      expect(failed.id).toBe(flow.parent)
+      await ctx.boss.fail(ctx.schema, failed.id)
+
+      expect(await ctx.boss.redrive(deadLetter)).toBe(1)
+
+      const [redriven] = await ctx.boss.fetch(ctx.schema)
+      expect(redriven.id).not.toBe(flow.parent)
+      expect(await ctx.boss.getDependencies(ctx.schema, flow.child)).toEqual([{ name: ctx.schema, id: redriven.id }])
+      expect(await ctx.boss.getDependents(ctx.schema, redriven.id)).toEqual([{ name: ctx.schema, id: flow.child }])
+      expect(await ctx.boss.getDependents(ctx.schema, flow.parent)).toEqual([])
+
+      const redrivenJob = await ctx.boss.getJobById(ctx.schema, redriven.id)
+      assertTruthy(redrivenJob)
+      expect(redrivenJob.blocking).toBe(true)
+
+      await ctx.boss.resolveFlow()
+      expect(await ctx.boss.fetch(ctx.schema)).toEqual([])
+
+      await ctx.boss.complete(ctx.schema, redriven.id)
+      await ctx.boss.resolveFlow()
+
+      const [child] = await ctx.boss.fetch(ctx.schema)
+      expect(child.id).toBe(flow.child)
+    })
+
+    it(`should keep a fan-in child blocked until a redriven parent completes${suffix}`, async function () {
+      const deadLetter = await startWithDeadLetter()
+      assertTruthy(ctx.boss)
+
+      const flow = await ctx.boss.flow([
+        { ref: 'p1', name: ctx.schema, data: { n: 1 } },
+        { ref: 'p2', name: ctx.schema, data: { n: 2 } },
+        { ref: 'child', name: ctx.schema, dependsOn: ['p1', 'p2'] }
+      ])
+
+      const parents = await ctx.boss.fetch(ctx.schema, { batchSize: 2 })
+      expect(parents.length).toBe(2)
+
+      await ctx.boss.fail(ctx.schema, flow.p1)
+      await ctx.boss.complete(ctx.schema, flow.p2)
+      await ctx.boss.resolveFlow()
+
+      const waiting = await ctx.boss.getJobById(ctx.schema, flow.child)
+      assertTruthy(waiting)
+      expect(waiting.blocked).toBe(true)
+      expect(waiting.pendingDependencies).toBe(1)
+
+      expect(await ctx.boss.redrive(deadLetter)).toBe(1)
+      const [redriven] = await ctx.boss.fetch(ctx.schema)
+      expect(redriven.data).toEqual({ n: 1 })
+
+      await ctx.boss.complete(ctx.schema, redriven.id)
+      await ctx.boss.resolveFlow()
+
+      const released = await ctx.boss.getJobById(ctx.schema, flow.child)
+      assertTruthy(released)
+      expect(released.blocked).toBe(false)
+      expect(released.pendingDependencies).toBe(0)
+    })
+
+    it(`should follow a parent that fails and is redriven more than once${suffix}`, async function () {
+      const deadLetter = await startWithDeadLetter()
+      assertTruthy(ctx.boss)
+
+      const flow = await ctx.boss.flow([
+        { ref: 'parent', name: ctx.schema },
+        { ref: 'child', name: ctx.schema, dependsOn: ['parent'] }
+      ])
+
+      let failedId = flow.parent
+
+      for (let attempt = 0; attempt < 2; attempt++) {
+        const [job] = await ctx.boss.fetch(ctx.schema)
+        expect(job.id).toBe(failedId)
+        await ctx.boss.fail(ctx.schema, job.id)
+        expect(await ctx.boss.redrive(deadLetter)).toBe(1)
+
+        const [dependency] = await ctx.boss.getDependencies(ctx.schema, flow.child)
+        expect(dependency.id).not.toBe(failedId)
+        failedId = dependency.id
+      }
+
+      const [last] = await ctx.boss.fetch(ctx.schema)
+      expect(last.id).toBe(failedId)
+      await ctx.boss.complete(ctx.schema, last.id)
+      await ctx.boss.resolveFlow()
+
+      const [child] = await ctx.boss.fetch(ctx.schema)
+      expect(child.id).toBe(flow.child)
+    })
+
+    it(`should point the dependents at a parent redriven to another queue${suffix}`, async function () {
+      const deadLetter = await startWithDeadLetter()
+      assertTruthy(ctx.boss)
+      const other = `${ctx.schema}_other`
+      await ctx.boss.createQueue(other)
+
+      const flow = await ctx.boss.flow([
+        { ref: 'parent', name: ctx.schema },
+        { ref: 'child', name: ctx.schema, dependsOn: ['parent'] }
+      ])
+
+      const [job] = await ctx.boss.fetch(ctx.schema)
+      await ctx.boss.fail(ctx.schema, job.id)
+
+      expect(await ctx.boss.redrive(deadLetter, { destination: other })).toBe(1)
+
+      const [moved] = await ctx.boss.fetch(other)
+      expect(await ctx.boss.getDependencies(ctx.schema, flow.child)).toEqual([{ name: other, id: moved.id }])
+
+      await ctx.boss.complete(other, moved.id)
+      await ctx.boss.resolveFlow()
+
+      const [child] = await ctx.boss.fetch(ctx.schema)
+      expect(child.id).toBe(flow.child)
+    })
+  }
 })

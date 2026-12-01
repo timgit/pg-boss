@@ -4080,16 +4080,20 @@ function redriveWhere (schema: string, table: string): string {
 // from the original send() are not preserved, since the DLQ copy never stored them. `dead_letter`
 // is the same value send() falls back to, so a second terminal failure re-enters the DLQ.
 // Job-identity columns (priority, singleton_key, group_id, group_tier) are carried over instead.
+//
+// `blocking` is set when the job that failed still has dependents, so the flow resolver releases
+// them when the redriven job completes. The same redrive moves the dependency rows to the new job.
 const REDRIVE_INSERT_COLUMNS = `(id, name, data, priority, retry_limit, retry_backoff, retry_delay, retry_delay_max,
        expire_seconds, start_after, created_on, keep_until, deletion_seconds, policy, singleton_key, group_id, group_tier,
-       heartbeat_seconds, dead_letter, source_root_id, trace_context)`
+       heartbeat_seconds, dead_letter, source_root_id, trace_context, blocking)`
 
 function redriveInsertValues (schema: string, newId: string, destination: string): string {
   return `${newId}, COALESCE(${destination}, m.source_name), m.data, m.priority, q.retry_limit, q.retry_backoff,
       q.retry_delay, q.retry_delay_max, q.expire_seconds, ${schema}.job_now(), ${schema}.job_now(),
       ${schema}.job_now() + q.retention_seconds * interval '1s', q.deletion_seconds, q.policy,
       m.singleton_key, m.group_id, m.group_tier, q.heartbeat_seconds, q.dead_letter,
-      COALESCE(m.source_root_id, m.source_id), m.trace_context`
+      COALESCE(m.source_root_id, m.source_id), m.trace_context,
+      EXISTS (SELECT 1 FROM ${schema}.job_dependency d WHERE d.parent_name = m.source_name AND d.parent_id = m.source_id)`
 }
 
 // What a job that could not be re-created becomes: failed, in place, in the dead letter queue, with
@@ -4177,6 +4181,18 @@ export function redriveJobs (schema: string, table: string): string {
       DELETE FROM ${schema}.${table}
       WHERE name = $1 AND id IN (SELECT id FROM settled WHERE inserted)
     ),
+    repointed AS (
+      UPDATE ${schema}.job_dependency d
+      SET parent_name = r.new_name, parent_id = r.new_id
+      FROM (
+        SELECT c.new_id, COALESCE($2, m.source_name) AS new_name, m.source_name, m.source_id
+        FROM candidates c
+          JOIN ins i ON i.id = c.new_id
+          JOIN ${schema}.${table} m ON m.name = $1 AND m.id = c.id
+      ) r
+      WHERE d.parent_name = r.source_name
+        AND d.parent_id = r.source_id
+    ),
     conflicted AS (
       UPDATE ${schema}.${table} j
       SET ${redriveConflictSet(schema)}
@@ -4200,7 +4216,7 @@ export function redriveJobs (schema: string, table: string): string {
 // resolves ON CONFLICT, so which one it keeps is arbitrary; only the counts are the same there.
 export function selectRedriveCandidates (schema: string, table: string): string {
   return `
-    SELECT j.id, gen_random_uuid() AS new_id
+    SELECT j.id, gen_random_uuid() AS new_id, j.source_name, j.source_id, COALESCE($2, j.source_name) AS new_name
     FROM ${schema}.${table} j
     WHERE ${redriveWhere(schema, table)}
       AND EXISTS (SELECT 1 FROM ${schema}.queue q WHERE q.name = COALESCE($2, j.source_name))
@@ -4222,6 +4238,19 @@ export function insertRedrivenJobs (schema: string, table: string): string {
     ORDER BY m.created_on
     ON CONFLICT DO NOTHING
     RETURNING id
+  `
+}
+
+// Moves the dependency rows of the jobs that failed to the jobs that replaced them. Used by the
+// distributed redrive, where it follows insertRedrivenJobs in the same transaction. $1 and $2 are
+// the queue and id of each failed job, $3 and $4 the queue and id of its replacement, in the same order.
+export function repointRedrivenDependencies (schema: string): string {
+  return `
+    UPDATE ${schema}.job_dependency d
+    SET parent_name = r.new_name, parent_id = r.new_id
+    FROM unnest($1::text[], $2::uuid[], $3::text[], $4::uuid[]) AS r (old_name, old_id, new_name, new_id)
+    WHERE d.parent_name = r.old_name
+      AND d.parent_id = r.old_id
   `
 }
 

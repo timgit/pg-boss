@@ -3112,7 +3112,19 @@ class Manager extends EventEmitter implements types.EventsMixin {
         const moved = ids.filter((_, i) => created.has(newIds[i]))
         const conflicted = ids.filter((_, i) => !created.has(newIds[i]))
 
-        if (moved.length) await tx.executeSql(plans.deleteJobsByIds(this.config.schema, table).text, [moved.map(() => name), moved])
+        if (moved.length) {
+          await tx.executeSql(plans.deleteJobsByIds(this.config.schema, table).text, [moved.map(() => name), moved])
+
+          const replaced = rows.filter((_: unknown, i: number) => created.has(newIds[i]) && rows[i].source_id)
+          if (replaced.length) {
+            await tx.executeSql(plans.repointRedrivenDependencies(this.config.schema), [
+              replaced.map((row: { source_name: string }) => row.source_name),
+              replaced.map((row: { source_id: string }) => row.source_id),
+              replaced.map((row: { new_name: string }) => row.new_name),
+              replaced.map((row: { new_id: string }) => row.new_id)
+            ])
+          }
+        }
         if (conflicted.length) await tx.executeSql(plans.failRedriveConflicts(this.config.schema, table), [conflicted, filter[0], name])
 
         return moved.length
