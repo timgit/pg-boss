@@ -8,23 +8,6 @@ import * as plans from '../src/plans.ts'
 import type { PgBoss } from '../src/index.ts'
 import type { FetchOptions } from '../src/types.ts'
 
-async function rawListener (schema: string) {
-  const config = helper.getConfig()
-  const client = new pg.Client({
-    host: config.host,
-    port: config.port,
-    database: config.database,
-    user: config.user,
-    password: config.password
-  })
-  await client.connect()
-  const received: string[] = []
-  client.on('notification', msg => { if (msg.payload) received.push(msg.payload) })
-  const { rows } = await client.query(`SELECT ${plans.notifyChannelSql(schema)} AS channel`)
-  await client.query(`LISTEN "${rows[0].channel}"`)
-  return { received, close: () => client.end() }
-}
-
 // After the claim statement, marks the group's other job active so the recount gives the claim
 // back, then returns that job to created once the recount has read it. The slot is free again and
 // every attempt gives its job back.
@@ -749,7 +732,7 @@ describe('groupConcurrency', function () {
     const boss = ctx.boss = await helper.start({ ...ctx.bossConfig, noDefault: true })
     await boss.createQueue(ctx.schema, { notify: true })
 
-    const listener = await rawListener(ctx.schema)
+    const listener = await helper.rawListener(ctx.schema)
 
     try {
       const group = { id: 'tenant-123' }

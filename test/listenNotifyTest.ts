@@ -2,30 +2,8 @@ import { describe, it, expect } from 'vitest'
 import pg from 'pg'
 import * as helper from './testHelper.ts'
 import { ctx } from './hooks.ts'
-import * as plans from '../src/plans.ts'
 import { delay } from '../src/tools.ts'
 import { PgBoss, TestClock } from '../src/index.ts'
-
-// Opens a raw pg connection LISTENing on this schema's pg-boss channel and collects
-// payloads. Returns the collected array plus a close function. Used to assert the
-// producer's NOTIFY emission directly, without timing-dependent worker assertions.
-async function rawListener (schema: string) {
-  const config = helper.getConfig()
-  const client = new pg.Client({
-    host: config.host,
-    port: config.port,
-    database: config.database,
-    user: config.user,
-    password: config.password
-  })
-  await client.connect()
-  const received: string[] = []
-  client.on('notification', msg => { if (msg.payload) received.push(msg.payload) })
-  // Resolve the channel literal from the same SQL expression the producer uses.
-  const { rows } = await client.query(`SELECT ${plans.notifyChannelSql(schema)} AS channel`)
-  await client.query(`LISTEN "${rows[0].channel}"`)
-  return { received, close: () => client.end() }
-}
 
 helper.describeListenNotify('listen/notify', function () {
   helper.itPglite('emits a NOTIFY carrying the queue name for an immediate job on a notify-enabled queue', async function () {
@@ -33,7 +11,7 @@ helper.describeListenNotify('listen/notify', function () {
     const queue = ctx.schema
     await ctx.boss.createQueue(queue, { notify: true })
 
-    const listener = await rawListener(ctx.schema)
+    const listener = await helper.rawListener(ctx.schema)
 
     try {
       await ctx.boss.send(queue)
@@ -51,7 +29,7 @@ helper.describeListenNotify('listen/notify', function () {
     await ctx.boss.createQueue(queue, { notify: true })
     await ctx.boss.schedule(queue, '* * * * *')
 
-    const listener = await rawListener(ctx.schema)
+    const listener = await helper.rawListener(ctx.schema)
 
     try {
       // The pass at 12:01:20 sends the 12:01 occurrence.
@@ -68,7 +46,7 @@ helper.describeListenNotify('listen/notify', function () {
     const queue = ctx.schema
     await ctx.boss.createQueue(queue, { notify: true })
 
-    const listener = await rawListener(ctx.schema)
+    const listener = await helper.rawListener(ctx.schema)
 
     try {
       await ctx.boss.send(queue, {}, { startAfter: 60 })
@@ -84,7 +62,7 @@ helper.describeListenNotify('listen/notify', function () {
     const queue = ctx.schema
     await ctx.boss.createQueue(queue, { notify: false })
 
-    const listener = await rawListener(ctx.schema)
+    const listener = await helper.rawListener(ctx.schema)
 
     try {
       await ctx.boss.send(queue)
@@ -101,7 +79,7 @@ helper.describeListenNotify('listen/notify', function () {
     await ctx.boss.createQueue(queue, { notify: false })
     await ctx.boss.updateQueue(queue, { notify: true })
 
-    const listener = await rawListener(ctx.schema)
+    const listener = await helper.rawListener(ctx.schema)
 
     try {
       await ctx.boss.send(queue)
@@ -117,7 +95,7 @@ helper.describeListenNotify('listen/notify', function () {
     const queue = ctx.schema
     await ctx.boss.createQueue(queue, { notify: true })
 
-    const listener = await rawListener(ctx.schema)
+    const listener = await helper.rawListener(ctx.schema)
 
     try {
       // Two immediate jobs + one future job: exactly one NOTIFY should fire (single-fire),
@@ -380,7 +358,7 @@ helper.describeListenNotify('listen/notify update', function () {
     // future-dated => no NOTIFY at send time
     const id = await ctx.boss.send(queue, {}, { startAfter: 60 })
 
-    const listener = await rawListener(ctx.schema)
+    const listener = await helper.rawListener(ctx.schema)
 
     try {
       await ctx.boss.update(queue, { v: 2 }, { id: id!, startAfter: new Date(Date.now() - 1000).toISOString() })
@@ -398,7 +376,7 @@ helper.describeListenNotify('listen/notify update', function () {
 
     const id = await ctx.boss.send(queue, {}, { startAfter: 60 })
 
-    const listener = await rawListener(ctx.schema)
+    const listener = await helper.rawListener(ctx.schema)
 
     try {
       // edits only the payload; start_after stays in the future
@@ -417,7 +395,7 @@ helper.describeListenNotify('listen/notify update', function () {
 
     const id = await ctx.boss.send(queue, {}, { startAfter: 60 })
 
-    const listener = await rawListener(ctx.schema)
+    const listener = await helper.rawListener(ctx.schema)
 
     try {
       await ctx.boss.update(queue, { v: 2 }, { id: id!, startAfter: new Date(Date.now() - 1000).toISOString() })
