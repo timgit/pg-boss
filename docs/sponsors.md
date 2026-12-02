@@ -32,5 +32,4 @@ behind it.
 
 - [TruckSmarter](https://trucksmarter.com/)
 - [Stacker News](https://stacker.news/)
-- [bhaugeea](https://github.com/bhaugeea)
 - [Prosper Health](https://www.prosperhealth.io/)
