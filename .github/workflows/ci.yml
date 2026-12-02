@@ -12,6 +12,9 @@ on:
 
 name: CI
 
+permissions:
+  contents: read
+
 jobs:
   # Runs the full suite against Postgres in two modes via one matrix:
   #   - standard:    npm run cover (with coverage, uploaded to Coveralls as the only flag)

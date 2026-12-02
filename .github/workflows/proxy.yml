@@ -16,6 +16,9 @@ on:
 
 name: Proxy CI
 
+permissions:
+  contents: read
+
 jobs:
   test:
     runs-on: ubuntu-latest
