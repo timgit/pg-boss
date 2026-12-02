@@ -179,7 +179,7 @@ class Contractor {
     // The bam table only exists from schema v27; ignore its absence on very old schemas.
     let bamCommands: string[] = []
     try {
-      const bamResult = await this.db.executeSql(plans.getIncompleteBamCommands(schema))
+      const bamResult = await this.db.executeSql(plans.getIncompleteBamCommands(schema, migrationStore.getBamVersions(this.migrations)))
       bamCommands = bamResult.rows.map((r: { command: string }) => r.command)
     } catch {
       bamCommands = []

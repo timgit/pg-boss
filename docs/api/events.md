@@ -156,7 +156,7 @@ boss.on('listening', ({ attempts }) => {
 
 ## `bam`
 
-Emitted when a boss async migration (BAM) command changes status. BAM commands are database operations that run asynchronously after schema migrations, such as index builds.
+Emitted when a boss async migration (BAM) command changes status. BAM commands are database operations that run asynchronously after schema migrations, such as index builds and data migrations.
 
 ```js
 boss.on('bam', event => {
@@ -170,10 +170,11 @@ The event payload contains:
 {
   id: '550e8400-e29b-41d4-a716-446655440000',
   name: 'create-index',
-  status: 'completed',  // 'in_progress', 'completed', or 'failed'
+  status: 'completed',  // 'in_progress', 'completed', 'failed' or 'rejected'
   queue: 'my-queue',    // queue name if applicable
   table: 'j1a2b3c4...', // target table name
-  error: undefined      // error message if status is 'failed'
+  error: undefined,     // error message if status is 'failed' or 'rejected'
+  commandSha256: undefined // SHA-256 of the command's text if status is 'rejected'
 }
 ```
 

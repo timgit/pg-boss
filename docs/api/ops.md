@@ -260,7 +260,9 @@ Limits come from the cgroup the process is charged to (v1 or v2, with a private 
 
 Returns a summary of boss async migration (BAM) commands grouped by status.
 
-BAM commands are database operations that run asynchronously after schema migrations, such as index builds, so an upgrade does not wait for them. Once the worker finds a command, it runs the pending ones back to back rather than one per `bamIntervalSeconds`. Commands from one migration on one table run in order, and each waits until the one before it has completed, so a failed command holds the ones after it until a retry succeeds. This function provides a high-level overview of their progress.
+BAM commands are database operations that run asynchronously after schema migrations, such as index builds and data migrations. An upgrade does not wait for them. Once the worker finds a command, it runs the pending ones back to back rather than one per `bamIntervalSeconds`. Commands from one migration on one table run in order, and each waits until the one before it has completed, so a failed command holds the ones after it until a retry succeeds. This function provides a high-level overview of their progress.
+
+The worker runs a command only when it matches the command that a migration of the installed release enqueued under the same name, version and table. A command that doesn't match isn't run. Its row is marked `rejected`, and the row holds the commands after it as a failed one does. The instance emits an `error` event whose message names the command by its SHA-256 and length. The error also carries the first 2,000 characters of the command as `command`, its hash as `commandSha256`, and `commandTruncated`. The event is the record of a rejection that a role with write access to the `bam` table can't change. A command from a schema version newer than the installed release stays pending for an instance of that release. A command from a migration older than every migration the release carries stays as it is and isn't run. When that command builds an index, [`detectSchemaDrift()`](#detectschemadrift) reports the index as missing.
 
 ```js
 const status = await boss.getBamStatus()
@@ -276,7 +278,7 @@ Array of objects with the following properties:
 
 | Property | Type | Description |
 | --- | --- | --- |
-| `status` | string | One of: `pending`, `in_progress`, `completed`, `failed` |
+| `status` | string | One of: `pending`, `in_progress`, `completed`, `failed`, `rejected` |
 | `count` | number | Number of BAM entries with this status |
 | `lastCreatedOn` | Date | Most recent creation timestamp for this status |
 
@@ -314,7 +316,7 @@ Array of objects with the following properties:
 | `id` | string | Unique identifier for the BAM entry |
 | `name` | string | Name of the migration command |
 | `version` | number | Schema version that created this command |
-| `status` | string | One of: `pending`, `in_progress`, `completed`, `failed` |
+| `status` | string | One of: `pending`, `in_progress`, `completed`, `failed`, `rejected` |
 | `queue` | string | Queue name (if applicable) |
 | `table` | string | Target table name |
 | `command` | string | SQL command to execute |
@@ -379,7 +381,7 @@ An object with the following properties:
 | `ok` | boolean | `true` when nothing differs across tables, indexes, functions, columns, defaults, types, constraints, or enum |
 | `missingTables` | array | Expected managed tables with no matching catalog table |
 | `missing` | array | Expected indexes with no matching catalog entry (excludes any a BAM row is still building) |
-| `building` | array | Expected indexes still being built by a pending/in&#95;progress/failed BAM row, so not yet drift |
+| `building` | array | Expected indexes that a pending, in&#95;progress or failed BAM row is still building. They don't count as drift. A rejected row, or one from a migration the release no longer carries, doesn't count as building |
 | `invalid` | array | Present indexes marked `INVALID` by an interrupted `CREATE INDEX CONCURRENTLY` (each has a `building` flag) |
 | `extraIndexes` | array | **Warning, not drift** (does not affect `ok`). Standalone (non-constraint-backing) indexes present on a managed table that aren't expected, either a stale pg-boss index or one you added. Each has `name`, `table` |
 | `mismatched` | array | Present indexes whose key columns/order or predicate differ from the expected definition |

@@ -667,6 +667,8 @@ export interface ConstructorOptions extends DatabaseOptions, SchedulingOptions, 
   __test__delay_bam_ms?: number;
   /** @internal */
   __test__delay_bam_claim_ms?: number;
+  /** @internal Runs bam rows that no migration enqueued, for tests that queue their own commands. */
+  __test__run_any_bam_command?: boolean;
   /** @internal */
   __test__delay_flow_ms?: number;
   /** @internal */
@@ -1752,7 +1754,7 @@ export interface BamEntry {
   id: string
   name: string
   version: number
-  status: 'pending' | 'in_progress' | 'completed' | 'failed'
+  status: 'pending' | 'in_progress' | 'completed' | 'failed' | 'rejected'
   queue?: string
   table: string
   command: string
@@ -1922,6 +1924,8 @@ export interface BamEvent {
   queue?: string
   table: string
   error?: string
+  /** SHA-256 of a rejected command's text, in hex. Set only when `status` is `rejected`. */
+  commandSha256?: string
 }
 
 export interface ListeningEvent {

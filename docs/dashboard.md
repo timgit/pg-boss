@@ -50,7 +50,7 @@ Schedules registered with `boss.schedule()`, showing the target queue, optional 
 
 ### Migrations
 
-Status of background async migrations (BAM), the schema changes such as concurrent index builds that pg-boss runs outside the install transaction. Shows pending, in-progress, completed and failed counts, and for each command its version, target table, timestamps and the SQL that was (or will be) executed, including any error message.
+Status of background async migrations (BAM), the commands such as concurrent index builds and data migrations that pg-boss runs outside the install transaction. Shows pending, in-progress, completed and failed counts, and for each command its version, target table, timestamps and the SQL that was (or will be) executed, including any error message.
 
 ![Migrations page](./images/dashboard-migrations.png)
 

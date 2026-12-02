@@ -33,7 +33,7 @@ Every command reads its connection from the same sources (see [Connection Config
 
 ### `migrate`
 
-Brings the schema up to the latest version, running any pending migrations in order. If pg-boss is not yet installed, it creates the schema first (equivalent to `create`). If the schema is already current, it reports that and does nothing. Async index builds (normally run by the background worker) are inlined as `CREATE INDEX CONCURRENTLY` statements and fanned out across every partitioned queue table, so a migration run needs no live worker. They run after the migration commits, so if one fails, `migrate` exits with an error that lists the builds left to run by hand. Pass `--dry-run` to print the SQL without executing it. It is rendered from the database's actual current version.
+Brings the schema up to the latest version, running any pending migrations in order. If pg-boss is not yet installed, it creates the schema first (equivalent to `create`). If the schema is already current, it reports that and does nothing. The commands a migration leaves for the background worker, such as `CREATE INDEX CONCURRENTLY` builds, are inlined and fanned out across every partitioned queue table. A migration run needs no live worker. They run after the migration commits. If one fails, `migrate` exits with an error that lists the commands left to run by hand. Pass `--dry-run` to print the SQL without executing it. It is rendered from the database's actual current version.
 
 ```bash
 pg-boss migrate --connection-string postgres://localhost/myapp
@@ -138,7 +138,7 @@ Prints SQL to stdout without touching the database, which is useful for review, 
 | Subcommand | Output |
 |------------|--------|
 | `create` (alias `construct`) | SQL to install the schema at the latest version |
-| `migrate` (default) | SQL to migrate from version 0 to the latest, with async index builds inlined |
+| `migrate` (default) | SQL to migrate from version 0 to the latest, with async commands inlined |
 | `rollback` | SQL to roll back one version from the latest |
 | `uninstall` | SQL to remove every pg-boss object, for a schema pg-boss shares with other objects |
 

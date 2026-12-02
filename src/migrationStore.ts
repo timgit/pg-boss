@@ -42,6 +42,50 @@ function formatJobTable (command: string, table: string) {
     .replace(/\bjob_i(\d+)/g, `${table}_i$1`)
 }
 
+// A table job_table_run_async() fans a command out to: job_common, or a partition named 'j' and the
+// hex sha224 of its queue name (see create_queue). job_table_format() quotes it with %I. Neither shape
+// needs quoting, which lets formatJobTable() render it the same way.
+function isJobTable (table: string) {
+  return table === 'job_common' || /^j[0-9a-f]{56}$/.test(table)
+}
+
+// Whether a bam row's command is one that migration `version` enqueues under `name` for `table`.
+// BAM runs a row only when it is, because a role that can write to the bam table must not choose the
+// SQL that an instance runs with its own privileges. The text is rebuilt the way each enqueue path
+// wrote it: verbatim for a command pinned with `table`, and through job_table_format() otherwise.
+function isMigrationBamCommand (migrations: types.Migration[], row: { version: number, name: string, table: string, command: string }) {
+  const migration = migrations.find(m => m.version === row.version)
+
+  return (migration?.async ?? []).some(asyncMigration => {
+    if (typeof asyncMigration === 'string') {
+      const legacy = asyncMigration.replace(/\$VERSION\$/g, String(row.version))
+      const nameMatch = legacy.match(/job_table_run_async\(\s*'([^']+)'/)
+      const bodyMatch = legacy.match(/\$\$([\s\S]*?)\$\$/)
+      const tableMatch = legacy.match(/\$\$\s*,\s*'([^']+)'/)
+
+      if (nameMatch?.[1] !== row.name || !bodyMatch) return false
+      if (tableMatch ? row.table !== tableMatch[1] : !isJobTable(row.table)) return false
+
+      return formatJobTable(bodyMatch[1], row.table) === row.command
+    }
+
+    if (asyncMigration.name !== row.name) return false
+
+    if (asyncMigration.table) {
+      return row.table === asyncMigration.table && asyncMigration.command === row.command
+    }
+
+    return isJobTable(row.table) && formatJobTable(asyncMigration.command, row.table) === row.command
+  })
+}
+
+// The oldest and newest schema versions a migration list carries. BAM claims, and doctor counts as
+// building, only rows from these versions, because only their commands can be checked.
+function getBamVersions (migrations: types.Migration[]): plans.BamVersions {
+  const versions = migrations.map(m => m.version)
+  return { min: Math.min(...versions), max: Math.max(...versions) }
+}
+
 // Derives the direct index DDL that a job_table_run_async() command would eventually run
 // via BAM, one statement per target table, each prefixed with a provenance comment. The
 // CONCURRENTLY keyword is preserved (these are emitted after COMMIT), and IF NOT EXISTS is
@@ -2445,4 +2489,6 @@ export {
   getAll,
   getAllForConfig,
   getMinVersion,
+  isMigrationBamCommand,
+  getBamVersions,
 }
