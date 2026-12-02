@@ -49,9 +49,10 @@ export async function loader ({ context }: Route.LoaderArgs) {
       if (row.status === 'pending') acc.pending += row.count
       else if (row.status === 'in_progress') acc.inProgress += row.count
       else if (row.status === 'failed') acc.failed += row.count
+      else if (row.status === 'rejected') acc.rejected += row.count
       return acc
     },
-    { pending: 0, inProgress: 0, failed: 0 }
+    { pending: 0, inProgress: 0, failed: 0, rejected: 0 }
   )
 
   return {
@@ -208,22 +209,23 @@ export default function Overview ({ loaderData }: Route.ComponentProps) {
 function MigrationsBanner ({
   migrations,
 }: {
-  migrations: { pending: number; inProgress: number; failed: number }
+  migrations: { pending: number; inProgress: number; failed: number; rejected: number }
 }) {
-  const { pending, inProgress, failed } = migrations
-  // Nothing in flight or failed — keep the overview uncluttered. The dedicated
-  // Migrations page is always reachable from the sidebar.
-  if (pending === 0 && inProgress === 0 && failed === 0) return null
+  const { pending, inProgress, failed, rejected } = migrations
+  // The banner shows only while a command is in flight, failed or rejected. The Migrations page is
+  // always reachable from the sidebar.
+  if (pending === 0 && inProgress === 0 && failed === 0 && rejected === 0) return null
 
   const parts: string[] = []
   if (pending > 0) parts.push(`${pending.toLocaleString()} pending`)
   if (inProgress > 0) parts.push(`${inProgress.toLocaleString()} in progress`)
   if (failed > 0) parts.push(`${failed.toLocaleString()} failed`)
+  if (rejected > 0) parts.push(`${rejected.toLocaleString()} rejected`)
 
   return (
     <DbLink to="/migrations" className="block mb-4">
       <Card className="flex items-center gap-3 px-4 py-3 hover:bg-[var(--surface-hover)]">
-        <Badge variant={failed > 0 ? 'error' : 'warning'} size="sm" dot>
+        <Badge variant={failed > 0 || rejected > 0 ? 'error' : 'warning'} size="sm" dot>
           Async migrations
         </Badge>
         <span className="text-sm text-[var(--text-secondary)]">{parts.join(' · ')}</span>

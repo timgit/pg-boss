@@ -98,7 +98,7 @@ export interface QueueStatsPoint {
 export type QueueStatsAggregate = 'max' | 'min' | 'avg'
 
 // Background async migration (BAM) status. Mirrors src/types.ts in the pg-boss core.
-export type BamStatus = 'pending' | 'in_progress' | 'completed' | 'failed'
+export type BamStatus = 'pending' | 'in_progress' | 'completed' | 'failed' | 'rejected'
 
 export interface BamEntryResult {
   id: string;

@@ -33,13 +33,14 @@ import { dbContext } from '~/lib/db-context'
 
 const PAGE_SIZE = 50
 
-// Accent for the four summary tiles. pending/in_progress get attention colors
+// Accent for the summary tiles. pending/in_progress get attention colors
 // since those are the actionable (incomplete) states.
 const STATUS_ACCENT: Record<BamStatus, 'neutral' | 'primary' | 'success' | 'warning' | 'error'> = {
   pending: 'warning',
   in_progress: 'primary',
   completed: 'success',
   failed: 'error',
+  rejected: 'error',
 }
 
 export async function loader ({ request, context }: Route.LoaderArgs) {
@@ -113,7 +114,7 @@ export default function Migrations ({ loaderData }: Route.ComponentProps) {
         subtitle="Background async migrations (BAM) — schema changes such as concurrent index builds that run outside the install transaction"
       />
 
-      <div className="grid grid-cols-2 gap-4 lg:grid-cols-4">
+      <div className="grid grid-cols-2 gap-4 lg:grid-cols-5">
         {BAM_STATUSES.map((status) => (
           <StatCard
             key={status}
@@ -230,6 +231,7 @@ function countByStatus (summary: BamStatusSummary[]): Record<BamStatus, number> 
     in_progress: 0,
     completed: 0,
     failed: 0,
+    rejected: 0,
   }
   for (const row of summary) {
     if (row.status in counts) counts[row.status] += row.count
