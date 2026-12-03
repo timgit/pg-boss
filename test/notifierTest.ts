@@ -1,12 +1,14 @@
 import { describe, it, expect } from 'vitest'
 import Notifier from '../src/notifier.ts'
-import type { IDatabase } from '../src/types.ts'
+import { TestClock } from '../src/clock.ts'
+import type { IDatabase, ListenHandle } from '../src/types.ts'
 
 // Unit-level coverage of the Notifier lifecycle and degradation paths. A fake
 // db/manager lets us drive the listen-failure and close-failure branches that a
 // live connection won't reliably produce.
 
-const config = { schema: 'pgboss' } as any
+// A clock nothing ticks, so a failed listener's retry timer never fires unless a test asks.
+const config = { schema: 'pgboss', clock: new TestClock() } as any
 const fakeManager = { instanceId: 'instance-1', notifyQueue () {}, forceFetchLnWorkers () {} } as any
 
 function fakeDb (over: Partial<IDatabase>): IDatabase {
@@ -58,7 +60,7 @@ describe('notifier', function () {
       },
       ...over
     })
-    const persisting = { schema: 'pgboss', persistWarnings: true }
+    const persisting = { schema: 'pgboss', persistWarnings: true, clock: new TestClock() }
 
     const failing = new Notifier(recording({ listen: async () => { throw new Error('listen failed') } }), fakeManager, persisting as any)
     failing.on('warning', () => {})
@@ -90,7 +92,7 @@ describe('notifier', function () {
       },
       listen: async () => { throw new Error('listen failed') }
     })
-    const notifier = new Notifier(db, fakeManager, { schema: 'pgboss', persistWarnings: true } as any)
+    const notifier = new Notifier(db, fakeManager, { schema: 'pgboss', persistWarnings: true, clock: new TestClock() } as any)
 
     await expect(notifier.start()).resolves.toBeUndefined()
     expect(notifier.available).toBe(false)
@@ -151,6 +153,8 @@ describe('notifier', function () {
     await notifier.start()
 
     expect(notifier.available).toBe(false)
+
+    await notifier.stop()
   })
 
   it('emits an error when closing the listen handle fails', async function () {
@@ -166,4 +170,164 @@ describe('notifier', function () {
     expect(errors).toHaveLength(1)
     expect(errors[0].message).toBe('close failed')
   })
+
+  it('emits listening with one attempt when the first succeeds', async function () {
+    const db = fakeDb({ listen: async () => ({ close: async () => {} }) })
+    const notifier = new Notifier(db, fakeManager, config)
+
+    const listening: any[] = []
+    notifier.on('listening', e => listening.push(e))
+
+    await notifier.start()
+
+    expect(listening).toEqual([{ attempts: 1 }])
+
+    await notifier.stop()
+  })
+
+  // A database waking from scale-to-zero or a network not yet up at boot fails the first attempt
+  // and nothing after it. Without a retry the instance polls for the rest of its life.
+  it('retries a listener that failed to start, with backoff, until it is established', async function () {
+    const clock = new TestClock()
+    let calls = 0
+    const db = fakeDb({
+      listen: async () => {
+        calls++
+        if (calls < 4) throw new Error('connection refused')
+        return { close: async () => {} }
+      }
+    })
+    const notifier = new Notifier(db, fakeManager, { schema: 'pgboss', clock } as any)
+
+    const warnings: any[] = []
+    const listening: any[] = []
+    notifier.on('warning', w => warnings.push(w))
+    notifier.on('listening', e => listening.push(e))
+
+    await notifier.start()
+    expect(calls).toBe(1)
+    expect(notifier.available).toBe(false)
+
+    // 1s, then 2s, then 4s
+    await clock.tick(999)
+    expect(calls).toBe(1)
+    await clock.tick(1)
+    await flush()
+    expect(calls).toBe(2)
+
+    await clock.tick(1999)
+    expect(calls).toBe(2)
+    await clock.tick(1)
+    await flush()
+    expect(calls).toBe(3)
+
+    await clock.tick(4000)
+    await flush()
+    expect(calls).toBe(4)
+    expect(notifier.available).toBe(true)
+
+    // Warned once, on the first failure, not on every retry.
+    expect(warnings).toHaveLength(1)
+    expect(warnings[0].data.error).toBe('connection refused')
+    expect(listening).toEqual([{ attempts: 4 }])
+
+    // Established: nothing further is scheduled.
+    await clock.tick(60000)
+    await flush()
+    expect(calls).toBe(4)
+
+    await notifier.stop()
+  })
+
+  it('caps the retry backoff at 30 seconds', async function () {
+    const clock = new TestClock()
+    let calls = 0
+    const db = fakeDb({ listen: async () => { calls++; throw new Error('connection refused') } })
+    const notifier = new Notifier(db, fakeManager, { schema: 'pgboss', clock } as any)
+    notifier.on('warning', () => {})
+
+    await notifier.start()
+
+    // 1 + 2 + 4 + 8 + 16 seconds bring the sixth attempt; after that every 30 seconds.
+    await clock.tick(31000)
+    await flush()
+    expect(calls).toBe(6)
+
+    await clock.tick(29999)
+    await flush()
+    expect(calls).toBe(6)
+    await clock.tick(1)
+    await flush()
+    expect(calls).toBe(7)
+
+    await notifier.stop()
+  })
+
+  it('stop() cancels a pending retry', async function () {
+    const clock = new TestClock()
+    let calls = 0
+    const db = fakeDb({ listen: async () => { calls++; throw new Error('connection refused') } })
+    const notifier = new Notifier(db, fakeManager, { schema: 'pgboss', clock } as any)
+    notifier.on('warning', () => {})
+
+    await notifier.start()
+    await notifier.stop()
+
+    await clock.tick(60000)
+    await flush()
+
+    expect(calls).toBe(1)
+    expect(notifier.available).toBe(false)
+  })
+
+  it('closes a listener that a retry establishes after stop()', async function () {
+    const clock = new TestClock()
+    let calls = 0
+    let closes = 0
+    const pending: Array<(handle: ListenHandle) => void> = []
+    const db = fakeDb({
+      listen: () => {
+        calls++
+        if (calls === 1) return Promise.reject(new Error('connection refused'))
+        return new Promise<ListenHandle>(resolve => { pending.push(resolve) })
+      }
+    })
+    const notifier = new Notifier(db, fakeManager, { schema: 'pgboss', clock } as any)
+    notifier.on('warning', () => {})
+
+    const listening: any[] = []
+    notifier.on('listening', e => listening.push(e))
+
+    await notifier.start()
+    await clock.tick(1000)
+    await flush()
+    expect(calls).toBe(2) // the retry is in flight
+
+    await notifier.stop()
+    const restarted = notifier.start() // a new start() begins its own attempt
+    await flush()
+    expect(calls).toBe(3)
+
+    // The stale attempt from before stop() resolves: it must not become this start()'s listener.
+    pending[0]({ close: async () => { closes++ } })
+    await flush()
+
+    expect(closes).toBe(1)
+    expect(listening).toEqual([])
+    expect(notifier.available).toBe(false)
+
+    // The new start()'s own attempt still installs its listener.
+    pending[1]({ close: async () => {} })
+    await restarted
+
+    expect(listening).toEqual([{ attempts: 1 }])
+    expect(notifier.available).toBe(true)
+
+    await notifier.stop()
+  })
 })
+
+// Lets the promise chain a retry timer starts run to completion.
+async function flush () {
+  for (let i = 0; i < 5; i++) await new Promise(resolve => setImmediate(resolve))
+}

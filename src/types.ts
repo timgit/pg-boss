@@ -15,7 +15,8 @@ export type Events = {
   wip: 'wip',
   stopped: 'stopped',
   bam: 'bam',
-  flow: 'flow'
+  flow: 'flow',
+  listening: 'listening'
 }
 
 export interface IDatabase {
@@ -1927,9 +1928,15 @@ export interface BamEvent {
   error?: string
 }
 
+export interface ListeningEvent {
+  /** Attempts it took since `start()`: 1 when the first succeeded. */
+  attempts: number
+}
+
 export type PgBossEventMap = {
   error: [error: Error]
   warning: [warning: Warning]
+  listening: [data: ListeningEvent]
   wip: [data: WipData[]]
   stopped: []
   bam: [data: BamEvent]

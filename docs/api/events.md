@@ -80,7 +80,7 @@ These warnings are written to the `warning` table when [`persistWarnings`](#warn
 | `queue_backlog` | A queue has exceeded its warning threshold | `name`, `queuedCount`, `warningQueued` |
 | `queue_paused` | A [paused](./queues.md#pausequeue-name) queue holds jobs in the created or retry state. Emitted on the first monitor pass after the pause that finds jobs waiting. While the queue stays paused, each instance that runs its monitor pass emits it at most once an hour. A restart or a new pause emits it again at once. Only instances with [`supervise`](./constructor.md#supervise) on run the check | `name`, `pausedOn`, `queuedCount` |
 | `clock_skew` | Database clock is out of sync with application server | `seconds`, `direction` |
-| `listen_notify_unavailable` | `useListenNotify` is enabled and establishing the `LISTEN/NOTIFY` listener failed, for example through PgBouncer transaction pooling or a dropped connection. pg-boss continues with polling only. Emitted once per `start()` | `type`, `instance`, `error` |
+| `listen_notify_unavailable` | `useListenNotify` is enabled and establishing the `LISTEN/NOTIFY` listener failed, for example through PgBouncer transaction pooling, a database still waking up, or a dropped connection. pg-boss polls while it retries the listener with backoff (1 second doubling to 30), and emits [`listening`](#listening) once it is established. Emitted once per `start()`, on the first failure | `type`, `instance`, `error` |
 | `index_bloat` | A job index is holding far more pages than its live entries need and was not rebuilt, because rebuilds are disabled, the connected role does not own the index, the index exceeds `maxIndexBytes`, or `REINDEX CONCURRENTLY` failed. The message names the reason. Emitted once per index rather than on every pass, and again if the condition returns after being cleared | `name`, `table`, `pages`, `entries`, `bytes`, `owned` |
 | `xmin_horizon` | Something is holding the database's MVCC transaction horizon back: an open transaction, a replication slot, a standby with `hot_standby_feedback`, or a prepared transaction. Autovacuum then cannot reclaim the rows pg-boss deletes, and both tables and indexes grow without bound. Fires on measured evidence: a job table past the point Postgres would vacuum it, a vacuum that has since run and reclaimed nothing, and a holder old enough to explain it (see [`monitorVacuum`](./constructor.md#monitorvacuum)). The message names the holder class and the table it was measured on. Emitted once per episode rather than on every pass, and again if the horizon is pinned a second time. Also emitted once per instance, with `instance` and `error`, when the connected role can read none of the horizon sources and the check is disabled | `source`, `holder`, `transactions`, `table`, `tables`, `liveTuples`, `deadTuples`, `budget`, `vacuumAgeSeconds`, `oldestTransactionSeconds`, `unreadableSources`, `instance`, `error` |
 | `autovacuum_disabled` | (see [`monitorVacuum`](./constructor.md#monitorvacuum)) A job table has `autovacuum_enabled = false`, holds more dead rows than Postgres's own vacuum point, and is still growing with no vacuum running against it at all. Distinct from `xmin_horizon`, where vacuum does run and cannot reclaim: here the fix is autovacuum rather than a stuck transaction, so no holder is named. Stays quiet for an operator vacuuming on their own schedule, whose manual vacuum both moves the timestamp and drops the count. Emitted once per episode | `table`, `tables`, `liveTuples`, `deadTuples`, `budget`, `vacuumAgeSeconds` |
@@ -143,6 +143,16 @@ boss.on('wip', workers => {
 Emitted after `stop()` once all workers have completed their work and maintenance has been shut down.
 
 After `stop({ close: false })` this fires while the connection pool is still open. A later `stop()` that closes the pool does not emit it again, since workers and maintenance were already shut down.
+
+## `listening`
+
+Emitted when the [`LISTEN/NOTIFY`](./workers.md#low-latency-dispatch-with-listen-notify) listener is established by `start()` or by a retry after it failed. The payload's `attempts` is how many attempts that took, so anything above 1 means the listener recovered from a [`listen_notify_unavailable`](#warning-types) warning and workers on notify-enabled queues have gone back to their slower backstop polling. A listener that drops later reconnects on its own without emitting this again.
+
+```js
+boss.on('listening', ({ attempts }) => {
+  if (attempts > 1) logger.info(`LISTEN/NOTIFY listener established after ${attempts} attempts`)
+})
+```
 
 ## `bam`
 
