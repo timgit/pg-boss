@@ -100,6 +100,7 @@ These warnings describe how this instance is set up, not the state of its queues
 | `transactional_pool_headroom` | A [`transactional`](./workers.md#work-name-options-handler) worker was registered on a pool with no connections to spare. Each handler in flight holds one for its own duration, so at this size the fetches, the failures, and maintenance have nothing left to run on and wait out `connectionTimeoutMillis` instead. Emitted from `work()`, once per call | `type`, `max`, `transactionalWorkers` |
 | `transaction_timeout_probe` | pg-boss asked the server which transaction timeout it recognises, or rehearsed the `pg_settings` read that applying it needs, and the statement failed, so transactional handlers run with no database-side bound (see [`transactionTimeoutSeconds`](./workers.md#work-name-options-handler)). Every other bound still applies: the handler's own timeout, the rollback deadline, and `expireInSeconds`. The probe is retried a minute later; the warning is emitted once per process | `type` |
 | `start_retry` | [`start({ attempts })`](./ops.md#start-options) failed its first try and will try again. Emitted once per call, not per try | `type`, `attempts`, `error` |
+| `schema_newer` | The database's schema version is newer than the one this release of pg-boss uses, as during a rolling upgrade or after a rollback. The instance runs without honoring what the newer versions added (see [Upgrades](../install.md#upgrades)). Emitted once per `start()` | `type`, `schemaVersion`, `releaseSchemaVersion` |
 
 ## `wip`
 

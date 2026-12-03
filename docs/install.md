@@ -30,6 +30,14 @@ Runtime instances update four timestamp columns of the `version` table. On Postg
 GRANT UPDATE (cron_on, flow_on, reindex_on, monitor_backoff_on) ON pgboss.version TO approle;
 ```
 
+## Upgrades
+
+A release with a new schema version migrates the schema when its first instance with `migrate: true` starts, or when the [`pg-boss migrate`](./cli#migrate) command runs. An instance with `migrate: false` refuses to start on a schema older than its release's. Migrate the schema before deploying the new release to those instances.
+
+Instances of an older release keep running on the newer schema, during a rolling upgrade and after a rollback of the application. Each one emits a [`schema_newer`](./api/events#startup-and-configuration-warnings) warning when it starts. With `migrate: false`, this holds for instances of 12.41.0 and later. An instance of an earlier release with `migrate: false` refuses to start on a newer schema.
+
+An instance of an older release doesn't honor what the newer schema versions added. For example, a worker from a release without [`pauseQueue()`](./api/queues#pausequeue-name) keeps fetching from a paused queue. Upgrade every instance before using a feature that needs the new schema.
+
 # Database uninstall
 
 To remove pg-boss from a database, drop its schema:

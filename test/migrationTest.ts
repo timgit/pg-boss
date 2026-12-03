@@ -559,7 +559,7 @@ describe('migration', function () {
     ctx.boss = new PgBoss(config)
     await expect(async () => {
       await ctx.boss!.start()
-    }).rejects.toThrow()
+    }).rejects.toThrow('pg-boss is not installed')
   })
 
   it('should not migrate if migrate option is false', async function () {
@@ -572,8 +572,35 @@ describe('migration', function () {
 
     await expect(async () => {
       await ctx.boss!.start()
-    }).rejects.toThrow()
+    }).rejects.toThrow('pg-boss database requires migrations')
   })
+
+  // A newer stored version stands for a later release that migrated first, as in a rolling
+  // upgrade or after a rollback of the application.
+  for (const migrateOption of [false, true]) {
+    it(`should start on a newer schema and warn once when migrate is ${migrateOption}`, async function () {
+      await contractor.create()
+
+      const db = await getDb()
+      await db.executeSql(setVersion(ctx.schema, currentSchemaVersion + 1))
+
+      ctx.boss = new PgBoss({ ...ctx.bossConfig, migrate: migrateOption })
+      const warnings: types.Warning[] = []
+      ctx.boss.on('warning', warning => warnings.push(warning))
+
+      await ctx.boss.start()
+
+      expect(warnings.filter(w => (w.data as any).type === 'schema_newer').map(w => w.data)).toEqual([
+        { type: 'schema_newer', schemaVersion: currentSchemaVersion + 1, releaseSchemaVersion: currentSchemaVersion }
+      ])
+      expect(await ctx.boss.schemaVersion()).toBe(currentSchemaVersion + 1)
+
+      await ctx.boss.createQueue(ctx.schema)
+      await ctx.boss.send(ctx.schema)
+      const [job] = await ctx.boss.fetch(ctx.schema)
+      await ctx.boss.complete(ctx.schema, job.id)
+    })
+  }
 
   it('should still work if migrate option is false', async function () {
     await contractor.create()

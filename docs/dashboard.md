@@ -64,11 +64,11 @@ Event log of warnings emitted by pg-boss when [`persistWarnings`](#enabling-warn
 
 - Node.js 22.12+
 - PostgreSQL database with pg-boss schema
-- A pg-boss schema version that matches the dashboard release (see below)
+- A pg-boss schema version that matches the dashboard release, or from 1.16.0 a newer one (see below)
 
 ### Matching pg-boss versions
 
-Each dashboard release is built with a specific pg-boss and only works against a database on that pg-boss's schema version. Use the dashboard release that matches the pg-boss version your application runs:
+Each dashboard release is built with a specific pg-boss. It works against a database on that pg-boss's schema version. From dashboard 1.16.0, it also works against a newer one. Use the dashboard release that matches the pg-boss version your application runs:
 
 | Dashboard | pg-boss | Schema version |
 | - | - | - |
@@ -84,7 +84,7 @@ Each dashboard release is built with a specific pg-boss and only works against a
 
 No dashboard release matches pg-boss 12.36.x (schema 44). Move the application to 12.37 and use 1.11.x.
 
-The dashboard does not migrate your schema. If the versions do not match, the overview, queue, job and schedule lists and the warnings page still load. However, opening a job, cancelling, resuming or deleting one, sending a job, creating a queue, and adding or removing a schedule all fail with `pg-boss database requires migrations`. When your application moves to a pg-boss release with a new schema version, upgrade the dashboard with it.
+The dashboard does not migrate your schema. From 1.16.0, a dashboard runs on a schema newer than its own, which lets the application upgrade first. What the newer schema adds doesn't show in it. On a schema older than its own, the overview, queue, job and schedule lists and the warnings page still load. However, opening a job, cancelling, resuming or deleting one, sending a job, creating a queue, and adding or removing a schedule all fail with `pg-boss database requires migrations`. When your application moves to a pg-boss release with a new schema version, upgrade the dashboard after it.
 
 ## Installation
 

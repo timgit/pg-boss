@@ -176,7 +176,9 @@ If this is set to false, this instance will not monitor or created scheduled job
 
 Bool, default true
 
-If this is set to false, this instance will skip attempts to run schema migrations during `start()`. If schema migrations exist, `start()` will throw and error and block usage. This is an advanced use case when the configured user account does not have schema mutation privileges.
+When true, `start()` installs the schema or migrates it to the version this release uses. The instance also runs the commands that migrations leave for the background, such as index builds and data migrations (see [`getBamStatus()`](./ops.md#getbamstatus)). Set it to false for an instance whose database role can't change the schema, as described in [Runtime roles](../install.md#runtime-roles).
+
+With `migrate: false`, `start()` throws when the schema isn't installed or is older than the version this release uses. Either setting accepts a newer schema, and `start()` then emits a [`schema_newer`](./events.md#startup-and-configuration-warnings) warning. See [Upgrades](../install.md#upgrades).
 
 ### `superviseIntervalSeconds`
 

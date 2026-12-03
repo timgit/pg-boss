@@ -17,6 +17,7 @@ import type * as types from './types.ts'
 import * as plans from './plans.ts'
 import DbDefault from './db.ts'
 import type { JobSpyInterface } from './spy.ts'
+import packageJson from '../package.json' with { type: 'json' }
 
 export { JOB_STATES as states } from './plans.ts'
 export { QUEUE_POLICIES as policies } from './plans.ts'
@@ -75,6 +76,8 @@ export class PgBoss extends EventEmitter<types.PgBossEventMap> {
   #startingPromise: Promise<this> | null = null
   // The wait between start() attempts, so stop() can end it rather than sit out every retry.
   #startRetry: { cancelled: boolean, wait: AbortablePromise<void> | null } | null = null
+  // Set once this start() has warned about a newer schema, which keeps a retried start() from repeating it.
+  #schemaNewerWarned = false
   #stoppingPromise: Promise<void> | null = null
   #attachedClock: AsyncDisposable | null = null
   #idle: (() => Promise<boolean>) | undefined
@@ -208,6 +211,7 @@ export class PgBoss extends EventEmitter<types.PgBossEventMap> {
   async #startAttempts (attempts: number): Promise<this> {
     const retry: { cancelled: boolean, wait: AbortablePromise<void> | null } = { cancelled: false, wait: null }
     this.#startRetry = retry
+    this.#schemaNewerWarned = false
 
     try {
       for (let attempt = 1; ; attempt++) {
@@ -260,11 +264,11 @@ export class PgBoss extends EventEmitter<types.PgBossEventMap> {
 
     await this.#warnIfDistributedMisconfigured()
 
-    if (this.#config.migrate) {
-      await this.#contractor.start()
-    } else {
-      await this.#contractor.check()
-    }
+    const storedVersion = this.#config.migrate
+      ? await this.#contractor.start()
+      : await this.#contractor.check()
+
+    this.#warnIfSchemaNewer(storedVersion)
 
     if (isAttachable(this.#config.clock)) {
       this.#attachedClock = await this.#config.clock.attach({ db: this.#db, schema: this.#config.schema, idle: this.#idle })
@@ -293,6 +297,21 @@ export class PgBoss extends EventEmitter<types.PgBossEventMap> {
     this.#started = true
 
     return this
+  }
+
+  // An instance runs on a newer schema during a rolling upgrade and after a rollback. Its SQL still
+  // works there, but it doesn't honor what the newer versions added, such as a paused queue.
+  #warnIfSchemaNewer (storedVersion: number | null): void {
+    const releaseVersion = packageJson.pgboss.schema as number
+
+    if (storedVersion === null || storedVersion <= releaseVersion || this.#schemaNewerWarned) return
+
+    this.#schemaNewerWarned = true
+
+    this.emit(events.warning, {
+      message: `The database has pg-boss schema version ${storedVersion}, newer than version ${releaseVersion} that this release of pg-boss uses. This instance runs on it without honoring what the newer versions added. Upgrade pg-boss on every instance to match.`,
+      data: { type: 'schema_newer', schemaVersion: storedVersion, releaseSchemaVersion: releaseVersion }
+    })
   }
 
   // YugabyteDB needs the yugabytedb backend profile (no table partitioning + no advisory locks;
