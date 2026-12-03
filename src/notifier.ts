@@ -2,6 +2,7 @@ import EventEmitter from 'node:events'
 import type Manager from './manager.ts'
 import * as plans from './plans.ts'
 import type * as types from './types.ts'
+import { listenRetryDelayMs } from './tools.ts'
 import { emitAndPersistWarning } from './warning.ts'
 
 const events = {
@@ -11,11 +12,6 @@ const events = {
 }
 
 const WARNING_TYPE = 'listen_notify_unavailable'
-
-// Backoff between attempts to establish the listener: 1s doubling to 30s, as db.listen() uses
-// when an established listener reconnects.
-const RETRY_BASE_MS = 1000
-const RETRY_MAX_MS = 30000
 
 // Owns the LISTEN/NOTIFY listener lifecycle. A NOTIFY is only ever a latency hint: it
 // wakes workers so they run their normal locking fetch sooner than the polling interval
@@ -33,8 +29,8 @@ class Notifier extends EventEmitter implements types.EventsMixin {
   #stopped = true
   #retryTimer: types.ClockTimer | null = null
   #attempts = 0
-  // Bumped by stop(), so an attempt still in flight from before it cannot install its handle
-  // after a later start().
+  // Bumped by stop(). An attempt still in flight from before it can't install its handle after a
+  // later start().
   #generation = 0
 
   constructor (db: types.IDatabase, manager: Manager, config: types.ResolvedConstructorOptions) {
@@ -77,8 +73,8 @@ class Notifier extends EventEmitter implements types.EventsMixin {
     await this.#listen(this.#generation)
   }
 
-  // One attempt. The first runs inside start(), so start() resolves once it has succeeded or
-  // failed; later ones run from the retry timer. Rejects only if an event listener throws.
+  // One attempt. The first runs inside start(), which resolves once it has succeeded or failed.
+  // Later attempts run from the retry timer. Rejects only if an event listener throws.
   async #listen (generation: number) {
     const current = () => !this.#stopped && generation === this.#generation
 
@@ -87,9 +83,9 @@ class Notifier extends EventEmitter implements types.EventsMixin {
     let handle: types.ListenHandle
 
     try {
-      // Resolve the channel literal once from the shared SQL expression. LISTEN cannot take
-      // an expression, so the listener needs the concrete name; the producer inlines the
-      // same expression, so both sides always agree.
+      // Resolve the channel literal once from the shared SQL expression. LISTEN can't take an
+      // expression and needs the concrete name. The producer inlines the same expression, which
+      // keeps both sides on one channel.
       const { rows } = await this.#db.executeSql(`SELECT ${plans.notifyChannelSql(this.#config.schema)} AS channel`)
       const channel = rows[0].channel
 
@@ -132,7 +128,7 @@ class Notifier extends EventEmitter implements types.EventsMixin {
   #scheduleRetry (generation: number) {
     if (this.#retryTimer) return
 
-    const delay = Math.min(RETRY_MAX_MS, RETRY_BASE_MS * 2 ** Math.min(this.#attempts - 1, 5))
+    const delay = listenRetryDelayMs(this.#attempts - 1)
 
     this.#retryTimer = this.#config.clock.setTimeout(() => {
       this.#retryTimer = null

@@ -146,7 +146,7 @@ After `stop({ close: false })` this fires while the connection pool is still ope
 
 ## `listening`
 
-Emitted when the [`LISTEN/NOTIFY`](./workers.md#low-latency-dispatch-with-listen-notify) listener is established by `start()` or by a retry after it failed. The payload's `attempts` is how many attempts that took, so anything above 1 means the listener recovered from a [`listen_notify_unavailable`](#warning-types) warning and workers on notify-enabled queues have gone back to their slower backstop polling. A listener that drops later reconnects on its own without emitting this again.
+Emitted when the [`LISTEN/NOTIFY`](./workers.md#low-latency-dispatch-with-listen-notify) listener is established by `start()` or by a retry after it failed. `attempts` counts the attempts since `start()`. A value above 1 means the listener recovered from a [`listen_notify_unavailable`](#warning-types) warning. Workers on notify-enabled queues then wait on NOTIFY and poll only at `notifyPollingIntervalSeconds`. A listener that drops later reconnects on its own without emitting this again.
 
 ```js
 boss.on('listening', ({ attempts }) => {

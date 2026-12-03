@@ -617,14 +617,10 @@ export interface ConstructorOptions extends DatabaseOptions, SchedulingOptions, 
    */
   clock?: Clock;
   /**
-   * Enables the LISTEN/NOTIFY listener so workers on notify-enabled queues are woken
-   * the moment a job is created, instead of waiting out their polling interval. This
-   * holds one dedicated database connection for listening. Polling always remains active
-   * as a correctness floor. Requires a pg-boss-owned pool (or an adapter that supports
-   * `listen`) and a session-pinned connection. It will not work through PgBouncer in
-   * transaction pooling mode. When it can't be established, pg-boss emits a `warning` and
-   * continues polling only. Opt in per queue via the queue's `notify` option.
+   * Wakes workers on queues with `notify` through LISTEN/NOTIFY when a job is created, while polling continues.
+   * Holds one dedicated, session-pinned connection, which PgBouncer in transaction pooling mode can't provide.
    * @default false
+   * @see https://pgboss.io/api/constructor#uselistennotify
    */
   useListenNotify?: boolean;
   /**
@@ -1929,7 +1925,7 @@ export interface BamEvent {
 }
 
 export interface ListeningEvent {
-  /** Attempts it took since `start()`: 1 when the first succeeded. */
+  /** How many attempts since `start()` it took to establish the listener. 1 means the first attempt succeeded. */
   attempts: number
 }
 
