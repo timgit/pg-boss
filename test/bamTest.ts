@@ -1932,6 +1932,8 @@ describe('bam', function () {
       const row = { version: 46, name: 'created_index_build', table: 'job_common', command }
 
       expect(isMigrationBamCommand(migrations, row)).toBe(true)
+      // CockroachDB returns the version column as a string.
+      expect(isMigrationBamCommand(migrations, { ...row, version: '46' })).toBe(true)
       expect(isMigrationBamCommand(migrations, { ...row, version: 45 })).toBe(false)
       expect(isMigrationBamCommand(migrations, { ...row, name: 'live_index_build' })).toBe(false)
       expect(isMigrationBamCommand(migrations, { ...row, table: 'queue' })).toBe(false)

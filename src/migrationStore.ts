@@ -53,12 +53,15 @@ function isJobTable (table: string) {
 // BAM runs a row only when it is, because a role that can write to the bam table must not choose the
 // SQL that an instance runs with its own privileges. The text is rebuilt the way each enqueue path
 // wrote it: verbatim for a command pinned with `table`, and through job_table_format() otherwise.
-function isMigrationBamCommand (migrations: types.Migration[], row: { version: number, name: string, table: string, command: string }) {
-  const migration = migrations.find(m => m.version === row.version)
+//
+// CockroachDB stores the int version column as INT8, which node-postgres returns as a string.
+function isMigrationBamCommand (migrations: types.Migration[], row: { version: number | string, name: string, table: string, command: string }) {
+  const version = Number(row.version)
+  const migration = migrations.find(m => m.version === version)
 
   return (migration?.async ?? []).some(asyncMigration => {
     if (typeof asyncMigration === 'string') {
-      const legacy = asyncMigration.replace(/\$VERSION\$/g, String(row.version))
+      const legacy = asyncMigration.replace(/\$VERSION\$/g, String(version))
       const nameMatch = legacy.match(/job_table_run_async\(\s*'([^']+)'/)
       const bodyMatch = legacy.match(/\$\$([\s\S]*?)\$\$/)
       const tableMatch = legacy.match(/\$\$\s*,\s*'([^']+)'/)
