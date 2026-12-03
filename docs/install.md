@@ -18,6 +18,18 @@ If the CREATE privilege is not available or desired, you have two options:
 > [!WARNING]
 > Using an existing schema is supported for advanced use cases **but discouraged**, as this opens up the possibility that creation will fail on an object name collision, and it will add more steps to the uninstallation process.
 
+## Runtime roles
+
+A deployment can migrate the schema with one role and run the application with others. The role that migrates owns the schema and its objects. Run the instances that use a runtime role with [`migrate: false`](./api/constructor#migrate).
+
+Don't grant a runtime role INSERT or UPDATE on the `bam` table. An instance with `migrate: true` runs the commands stored in `bam`, such as index builds and data migrations, with its own privileges. A runtime role needs DELETE on `bam` only when it calls [`deleteQueue()`](./api/queues#deletequeue-name) on a partitioned queue.
+
+Runtime instances update four timestamp columns of the `version` table. On Postgres, grant UPDATE on those columns only:
+
+```sql
+GRANT UPDATE (cron_on, flow_on, reindex_on, monitor_backoff_on) ON pgboss.version TO approle;
+```
+
 # Database uninstall
 
 To remove pg-boss from a database, drop its schema:
