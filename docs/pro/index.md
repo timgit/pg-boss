@@ -107,9 +107,9 @@ Pro includes every page of the dashboard. In Pro, roles, alert rules, the Pro AP
   </div>
 </div>
 
-Either plan covers one organization with no limit on users, installations or schemas. A subscription includes every new version and [support](./support.md). See [Cancellation](./license.md#cancellation).
+Either plan covers one organization with no limit on users, installations or schemas. A subscription includes every new version and [support](./support.md). See [Renewal](./license.md#renewal) and [Cancellation](./license.md#cancellation).
 
-Pro is sold through Polar, which takes the payment and shows the license key on its purchases page. The [license terms](https://npm.pgboss.io/terms) apply to every plan.
+Polar is the reseller and merchant of record. Polar takes the payment and shows the license key on its purchases page. The [license terms](https://npm.pgboss.io/terms) apply to every plan.
 
 <div class="buy-pro">
   <VPButton tag="a" size="big" theme="brand" text="Buy Pro" href="https://buy.polar.sh/polar_cl_YGSAhTFmC6APdILc2m8MtIABaLUbAJjSIjooL0pP4lc" />

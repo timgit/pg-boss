@@ -23,10 +23,17 @@ To confirm the new key, run `npx pg-boss-pro doctor` in the project. The report'
 the key npm sends, masked to its last 6 characters. The help menu in the Pro Console shows the same
 masked key, read when the server starts, and shows the new one after a restart.
 
+## Renewal
+
+A subscription renews at the end of each paid month or year at the price it started at. A new price takes effect only at a renewal that begins at least 30 days after an email
+announcing it, sent to the address on the subscription. The email gives the current and new
+prices, the renewal date and how to cancel. See section 10 of [`LICENSE`](https://npm.pgboss.io/terms).
+
 ## Cancellation
 
-A subscription renews until it's cancelled. A cancelled subscription lasts until the end of the period
-already paid for. From then on, the registry accepts the license key only for the versions the table
+Cancel a subscription in Polar's customer portal, or write to
+[support@pgboss.io](mailto:support@pgboss.io) before the next renewal to have it end there. A
+cancelled subscription lasts until the end of the period already paid for. From then on, the registry accepts the license key only for the versions the table
 below allows. A deploy that has to download any other version fails. Pro keeps running wherever it's
 already installed.
 
