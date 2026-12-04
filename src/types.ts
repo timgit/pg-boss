@@ -873,13 +873,26 @@ export interface GetWarningsOptions extends ListOptions {
   type?: WarningType;
 }
 
+export interface FindJobsOrder {
+  field: 'createdOn' | 'startedOn';
+  direction: 'asc' | 'desc';
+}
+
 export interface FindJobsOptions extends ConnectionOptions {
   id?: string;
   key?: string;
   data?: object;
   queued?: boolean;
+  /** Only return jobs in this state. */
+  state?: keyof JobStates;
   /**
-   * Most jobs to return, oldest first, from 1 to 100,000. Defaults to 1000.
+   * Order by creation or start time. Defaults to creation time ascending.
+   * Jobs without a start time sort last when ordering by start time.
+   * @see https://pgboss.io/api/jobs#findjobs-name-options
+   */
+  orderBy?: FindJobsOrder;
+  /**
+   * Most jobs to return, from 1 to 100,000. Defaults to 1000.
    * @see https://pgboss.io/api/jobs#findjobs-name-options
    */
   limit?: number;

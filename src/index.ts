@@ -820,6 +820,7 @@ export type {
   DrainResult,
   FetchOptions,
   FindJobsOptions,
+  FindJobsOrder,
   GetWarningsOptions,
   FlowJob,
   GroupConcurrencyConfig,
