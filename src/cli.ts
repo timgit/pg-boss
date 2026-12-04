@@ -93,6 +93,12 @@ Examples:
 }
 
 function loadConfigFile (configPath?: string): CliConfig {
+  // A file named with --config is required. Only the default locations are optional.
+  if (configPath && !existsSync(resolve(configPath))) {
+    console.error(`Error: Config file not found: ${resolve(configPath)}`)
+    process.exit(1)
+  }
+
   const paths = configPath
     ? [resolve(configPath)]
     : [
