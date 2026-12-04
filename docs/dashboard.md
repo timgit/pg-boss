@@ -72,6 +72,7 @@ Each dashboard release is built with a specific pg-boss. It works against a data
 
 | Dashboard | pg-boss | Schema version |
 | - | - | - |
+| 1.16.x | 12.41.x | 48 |
 | 1.15.x | 12.40.x | 48 |
 | 1.14.x | 12.39.x | 47 |
 | 1.13.x | 12.38.x | 46 |
