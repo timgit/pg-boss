@@ -883,6 +883,29 @@ describe('drift', function () {
       expect(report.missing.map(i => i.name)).not.toContain(`${table}_i11`)
     })
 
+    // A rejected row never runs, and a row from a version older than every migration the release
+    // carries is never claimed. Their indexes are reported as missing.
+    for (const [label, status, version] of [['a rejected BAM row', 'rejected', 27], ['a BAM row from a retired migration', 'in_progress', 20]] as const) {
+      it(`reports a missing index with ${label} as missing, not building`, async function () {
+        ctx.boss = await helper.start({ ...ctx.bossConfig })
+        const schema = ctx.schema
+        const table = helper.isCockroachDb ? 'job' : 'job_common'
+
+        const db = await helper.getDb()
+        await db.executeSql(`DROP INDEX ${schema}.${table}_i11`)
+        await db.executeSql(
+          `INSERT INTO ${schema}.bam (name, version, status, started_on, table_name, command)
+           VALUES ($1, $2, $3, now(), $4, $5)`,
+          ['drift-build', version, status, table, `CREATE INDEX CONCURRENTLY ${table}_i11 ON ${schema}.${table} (name, start_after)`]
+        )
+        await db.close()
+
+        const report = await ctx.boss.detectSchemaDrift()
+        expect(report.building.map(i => i.name)).not.toContain(`${table}_i11`)
+        expect(report.missing.map(i => i.name)).toContain(`${table}_i11`)
+      })
+    }
+
     it('reports stray indexes on a managed table as extra (a warning; ok stays true)', async function () {
       ctx.boss = await helper.start({ ...ctx.bossConfig })
       const schema = ctx.schema

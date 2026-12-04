@@ -5458,12 +5458,23 @@ export function getBlockedKeys (schema: string, table: string, after = false) {
 // still pending and take a different command, running two at once. Waiting on the lock, the second
 // claim takes its snapshot after the first commits, and so sees its row. Without advisory locks
 // (CockroachDB) the claim is a single serializable statement, which retries on that conflict.
-export function claimBamCommand (schema: string, options: { useLiveness?: boolean, pendingOnly?: boolean, noAdvisoryLocks?: boolean }) {
+// The schema versions an instance carries migrations for, oldest and newest.
+export interface BamVersions {
+  min: number
+  max: number
+}
+
+export function claimBamCommand (schema: string, options: { useLiveness?: boolean, pendingOnly?: boolean, noAdvisoryLocks?: boolean, versions?: BamVersions }) {
   const claim = getNextBamCommand(schema, options)
   return options.noAdvisoryLocks ? claim : locked(schema, claim, 'bamClaim')
 }
 
-export function getNextBamCommand (schema: string, { useLiveness = false, pendingOnly = false }: { useLiveness?: boolean, pendingOnly?: boolean } = {}) {
+// versions bounds the claim to the migrations the claiming instance carries, because BAM runs only
+// commands it can match to one of them. A row from a newer migration is left for an instance of that
+// release. A row from a retired migration is left in place, and doctor reports the index it never built.
+export function getNextBamCommand (schema: string, { useLiveness = false, pendingOnly = false, versions }: { useLiveness?: boolean, pendingOnly?: boolean, versions?: BamVersions } = {}) {
+  const knownVersion = bamVersionFilter('c.version', versions)
+
   // Head-of-line note (shared by both variants): process all 'pending' commands (oldest first)
   // before retrying any 'failed' or stale 'in_progress' one, so a permanently-failing (or
   // crashed-mid-flight) command can't sit at the head of the queue and starve everything behind it.
@@ -5498,6 +5509,7 @@ export function getNextBamCommand (schema: string, { useLiveness = false, pendin
           c.status IN ('pending', 'failed')
           OR (c.status = 'in_progress' AND c.started_on < ${schema}.job_now() - interval '${BAM_STALE_SECONDS} seconds')
         )`}
+        AND ${knownVersion}
         AND ${afterPredecessors}
         AND NOT EXISTS (
           SELECT 1 FROM ${schema}.bam g
@@ -5583,6 +5595,7 @@ export function getNextBamCommand (schema: string, { useLiveness = false, pendin
         c.status IN ('pending', 'failed')
         OR (c.status = 'in_progress' AND ${stale('c.started_on', 'c.table_name')})
       )`}
+      AND ${knownVersion}
       AND ${afterPredecessors}
       AND NOT EXISTS (
         SELECT 1 FROM ${schema}.bam g
@@ -5717,6 +5730,16 @@ export function setBamFailed (schema: string, id: string, error: string) {
   `
 }
 
+// A rejected row is never claimed again. It still holds the commands queued after it on its table,
+// as a failed row does.
+export function setBamRejected (schema: string, id: string, error: string) {
+  return `
+    UPDATE ${schema}.bam
+    SET status = 'rejected', error = ${sqlLiteral(error)}, completed_on = ${schema}.job_now()
+    WHERE id = '${id}'
+  `
+}
+
 export function getBamStatus (schema: string) {
   return `
     SELECT status, count(*)::int as count, max(created_on) as "lastCreatedOn"
@@ -5763,8 +5786,18 @@ export function getManagedQueuePartitions (schema: string) {
 
 // The CREATE INDEX command text of every BAM row not yet completed, used to tell a genuinely-missing
 // index apart from one an async build is still working on (or retrying after a failure).
-export function getIncompleteBamCommands (schema: string) {
-  return `SELECT command FROM ${schema}.bam WHERE status <> 'completed'`
+function bamVersionFilter (column: string, versions?: BamVersions) {
+  return versions ? `${column} BETWEEN ${Number(versions.min)} AND ${Number(versions.max)}` : 'true'
+}
+
+// The commands BAM may still run, which doctor reads as indexes being built. A rejected row and a row
+// outside the instance's versions never run, and their indexes are reported as missing.
+export function getIncompleteBamCommands (schema: string, versions?: BamVersions) {
+  return `
+    SELECT command FROM ${schema}.bam
+    WHERE status NOT IN ('completed', 'rejected')
+      AND ${bamVersionFilter('version', versions)}
+  `
 }
 
 // Extracts the index name a BAM command builds, so an incomplete build can be matched to a missing

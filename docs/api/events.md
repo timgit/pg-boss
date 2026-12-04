@@ -80,7 +80,7 @@ pg-boss writes these warnings to the `warning` table when [`persistWarnings`](#w
 | `queue_backlog` | A queue has exceeded its warning threshold | `name`, `queuedCount`, `warningQueueSize`, `pinSeconds` |
 | `queue_paused` | A [paused](./queues.md#pausequeue-name) queue holds jobs in the created or retry state. Emitted on the first monitor pass after the pause that finds jobs waiting. While the queue stays paused, each instance that runs its monitor pass emits it at most once an hour. A restart or a new pause emits it again at once. Only instances with [`supervise`](./constructor.md#supervise) on run the check | `name`, `pausedOn`, `queuedCount` |
 | `clock_skew` | The database clock is out of sync with the application server | `seconds`, `direction` |
-| `listen_notify_unavailable` | `useListenNotify` is enabled and the `LISTEN/NOTIFY` listener failed to start, for example behind PgBouncer transaction pooling or after a dropped connection. pg-boss continues with polling only. Emitted once per `start()` | `type`, `instance`, `error` |
+| `listen_notify_unavailable` | `useListenNotify` is enabled and establishing the `LISTEN/NOTIFY` listener failed, for example through PgBouncer transaction pooling, a database still waking up, or a dropped connection. pg-boss polls while it retries the listener with backoff (1 second doubling to 30), and emits [`listening`](#listening) once it is established. Emitted once per `start()`, on the first failure | `type`, `instance`, `error` |
 | `index_bloat` | A job index holds far more pages than its live entries need, and pg-boss didn't rebuild it. Either rebuilds are disabled, the connected role doesn't own the index, the index exceeds `maxIndexBytes`, or `REINDEX CONCURRENTLY` failed. The message names the cause. Emitted once per index, and again if the condition clears and comes back | `name`, `table`, `pages`, `entries`, `bytes`, `owned` |
 | `xmin_horizon` | Something is holding the database's MVCC transaction horizon back: an open transaction, a replication slot, a standby with `hot_standby_feedback`, or a prepared transaction. Autovacuum then can't reclaim the rows pg-boss deletes, which leaves both tables and indexes growing without bound. It fires when pg-boss measures all three of these: a job table past the point Postgres would vacuum it, a vacuum that has run since and reclaimed nothing, and a holder old enough to explain it (see [`monitorVacuum`](./constructor.md#monitorvacuum)). The message names the holder class and the table it was measured on. Emitted once per episode, and again if the horizon is pinned a second time. Also emitted once per instance, with `instance` and `error`, when the connected role can read none of the horizon sources, which disables the check | `source`, `holder`, `transactions`, `table`, `tables`, `liveTuples`, `deadTuples`, `budget`, `vacuumAgeSeconds`, `oldestTransactionSeconds`, `unreadableSources`, `instance`, `error` |
 | `autovacuum_disabled` | A job table has `autovacuum_enabled = false`, holds more dead rows than Postgres's own vacuum point, and is still growing with no vacuum running against it at all (see [`monitorVacuum`](./constructor.md#monitorvacuum)). In `xmin_horizon`, vacuum runs and can't reclaim. Because no transaction is stuck here, the warning names no holder. The fix is autovacuum. It stays quiet for an operator who vacuums on their own schedule, because each manual vacuum moves the timestamp and drops the count. Emitted once per episode | `table`, `tables`, `liveTuples`, `deadTuples`, `budget`, `vacuumAgeSeconds` |
@@ -100,6 +100,7 @@ These warnings describe how this instance is set up. Each fires when the instanc
 | `transactional_pool_headroom` | A [`transactional`](./workers.md#work-name-options-handler) worker was registered on a pool with no connections to spare. Each handler in flight holds a connection until it finishes. At this pool size, fetches, failures and maintenance have no connection left and wait out `connectionTimeoutMillis`. Emitted from `work()`, once per call | `type`, `max`, `transactionalWorkers` |
 | `transaction_timeout_probe` | pg-boss asked the server which transaction timeout it recognizes, or did a trial run of the `pg_settings` read it needs to apply a timeout, and the statement failed. Transactional handlers then run with no database-side bound (see [`transactionTimeoutSeconds`](./workers.md#work-name-options-handler)). Every other bound still applies: the handler's own timeout, the rollback deadline and `expireInSeconds`. pg-boss retries the probe a minute later and emits the warning once per process | `type` |
 | `start_retry` | [`start({ attempts })`](./ops.md#start-options) failed its first try and will try again. Emitted once per call, not per try | `type`, `attempts`, `error` |
+| `schema_newer` | The database's schema version is newer than the one this release of pg-boss uses, as during a rolling upgrade or after a rollback. The instance runs without honoring what the newer versions added (see [Upgrades](../install.md#upgrades)). Emitted once per `start()` | `type`, `schemaVersion`, `releaseSchemaVersion` |
 
 ## `wip`
 
@@ -144,9 +145,19 @@ Emitted after `stop()`, once every worker has finished its work and maintenance 
 
 After `stop({ close: false })` the event fires while the connection pool is still open. A later `stop()` that closes the pool doesn't emit it again, since workers and maintenance have already shut down.
 
+## `listening`
+
+Emitted when the [`LISTEN/NOTIFY`](./workers.md#low-latency-dispatch-with-listen-notify) listener is established by `start()` or by a retry after it failed. `attempts` counts the attempts since `start()`. A value above 1 means the listener recovered from a [`listen_notify_unavailable`](#warning-types) warning. Workers on notify-enabled queues then wait on NOTIFY and poll only at `notifyPollingIntervalSeconds`. A listener that drops later reconnects on its own without emitting this again.
+
+```js
+boss.on('listening', ({ attempts }) => {
+  if (attempts > 1) logger.info(`LISTEN/NOTIFY listener established after ${attempts} attempts`)
+})
+```
+
 ## `bam`
 
-Emitted when a boss async migration (BAM) command changes status. BAM commands are database operations, such as index builds, that run asynchronously after schema migrations.
+Emitted when a boss async migration (BAM) command changes status. BAM commands are database operations, such as index builds and data migrations, that run asynchronously after schema migrations.
 
 ```js
 boss.on('bam', event => {
@@ -160,10 +171,11 @@ The event payload contains:
 {
   id: '550e8400-e29b-41d4-a716-446655440000',
   name: 'create-index',
-  status: 'completed',  // 'in_progress', 'completed', or 'failed'
+  status: 'completed',  // 'in_progress', 'completed', 'failed' or 'rejected'
   queue: 'my-queue',    // queue name if applicable
   table: 'j1a2b3c4...', // target table name
-  error: undefined      // error message if status is 'failed'
+  error: undefined,     // error message if status is 'failed' or 'rejected'
+  commandSha256: undefined // SHA-256 of the command's text if status is 'rejected'
 }
 ```
 

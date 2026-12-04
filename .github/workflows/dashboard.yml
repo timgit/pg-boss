@@ -14,6 +14,9 @@ on:
 
 name: Dashboard CI
 
+permissions:
+  contents: read
+
 jobs:
   test:
     runs-on: ubuntu-latest

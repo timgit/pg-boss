@@ -125,7 +125,7 @@ Three tiles sit above the list:
 
 ### Migrations
 
-Status of boss async migrations (BAM), the schema changes such as concurrent index builds that pg-boss runs outside the install transaction. The page lists each command's version, target table and status, and filters by status. Each command's page shows the SQL that was (or will be) executed, any error message, and the times the command was queued, started and ended.
+Status of boss async migrations (BAM), the commands such as concurrent index builds and data migrations that pg-boss runs outside the install transaction. The page lists each command's version, target table and status, and filters by status. Each command's page shows the SQL that was (or will be) executed, any error message, and the times the command was queued, started and ended.
 
 ![Migrations page](./images/dashboard-migrations.webp){.light-only}
 ![Migrations page](./images/dashboard-migrations-dark.webp){.dark-only}
@@ -149,10 +149,11 @@ Dashboard 2.x reads a database on pg-boss schema version 32 or later (pg-boss 12
 
 The dashboard does not migrate your schema. It doesn't appear in [`getInstances()`](./api/ops.md#getinstances-options), because it starts no pg-boss instance of its own.
 
-Releases before 2.0 were each built for one schema version and only work against a database on that version. Opening a job on another version fails with `pg-boss database requires migrations`:
+Releases before 2.0 were each built for one schema version. Through 1.15.x, a release works only against a database on that version. Opening a job on another version fails with `pg-boss database requires migrations`. From 1.16.0, a 1.x release also works against a newer schema, without showing what the newer schema adds. Each release's versions:
 
 | Dashboard | pg-boss | Schema version |
 | - | - | - |
+| 1.16.x | 12.41.x | 48 |
 | 1.15.x | 12.40.x | 48 |
 | 1.14.x | 12.39.x | 47 |
 | 1.13.x | 12.38.x | 46 |

@@ -182,10 +182,17 @@ function isConnectionError (err: unknown): boolean {
   return typeof message === 'string' && CONNECTION_ERROR_MESSAGE.test(message)
 }
 
+// The wait before a LISTEN/NOTIFY listener's next attempt to connect: 1 second, doubling to at most
+// 30 seconds. `retry` counts the attempts already made, from 0.
+function listenRetryDelayMs (retry: number): number {
+  return Math.min(30_000, 1000 * 2 ** Math.min(retry, 5))
+}
+
 export {
   clockDelay,
   delay,
   isConnectionError,
+  listenRetryDelayMs,
   normalizeSchemaName,
   resolveSchemaName,
   resolveWithinSeconds,

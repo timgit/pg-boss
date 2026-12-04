@@ -1,18 +1,25 @@
 import { describe, it } from 'vitest'
+import { createHash } from 'node:crypto'
 import pg from 'pg'
 import { ctx, expect } from './hooks.ts'
 import * as helper from './testHelper.ts'
 import * as plans from '../src/plans.ts'
 import Bam from '../src/bam.ts'
+import { getAll, getAllForConfig, isMigrationBamCommand } from '../src/migrationStore.ts'
+import packageJson from '../package.json' with { type: 'json' }
+import type * as types from '../src/types.ts'
 import Db from '../src/db.ts'
 import { systemClock } from '../src/clock.ts'
 import { PgBoss, TestClock } from '../src/index.ts'
 import { delay } from '../src/tools.ts'
 
+// These tests queue their own commands, which no migration enqueues. The check that refuses such a
+// command has its own tests under 'command check'.
 const bamConfig = {
   noDefault: true,
   bamIntervalSeconds: 1,
-  __test__bypass_bam_interval_check: true
+  __test__bypass_bam_interval_check: true,
+  __test__run_any_bam_command: true
 }
 
 // CockroachDB spells each indexed column with its direction, as in `(a ASC)`, where Postgres writes
@@ -934,7 +941,7 @@ describe('bam', function () {
       await pool.executeSql(`INSERT INTO ${ctx.schema}.bam (name, version, status, table_name, command) VALUES ('cmd', 27, 'pending', 'job_common', 'SELECT 1')`)
       await pool.executeSql(`UPDATE ${ctx.schema}.version SET bam_on = NULL`)
 
-      ctx.boss = new PgBoss(helper.getConfig({ ...ctx.bossConfig, db, bamIntervalSeconds: 1, __test__bypass_bam_interval_check: true }))
+      ctx.boss = new PgBoss(helper.getConfig({ ...ctx.bossConfig, db, bamIntervalSeconds: 1, __test__bypass_bam_interval_check: true, __test__run_any_bam_command: true }))
       const errors: Error[] = []
       ctx.boss.on('error', err => errors.push(err))
       await ctx.boss.start()
@@ -1020,7 +1027,8 @@ describe('bam', function () {
         migrate: true,
         clock: systemClock,
         noIndexProgressView: helper.isCockroachDb,
-        noAdvisoryLocks: helper.isCockroachDb
+        noAdvisoryLocks: helper.isCockroachDb,
+        __test__run_any_bam_command: true
       } as any)
 
       const events: any[] = []
@@ -1768,5 +1776,206 @@ describe('bam', function () {
       expect(completedEvent).toBeDefined()
       expect(completedEvent.error).toBeUndefined()
     }, 10000)
+  })
+
+  describe('command check', function () {
+    // The bam settings without the test override. The runner checks every command it claims.
+    const checkedConfig = { noDefault: true, bamIntervalSeconds: 1, __test__bypass_bam_interval_check: true }
+
+    async function insertRow (row: { name: string, version: number, table: string, command: string }) {
+      const db = await helper.getDb()
+      await db.executeSql(`
+        INSERT INTO ${ctx.schema}.bam (name, version, status, table_name, command)
+        VALUES ($1, $2, 'pending', $3, $4)
+      `, [row.name, row.version, row.table, row.command])
+      await db.close()
+    }
+
+    async function tableExists (table: string) {
+      const db = await helper.getDb()
+      const { rows } = await db.executeSql(`SELECT to_regclass('${ctx.schema}.${table}') IS NOT NULL AS found`)
+      await db.close()
+      return rows[0].found
+    }
+
+    // The newest migration's first index build, as its enqueue wrote it to the bam table: verbatim
+    // when pinned to a table, and through the database's own job_table_format() otherwise.
+    async function migrationRow () {
+      const migration = getAllForConfig(ctx.bossConfig)
+        .filter(m => m.async?.some(cmd => typeof cmd !== 'string' && cmd.command.startsWith('CREATE')))
+        .sort((a, b) => b.version - a.version)[0]
+      const cmd = migration.async!.find(cmd => typeof cmd !== 'string' && cmd.command.startsWith('CREATE')) as types.AsyncMigrationCommand
+
+      if (cmd.table) {
+        return { name: cmd.name, version: migration.version, table: cmd.table, command: cmd.command }
+      }
+
+      const db = await helper.getDb()
+      const { rows } = await db.executeSql(`SELECT ${ctx.schema}.job_table_format($1, 'job_common') AS command`, [cmd.command])
+      await db.close()
+
+      return { name: cmd.name, version: migration.version, table: 'job_common', command: rows[0].command }
+    }
+
+    it('should reject a command no migration enqueued without running it', async function () {
+      const boss = ctx.boss = await helper.start({ ...ctx.bossConfig, ...checkedConfig })
+      const errors: Error[] = []
+      boss.on('error', err => errors.push(err))
+
+      const command = `CREATE TABLE ${ctx.schema}.forged_by_bam (id int)`
+      const sha256 = createHash('sha256').update(command).digest('hex')
+      await insertRow({ name: 'forged', version: 27, table: 'job_common', command })
+
+      const event = waitForBamEvent(boss, 'forged', 'rejected')
+      await triggerBamPoll(ctx.schema)
+      const bamEvent = await event
+      expect(bamEvent.error).toContain('does not match a pg-boss migration')
+      expect(bamEvent.commandSha256).toBe(sha256)
+
+      const [entry] = (await boss.getBamEntries()).filter(e => e.name === 'forged')
+      expect(entry.status).toBe('rejected')
+      expect(await tableExists('forged_by_bam')).toBe(false)
+
+      // The message names the command by hash and length. The error carries the text itself.
+      const rejection: any = errors.find(err => err.message.includes('does not match a pg-boss migration'))
+      expect(rejection.message).toContain(`command sha256 ${sha256}, ${Buffer.byteLength(command)} bytes`)
+      expect(rejection.message).not.toContain(command)
+      expect(rejection.command).toBe(command)
+      expect(rejection.commandSha256).toBe(sha256)
+      expect(rejection.commandTruncated).toBe(false)
+    }, 10000)
+
+    it('should cut a long rejected command in its error and hash all of it', async function () {
+      const boss = ctx.boss = await helper.start({ ...ctx.bossConfig, ...checkedConfig })
+      const errors: any[] = []
+      boss.on('error', err => errors.push(err))
+
+      const command = `SELECT '${'x'.repeat(3000)}'`
+      await insertRow({ name: 'forged_long', version: 27, table: 'job_common', command })
+
+      const event = waitForBamEvent(boss, 'forged_long', 'rejected')
+      await triggerBamPoll(ctx.schema)
+      await event
+
+      const rejection = errors.find(err => err.message.includes('does not match a pg-boss migration'))
+      expect(rejection.command).toBe(command.slice(0, 2000))
+      expect(rejection.commandTruncated).toBe(true)
+      expect(rejection.commandSha256).toBe(createHash('sha256').update(command).digest('hex'))
+    }, 10000)
+
+    it('should reject a migration command with SQL added to it', async function () {
+      const boss = ctx.boss = await helper.start({ ...ctx.bossConfig, ...checkedConfig })
+      boss.on('error', () => {})
+
+      const row = await migrationRow()
+      await insertRow({ ...row, command: `${row.command}; CREATE TABLE ${ctx.schema}.forged_by_bam (id int)` })
+
+      const event = waitForBamEvent(boss, row.name, 'rejected')
+      await triggerBamPoll(ctx.schema)
+      await event
+
+      expect(await tableExists('forged_by_bam')).toBe(false)
+    }, 10000)
+
+    it('should not claim a row a newer schema version enqueued, and should run the commands behind it', async function () {
+      const boss = ctx.boss = await helper.start({ ...ctx.bossConfig, ...checkedConfig })
+      boss.on('error', () => {})
+
+      const row = await migrationRow()
+      await insertRow({ name: 'from_newer_release', version: packageJson.pgboss.schema + 1, table: row.table, command: 'SELECT 1' })
+      await insertRow(row)
+
+      const event = waitForBamEvent(boss, row.name, 'completed')
+      await triggerBamPoll(ctx.schema)
+      await event
+
+      const [newer] = (await boss.getBamEntries()).filter(e => e.name === 'from_newer_release')
+      expect(newer.status).toBe('pending')
+      expect(newer.startedOn).toBeFalsy()
+    }, 10000)
+
+    it('should leave a row from a retired migration in place', async function () {
+      // Retiring every migration up to the newest async one leaves its rows below the instance's
+      // versions. The row matches that migration, but the instance no longer carries it. The first
+      // instance only installs the schema that migrationRow() reads.
+      ctx.boss = await helper.start({ ...ctx.bossConfig, noDefault: true })
+      await ctx.boss.stop()
+
+      const row = await migrationRow()
+      const migrations = getAllForConfig(ctx.bossConfig).filter(m => m.version > row.version)
+      const boss = ctx.boss = await helper.start({ ...ctx.bossConfig, ...checkedConfig, migrations })
+      const events: any[] = []
+      boss.on('bam', event => events.push(event))
+      boss.on('error', () => {})
+
+      await insertRow(row)
+      await triggerBamPoll(ctx.schema)
+      await helper.until(async () => {
+        const db = await helper.getDb()
+        const { rows } = await db.executeSql(`SELECT bam_on FROM ${ctx.schema}.version`)
+        await db.close()
+        return rows[0].bam_on !== null && !boss.isBamWorking()
+      })
+
+      const [entry] = (await boss.getBamEntries()).filter(e => e.name === row.name)
+      expect(entry.status).toBe('pending')
+      expect(entry.startedOn).toBeFalsy()
+      expect(events.filter(e => e.name === row.name)).toEqual([])
+    }, 10000)
+
+    it('should match a command only under its own version, name and table', function () {
+      const migrations = getAll('pgboss')
+      const migration = migrations.find(m => m.version === 46)!
+      const cmd = migration.async!.find(c => typeof c !== 'string' && c.name === 'created_index_build') as types.AsyncMigrationCommand
+      const command = cmd.command.replace(/\.job\b/g, '.job_common').replace(/\bjob_i(\d+)/g, 'job_common_i$1')
+      const partition = `j${'0a'.repeat(28)}`
+      const row = { version: 46, name: 'created_index_build', table: 'job_common', command }
+
+      expect(isMigrationBamCommand(migrations, row)).toBe(true)
+      // CockroachDB returns the version column as a string.
+      expect(isMigrationBamCommand(migrations, { ...row, version: '46' })).toBe(true)
+      expect(isMigrationBamCommand(migrations, { ...row, version: 45 })).toBe(false)
+      expect(isMigrationBamCommand(migrations, { ...row, name: 'live_index_build' })).toBe(false)
+      expect(isMigrationBamCommand(migrations, { ...row, table: 'queue' })).toBe(false)
+      expect(isMigrationBamCommand(migrations, { ...row, table: `${partition}; DROP TABLE x` })).toBe(false)
+      expect(isMigrationBamCommand(migrations, { ...row, command: `${command};` })).toBe(false)
+      expect(isMigrationBamCommand(migrations, {
+        ...row,
+        table: partition,
+        command: cmd.command.replace(/\.job\b/g, `.${partition}`).replace(/\bjob_i(\d+)/g, `${partition}_i$1`)
+      })).toBe(true)
+    })
+
+    // job_table_format() writes the row text for every enqueue that fans out, and the check rebuilds
+    // that text in JavaScript. Every async command of every migration is compared with the function's
+    // output, for job_common and for a partition.
+    helper.itPostgresOnly('should accept the text job_table_format() writes for every migration', async function () {
+      ctx.boss = await helper.start({ ...ctx.bossConfig, noDefault: true })
+      await ctx.boss.stop()
+
+      const migrations = getAll(ctx.schema)
+      const db = await helper.getDb()
+
+      try {
+        for (const migration of migrations) {
+          for (const cmd of migration.async ?? []) {
+            if (typeof cmd !== 'string' && cmd.table) continue
+
+            const legacy = typeof cmd === 'string' ? cmd.replace(/\$VERSION\$/g, String(migration.version)) : null
+            const name = legacy ? legacy.match(/job_table_run_async\(\s*'([^']+)'/)![1] : (cmd as types.AsyncMigrationCommand).name
+            const body = legacy ? legacy.match(/\$\$([\s\S]*?)\$\$/)![1] : (cmd as types.AsyncMigrationCommand).command
+            const pinned = legacy?.match(/\$\$\s*,\s*'([^']+)'/)?.[1]
+
+            for (const table of pinned ? [pinned] : ['job_common', `j${'0a'.repeat(28)}`]) {
+              const { rows } = await db.executeSql(`SELECT ${ctx.schema}.job_table_format($1, $2) AS command`, [body, table])
+              const row = { version: migration.version, name, table, command: rows[0].command }
+              expect(isMigrationBamCommand(migrations, row), `v${migration.version} ${name} on ${table}`).toBe(true)
+            }
+          }
+        }
+      } finally {
+        await db.close()
+      }
+    })
   })
 })

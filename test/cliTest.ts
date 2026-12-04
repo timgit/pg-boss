@@ -453,7 +453,7 @@ describePglite('cli', function () {
           const result = runCli(['migrate', '--connection-string', connectionString, '--schema', schema])
 
           expect(result.code).toBe(1)
-          expect(result.stderr).toContain(`is at version ${currentSchemaVersion}, but an index build failed: job_i16 refused`)
+          expect(result.stderr).toContain(`is at version ${currentSchemaVersion}, but a background migration command failed: job_i16 refused`)
           expect(result.stderr).toMatch(/i16 ON/)
           expect(result.stderr).toMatch(/i17 ON/)
           expect(result.stderr).not.toMatch(/i15 ON/)

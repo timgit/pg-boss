@@ -33,7 +33,7 @@ Every command reads its connection from the same sources (see [Connection Config
 
 ### `migrate`
 
-Brings the schema up to the latest version by running any pending migrations in order. If pg-boss is not yet installed, `migrate` creates the schema first (equivalent to `create`). On a schema that's already current, it reports the schema as current and changes nothing. `migrate` inlines async index builds (normally run by the background worker) as `CREATE INDEX CONCURRENTLY` statements and fans them out across every partitioned queue table. A migration run needs no live worker. The index builds run after the migration commits. If a build fails, `migrate` exits with an error that lists the builds left to run by hand. Pass `--dry-run` to print the SQL without executing it. The SQL is rendered from the database's actual current version.
+Brings the schema up to the latest version by running any pending migrations in order. If pg-boss is not yet installed, `migrate` creates the schema first (equivalent to `create`). On a schema that's already current, it reports the schema as current and changes nothing. `migrate` inlines the commands a migration leaves for the background worker, such as `CREATE INDEX CONCURRENTLY` builds, and fans them out across every partitioned queue table. A migration run needs no live worker. The inlined commands run after the migration commits. If one fails, `migrate` exits with an error that lists the commands left to run by hand. Pass `--dry-run` to print the SQL without executing it. The SQL is rendered from the database's actual current version.
 
 ```bash
 pg-boss migrate --connection-string postgres://localhost/myapp
@@ -136,7 +136,7 @@ Prints SQL to stdout without touching the database. Use the SQL for review, manu
 | Subcommand | Output |
 |------------|--------|
 | `create` (alias `construct`) | SQL to install the schema at the latest version |
-| `migrate` (default) | SQL to migrate from version 0 to the latest, with async index builds inlined |
+| `migrate` (default) | SQL to migrate from version 0 to the latest, with async commands inlined |
 | `rollback` | SQL to roll back one version from the latest |
 | `uninstall` | SQL to remove every pg-boss object, for a schema pg-boss shares with other objects |
 

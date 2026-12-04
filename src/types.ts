@@ -15,7 +15,8 @@ export type Events = {
   wip: 'wip',
   stopped: 'stopped',
   bam: 'bam',
-  flow: 'flow'
+  flow: 'flow',
+  listening: 'listening'
 }
 
 export interface IDatabase {
@@ -616,14 +617,10 @@ export interface ConstructorOptions extends DatabaseOptions, SchedulingOptions, 
    */
   clock?: Clock;
   /**
-   * Enables the LISTEN/NOTIFY listener so workers on notify-enabled queues are woken
-   * the moment a job is created, instead of waiting out their polling interval. This
-   * holds one dedicated database connection for listening. Polling always remains active
-   * as a correctness floor. Requires a pg-boss-owned pool (or an adapter that supports
-   * `listen`) and a session-pinned connection. It will not work through PgBouncer in
-   * transaction pooling mode. When it can't be established, pg-boss emits a `warning` and
-   * continues polling only. Opt in per queue via the queue's `notify` option.
+   * Wakes workers on queues with `notify` through LISTEN/NOTIFY when a job is created, while polling continues.
+   * Holds one dedicated, session-pinned connection, which PgBouncer in transaction pooling mode can't provide.
    * @default false
+   * @see https://pgboss.io/api/constructor#uselistennotify
    */
   useListenNotify?: boolean;
   /**
@@ -670,6 +667,8 @@ export interface ConstructorOptions extends DatabaseOptions, SchedulingOptions, 
   __test__delay_bam_ms?: number;
   /** @internal */
   __test__delay_bam_claim_ms?: number;
+  /** @internal Runs bam rows that no migration enqueued, for tests that queue their own commands. */
+  __test__run_any_bam_command?: boolean;
   /** @internal */
   __test__delay_flow_ms?: number;
   /** @internal */
@@ -1703,7 +1702,7 @@ export type UpdateQueueOptions = Omit<Queue, 'name' | 'partition' | 'policy' | '
 
 export interface Warning { message: string, data: object }
 
-export type WarningType = 'slow_query' | 'queue_backlog' | 'queue_paused' | 'clock_skew' | 'listen_notify_unavailable' | 'invalid_schedule' | 'index_bloat' | 'xmin_horizon' | 'autovacuum_disabled' | 'monitor_backoff' | 'transactional_pool_headroom' | 'transaction_timeout_probe' | 'start_retry' | 'handler_overrun'
+export type WarningType = 'slow_query' | 'queue_backlog' | 'queue_paused' | 'clock_skew' | 'listen_notify_unavailable' | 'invalid_schedule' | 'index_bloat' | 'xmin_horizon' | 'autovacuum_disabled' | 'monitor_backoff' | 'transactional_pool_headroom' | 'transaction_timeout_probe' | 'start_retry' | 'schema_newer' | 'handler_overrun'
 
 /**
  * A warning written to the `warning` table, as returned by `getWarnings()`.
@@ -1755,7 +1754,7 @@ export interface BamEntry {
   id: string
   name: string
   version: number
-  status: 'pending' | 'in_progress' | 'completed' | 'failed'
+  status: 'pending' | 'in_progress' | 'completed' | 'failed' | 'rejected'
   queue?: string
   table: string
   command: string
@@ -1925,11 +1924,19 @@ export interface BamEvent {
   queue?: string
   table: string
   error?: string
+  /** SHA-256 of a rejected command's text, in hex. Set only when `status` is `rejected`. */
+  commandSha256?: string
+}
+
+export interface ListeningEvent {
+  /** How many attempts since `start()` it took to establish the listener. 1 means the first attempt succeeded. */
+  attempts: number
 }
 
 export type PgBossEventMap = {
   error: [error: Error]
   warning: [warning: Warning]
+  listening: [data: ListeningEvent]
   wip: [data: WipData[]]
   stopped: []
   bam: [data: BamEvent]

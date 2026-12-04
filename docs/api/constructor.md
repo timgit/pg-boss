@@ -144,7 +144,7 @@ Bool, default false
 
 Enables a `LISTEN/NOTIFY` listener that wakes workers on notify-enabled queues the moment a job is created, before their `pollingIntervalSeconds` runs out. The listener lowers latency on top of polling. A missed notification doesn't lose a job, because polling always stays active as a fallback. See [Low-latency dispatch with LISTEN/NOTIFY](./workers.md#low-latency-dispatch-with-listen-notify) for how it works and for the per-queue `notify` option that controls which queues emit notifications.
 
-This option holds one dedicated database connection open for listening. It needs a session-pinned connection, which the built-in connection pool and a `db` adapter that implements `listen` both provide. The listener can't run through PgBouncer in transaction or statement pooling mode, because those modes disable `LISTEN/NOTIFY`. When pg-boss can't establish a listener, it emits a [`warning`](./events.md#warning) event of type `listen_notify_unavailable` and continues with polling only.
+This option holds one dedicated database connection open for listening. It needs a session-pinned connection, which the built-in connection pool and a `db` adapter that implements `listen` both provide. The listener can't run through PgBouncer in transaction or statement pooling mode, because those modes disable `LISTEN/NOTIFY`. When pg-boss can't establish a listener, it emits a [`warning`](./events.md#warning) event of type `listen_notify_unavailable` and polls while it retries the listener with backoff. It emits [`listening`](./events.md#listening) once the listener is established.
 
 ### `notifyHeartbeatIntervalMs`
 
@@ -182,7 +182,9 @@ Set to false to stop this instance from monitoring or creating scheduled jobs. T
 
 Bool, default true
 
-Set to false to skip schema migrations during `start()`. If schema migrations exist, `start()` throws an error and blocks usage. Turn it off only when the configured user account doesn't have privileges to change the schema.
+When true, `start()` installs the schema or migrates it to the version this release uses. The instance also runs the commands that migrations leave for the background, such as index builds and data migrations (see [`getBamStatus()`](./ops.md#getbamstatus)). Set it to false for an instance whose database role can't change the schema, as described in [Runtime roles](../install.md#runtime-roles).
+
+With `migrate: false`, `start()` throws when the schema isn't installed or is older than the version this release uses. Either setting accepts a newer schema, and `start()` then emits a [`schema_newer`](./events.md#startup-and-configuration-warnings) warning. See [Upgrades](../install.md#upgrades).
 
 ### `superviseIntervalSeconds`
 

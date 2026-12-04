@@ -337,6 +337,7 @@ export const BAM_STATUSES = [
   'in_progress',
   'completed',
   'failed',
+  'rejected',
 ] as const
 
 export type BamStatusValue = (typeof BAM_STATUSES)[number]
@@ -355,6 +356,7 @@ export const BAM_STATUS_VARIANTS: Record<BamStatusValue, BadgeVariant> = {
   in_progress: 'primary',
   completed: 'success',
   failed: 'error',
+  rejected: 'error',
 }
 
 // Human-readable labels for BAM statuses
@@ -363,6 +365,7 @@ export const BAM_STATUS_LABELS: Record<BamStatusValue, string> = {
   in_progress: 'In Progress',
   completed: 'Completed',
   failed: 'Failed',
+  rejected: 'Rejected',
 }
 
 // Filter options for BAM statuses (for dropdowns)

@@ -314,7 +314,7 @@ await boss.send('email-welcome', { to: 'new@user.com' })
 
 - Only **immediately-available** jobs emit a notification. Future-dated jobs (`startAfter`, `sendAfter()`, throttling/debouncing) and jobs blocked by [flow](./jobs.md) dependencies are picked up by polling once they become eligible.
 - A NOTIFY is emitted transactionally with the insert and fires on commit. When you create jobs inside your own transaction via the `db` option, the notification commits atomically with your transaction.
-- The listener needs a **session-pinned** connection. The listener works with the built-in pool and with a `db` adapter that implements `listen`, but **not** through PgBouncer in transaction or statement pooling mode, which disables `LISTEN/NOTIFY`. When a listener cannot be established, pg-boss emits a [`warning`](./events.md#warning) of type `listen_notify_unavailable` and continues polling only.
+- The listener needs a **session-pinned** connection. The listener works with the built-in pool and with a `db` adapter that implements `listen`, but **not** through PgBouncer in transaction or statement pooling mode, which disables `LISTEN/NOTIFY`. When a listener cannot be established, pg-boss emits a [`warning`](./events.md#warning) of type `listen_notify_unavailable` and polls while it retries the listener with backoff. It emits [`listening`](./events.md#listening) once the listener is established.
 - Multiple pg-boss instances (and other services) on the same database do not collide, because the notification channel is namespaced per `schema`.
 
 ### `work(name, handler)`

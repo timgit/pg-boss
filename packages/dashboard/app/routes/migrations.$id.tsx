@@ -80,7 +80,13 @@ interface Moment {
 function Timeline ({ entry, now }: { entry: BamEntryResult, now: Date }) {
   const ago = (value: Date | string) => `${formatSpan(now.getTime() - new Date(value).getTime())} ago`
   const moments: Moment[] = [
-    { key: 'queued', dot: 'neutral', title: 'Queued', detail: `${ago(entry.createdOn)} · ${clock(entry.createdOn, now)} · by the upgrade to version ${entry.version}` },
+    {
+      key: 'queued',
+      dot: 'neutral',
+      title: 'Queued',
+      // A rejected row matches no command a migration queued. It names a version, but that upgrade didn't queue it.
+      detail: `${ago(entry.createdOn)} · ${clock(entry.createdOn, now)} · ${entry.status === 'rejected' ? `names version ${entry.version}` : `by the upgrade to version ${entry.version}`}`,
+    },
   ]
 
   if (entry.startedOn) {
@@ -104,6 +110,9 @@ function Timeline ({ entry, now }: { entry: BamEntryResult, now: Date }) {
         : 'When it ended was not recorded',
     })
     moments.push({ key: 'retry', dot: 'next', title: 'Tried again by itself', detail: 'Once no migration is pending. If the cause is still there, it fails the same way', muted: true })
+  } else if (entry.status === 'rejected') {
+    moments.push({ key: 'rejected', dot: 'failed', title: 'Rejected', detail: entry.completedOn ? `${clock(entry.completedOn, now)} · not run` : 'Not run' })
+    moments.push({ key: 'never', dot: 'next', title: 'Never runs', detail: 'Its command matches no pg-boss migration. Commands queued after it by the same upgrade, on the same table, wait behind it', muted: true })
   }
 
   return (
@@ -148,7 +157,7 @@ export default function MigrationDetail ({ loaderData }: Route.ComponentProps) {
         )}
       />
 
-      {entry.status === 'failed' && entry.error && (
+      {(entry.status === 'failed' || entry.status === 'rejected') && entry.error && (
         <section aria-label="Error" className="grid gap-1.5 rounded-[10px] border border-[var(--state-failed-fg)]/40 bg-[var(--state-failed-bg)] px-5 py-4">
           <h2 className={cn(eyebrow, 'text-[var(--state-failed-fg)]')}>Error</h2>
           <pre className="whitespace-pre-wrap break-words font-mono text-[13px] text-[var(--text-primary)]">{entry.error}</pre>

@@ -31,5 +31,4 @@ maintenance, security response and support that its one maintainer provides.
 
 - [TruckSmarter](https://trucksmarter.com/)
 - [Stacker News](https://stacker.news/)
-- [bhaugeea](https://github.com/bhaugeea)
 - [Prosper Health](https://www.prosperhealth.io/)
