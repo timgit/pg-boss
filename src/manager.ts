@@ -2738,11 +2738,14 @@ class Manager extends EventEmitter implements types.EventsMixin {
   private mapCompletionDataArg (data?: unknown) {
     if (data === null || typeof data === 'undefined' || typeof data === 'function') { return null }
 
-    const result = (typeof data === 'object' && !Array.isArray(data))
+    const result = stringify((typeof data === 'object' && !Array.isArray(data))
       ? data
-      : { value: data }
+      : { value: data })
 
-    return stringify(result)
+    // An object's toJSON() can return something else. A Date or a URL becomes a string here.
+    return (typeof result === 'object' && !Array.isArray(result))
+      ? result
+      : { value: result }
   }
 
   private mapCommandResponse (ids: string[], result: { rows: any[] } | null): types.CommandResponse {
