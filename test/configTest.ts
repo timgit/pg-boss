@@ -216,6 +216,25 @@ describe('config', function () {
     expect(() => new PgBoss(config)).toThrow()
   })
 
+  it('treats options set to undefined as their defaults', function () {
+    const resolved = Attorney.getConfig({
+      connectionString: 'postgres://localhost/db',
+      schedule: undefined,
+      supervise: undefined,
+      migrate: undefined,
+      createSchema: undefined,
+      useListenNotify: undefined,
+      reindex: undefined
+    })
+
+    expect(resolved.schedule).toBe(true)
+    expect(resolved.supervise).toBe(true)
+    expect(resolved.migrate).toBe(true)
+    expect(resolved.createSchema).toBe(true)
+    expect(resolved.useListenNotify).toBe(false)
+    expect(resolved.reindex).toBe(true)
+  })
+
   describe('clock', function () {
     const stubClock = () => ({
       now: () => 0,
