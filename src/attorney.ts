@@ -141,6 +141,11 @@ function pinZonelessDateTime (value: string) {
   return ISO_DATE.test(value) && ZONELESS_TIME.test(value.slice(10)) ? value + 'Z' : value
 }
 
+// An option set to undefined counts as not set.
+function withoutUndefined (options: object): Record<string, any> {
+  return Object.fromEntries(Object.entries(options).filter(([, value]) => value !== undefined))
+}
+
 function checkSendArgs (args: any): types.Request {
   let name, data, options
 
@@ -168,7 +173,7 @@ function checkSendArgs (args: any): types.Request {
   assert(name, 'boss requires all jobs to have a queue name')
   assert(typeof options === 'object', 'options should be an object')
 
-  options = { ...options }
+  options = withoutUndefined(options)
 
   assert(!('priority' in options) || (Number.isInteger(options.priority)), 'priority must be an integer')
   options.priority = options.priority || 0
@@ -219,7 +224,7 @@ function checkUpdateArgs (args: any, { upsert = false } = {}): types.Request {
   assert(name, 'boss requires all jobs to have a queue name')
   assert(typeof data !== 'function', `${verb} cannot accept a function as the payload.  Did you intend to use work()?`)
 
-  const options = { ...(rawOptions || {}) }
+  const options = withoutUndefined(rawOptions || {})
   assert(typeof options === 'object', 'options should be an object')
 
   const { id, singletonKey, match } = options as types.UpdateOptions

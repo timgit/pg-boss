@@ -104,6 +104,27 @@ describe('config', function () {
     })
   })
 
+  describe('job options set to undefined', function () {
+    const options = {
+      priority: undefined,
+      retryLimit: undefined,
+      expireInSeconds: undefined,
+      retentionSeconds: undefined,
+      deleteAfterSeconds: undefined
+    }
+
+    it('send() treats them as not set', function () {
+      const { options: resolved } = Attorney.checkSendArgs(['queue', null, options])
+      expect(resolved.priority).toBe(0)
+      expect('retryLimit' in resolved).toBe(false)
+    })
+
+    it('update() treats them as not set', function () {
+      const { options: resolved } = Attorney.checkUpdateArgs(['queue', null, { id: 'a', ...options }])
+      expect(Object.keys(resolved)).toEqual(['id'])
+    })
+  })
+
   describe('expiration limit', function () {
     const MAX_EXPIRE_SECONDS = Attorney.POLICY.MAX_JOB_EXPIRATION_DAYS * 86400
 
