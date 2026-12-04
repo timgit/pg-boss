@@ -96,7 +96,7 @@ function loadConfigFile (configPath?: string): CliConfig {
   // A file named with --config is required. Only the default locations are optional.
   if (configPath !== undefined) {
     // The value is not printed here, because it can hold a password.
-    if (/^[a-z][a-z0-9+.-]*:\/\//i.test(configPath)) {
+    if (/^\s*[a-z][a-z0-9+.-]*:\/\//i.test(configPath)) {
       console.error('Error: --config (-c) takes a config file path. Pass a connection string with --connection-string.')
       process.exit(1)
     }

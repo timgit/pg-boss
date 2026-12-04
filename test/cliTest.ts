@@ -253,8 +253,11 @@ describePglite('cli', function () {
       })
     })
 
-    it('should error without printing it when --config is given a connection string', async function () {
-      const result = await execCli(['plans', 'create', '-c', 'postgres://user:secret@localhost/db'], {
+    it.each([
+      'postgres://user:secret@localhost/db',
+      ' postgres://user:secret@localhost/db'
+    ])('should error without printing it when --config is given a connection string (%j)', async function (value) {
+      const result = await execCli(['plans', 'create', '-c', value], {
         expectedErrorMessage: 'Pass a connection string with --connection-string'
       })
 
