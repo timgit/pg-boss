@@ -273,10 +273,12 @@ function withoutStatusColumns (rows: any[], columns: string[]): any[] {
 
 // A fetch with a group option reads at most this many waiting jobs, or 4 batches, in its first step.
 const GROUP_FETCH_MIN_WINDOW = 500
-// The most waiting groups one group hop visits.
+// A group hop stops once this many visited groups can take a job.
 const GROUP_FETCH_MAX_GROUPS = 50
+// The most waiting groups one group hop visits, skipped ones included.
+const GROUP_FETCH_MAX_VISITS = 500
 // How often, per queue in this process, a short group fetch runs the full scan in place of the hop.
-// This bounds how long an ungrouped job behind a skipped group's backlog waits.
+// A full scan that claims an ungrouped job runs again on the next short fetch.
 const GROUP_FETCH_FULL_SCAN_MS = 60_000
 
 class Manager extends EventEmitter implements types.EventsMixin {
@@ -2702,8 +2704,9 @@ class Manager extends EventEmitter implements types.EventsMixin {
    * waiting jobs. When the group filters left that window short, the group hop fetches the rest of the
    * batch. The hop passes over a skipped group's backlog in one index seek. Once per
    * GROUP_FETCH_FULL_SCAN_MS per queue, today's full scan runs in place of the hop. That claims an
-   * ungrouped job that sits past the window. The full scan also runs whenever the window fell short
-   * for another reason, or job_i18 is not valid yet on this table.
+   * ungrouped job that sits past the window. A full scan that claims an ungrouped job runs again on
+   * the next short fetch. It also runs whenever the window fell short for another reason, or
+   * job_i18 is not valid yet on this table.
    */
   async #fetchGrouped (db: types.IDatabase, options: plans.FetchJobOptions, localGroups?: LocalGroups): Promise<any[]> {
     const { limit } = options
@@ -2759,12 +2762,19 @@ class Manager extends EventEmitter implements types.EventsMixin {
     const fullScanDue = now - (this.#groupFullScanAt.get(name) ?? -Infinity) >= GROUP_FETCH_FULL_SCAN_MS
 
     if (!hop || fullScanDue) {
+      // Set before the scan runs. Concurrent fetches in this process then take the hop, and a scan
+      // that keeps failing runs at most once a minute.
       this.#groupFullScanAt.set(name, now)
-      return this.#runFetch(db, plans.fetchNextJob(rest, noSkipLocked))
+      const rows = await this.#runFetch(db, plans.fetchNextJob(rest, noSkipLocked))
+
+      // More ungrouped jobs can wait behind the one claimed. The hop never reads them.
+      if (rows.some(row => row.groupId == null)) this.#groupFullScanAt.delete(name)
+
+      return rows
     }
 
     const cursor = this.#groupHopCursors.get(name) ?? null
-    const rows = await this.#runFetch(db, plans.fetchGroupHop(rest, noSkipLocked, { cursor, maxGroups: GROUP_FETCH_MAX_GROUPS, ...local }))
+    const rows = await this.#runFetch(db, plans.fetchGroupHop(rest, noSkipLocked, { cursor, maxGroups: GROUP_FETCH_MAX_GROUPS, maxVisits: GROUP_FETCH_MAX_VISITS, ...local }))
     const nextCursor = rows[0]?.__cursor
 
     if (nextCursor != null) this.#groupHopCursors.set(name, nextCursor)

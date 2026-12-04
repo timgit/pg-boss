@@ -188,6 +188,79 @@ describe('group fetch behind a skipped group backlog', function () {
     expect(ran).toEqual(['window', 'hop', 'window', 'scan'])
   })
 
+  it('runs the full scan on each short fetch while it keeps claiming ungrouped jobs', async function () {
+    const clock = new TestClock()
+    ctx.boss = await helper.start({ ...ctx.bossConfig, clock })
+
+    await seedBusyGroup(ctx.boss, ctx.schema, clock)
+
+    const ungrouped = Array.from({ length: 12 }, (_, i) => `u${String(i).padStart(2, '0')}`)
+    await ctx.boss.insert(ctx.schema, ungrouped.map(id => ({ data: { id } })))
+    // seedBusyGroup's last fetch ran this minute's full scan. The first fetch below needs the next one.
+    await clock.setTime(clock.now() + 60_000)
+
+    const ran = watchFetches(ctx.boss)
+    const claimed: string[] = []
+
+    for (let fetch = 0; fetch < 3; fetch++) {
+      claimed.push(...idsOf(await ctx.boss.fetch(ctx.schema, { batchSize: 5, groupConcurrency: 1 })))
+    }
+
+    expect(claimed.sort()).toEqual(ungrouped)
+    expect(ran).toEqual(['window', 'scan', 'window', 'scan', 'window', 'scan'])
+
+    // The third full scan claimed ungrouped jobs. The fourth fetch runs one more full scan, which finds
+    // none. The hop takes over on the fifth.
+    expect(await ctx.boss.fetch(ctx.schema, { batchSize: 5, groupConcurrency: 1 })).toHaveLength(0)
+    expect(await ctx.boss.fetch(ctx.schema, { batchSize: 5, groupConcurrency: 1 })).toHaveLength(0)
+    expect(ran.slice(6)).toEqual(['window', 'scan', 'window', 'hop'])
+  })
+
+  it('counts only groups that can take a job toward a hop\'s 50 and stops after 500 visits', async function () {
+    const clock = new TestClock()
+    ctx.boss = await helper.start({ ...ctx.bossConfig, clock })
+
+    await seedBusyGroup(ctx.boss, ctx.schema, clock)
+
+    // 520 groups that can't take a job sort ahead of z0 and z1. The even ones are at their limit, with
+    // one active job and one waiting job. Priority puts the active ones ahead of the backlog for a
+    // fetch without a group option. The odd ones hold only a deferred job.
+    const groups = Array.from({ length: 520 }, (_, i) => `a${String(i).padStart(3, '0')}`)
+    const full = groups.filter((_, i) => i % 2 === 0)
+    const deferred = groups.filter((_, i) => i % 2 === 1)
+
+    await ctx.boss.insert(ctx.schema, full.map(id => ({ data: { id }, priority: 1, group: { id } })))
+    expect(await ctx.boss.fetch(ctx.schema, { batchSize: full.length })).toHaveLength(full.length)
+    await ctx.boss.insert(ctx.schema, deferred.map(id => ({ data: { id }, startAfter: new Date(clock.now() + 3_600_000), group: { id } })))
+    await insertGroups(ctx.boss, ctx.schema, clock, [...full, 'z0', 'z1'])
+
+    const ran = watchFetches(ctx.boss)
+
+    // The first hop visits a000 to a499 and claims nothing. The second goes on from a499.
+    expect(await ctx.boss.fetch(ctx.schema, { batchSize: 5, groupConcurrency: 1 })).toHaveLength(0)
+    expect(groupsOf(await ctx.boss.fetch(ctx.schema, { batchSize: 5, groupConcurrency: 1 }))).toEqual(['z0', 'z1'])
+    expect(ran).toEqual(['window', 'hop', 'window', 'hop'])
+  })
+
+  it('does not count a group whose only job waits on a busy singleton key toward a hop\'s 50', async function () {
+    const clock = new TestClock()
+    ctx.boss = await helper.start({ ...ctx.bossConfig, clock, noDefault: true })
+    await ctx.boss.createQueue(ctx.schema, { policy: 'singleton' })
+
+    await ctx.boss.insert(ctx.schema, [{ data: { id: 'k-active' }, singletonKey: 'k' }])
+    expect(await ctx.boss.fetch(ctx.schema)).toHaveLength(1)
+
+    await seedBusyGroup(ctx.boss, ctx.schema, clock)
+
+    const blocked = Array.from({ length: 60 }, (_, i) => `a${String(i).padStart(2, '0')}`)
+    await ctx.boss.insert(ctx.schema, blocked.map(id => ({ data: { id }, singletonKey: 'k', group: { id } })))
+    await insertGroups(ctx.boss, ctx.schema, clock, ['z0'])
+
+    const ran = watchFetches(ctx.boss)
+    expect(groupsOf(await ctx.boss.fetch(ctx.schema, { batchSize: 5, groupConcurrency: 1 }))).toEqual(['z0'])
+    expect(ran).toEqual(['window', 'hop'])
+  })
+
   it('gives concurrent fetches different jobs from the hop', async function () {
     const clock = new TestClock()
     ctx.boss = await helper.start({ ...ctx.bossConfig, clock, max: 6 })
@@ -261,7 +334,6 @@ describe('group fetch behind a skipped group backlog', function () {
     ctx.boss = await helper.start({ ...ctx.bossConfig })
 
     await ctx.boss.send(ctx.schema, { id: 'busy-active' }, { group: { id: 'busy' } })
-    await ctx.boss.insert(ctx.schema, Array.from({ length: BACKLOG }, () => ({ data: { id: 'busy' }, group: { id: 'busy' } })))
 
     let release: () => void = () => {}
     const blocked = new Promise<void>(resolve => { release = resolve })
@@ -273,8 +345,11 @@ describe('group fetch behind a skipped group backlog', function () {
       if (job.data.id === 'busy-active') await blocked
     })
 
-    // Once busy is at its limit, a poll takes step one and then the full scan. Add a after that.
+    // The backlog goes in once the worker counts busy-active. Two pollers that start together can
+    // both fetch before that count exists. Once busy is at its limit, a poll takes step one and then
+    // the full scan. Add a after that.
     await helper.until(() => seen.includes('busy-active'), 10_000)
+    await ctx.boss.insert(ctx.schema, Array.from({ length: BACKLOG }, () => ({ data: { id: 'busy' }, group: { id: 'busy' } })))
     ran.length = 0
     await helper.until(() => ran.join().includes('window,scan'), 10_000)
     await ctx.boss.send(ctx.schema, { id: 'a' }, { group: { id: 'a' } })

@@ -2817,7 +2817,10 @@ export function fetchGroupWindow (options: FetchJobOptions, noSkipLocked: boolea
 export interface GroupHopOptions {
   // The last group the previous hop on this queue visited. The hop starts after it and wraps around.
   cursor: string | null
+  // The hop stops once this many visited groups can take a job.
   maxGroups: number
+  // The most waiting groups the hop visits, skipped ones included.
+  maxVisits: number
   // Set with localGroupConcurrency. They carry the highest local limit and the jobs this process holds
   // per group, step one's claims included. The database cannot count these.
   localMaxLimit?: number
@@ -2826,9 +2829,11 @@ export interface GroupHopOptions {
 
 /**
  * Step two of a fetch with a group option, after step one's window came up short because the group
- * filters removed jobs. It visits at most `maxGroups` waiting groups through job_i18, starting after
- * `cursor`. A skipped group costs one index seek, however deep its backlog. Each other group gives
- * its first jobs up to its remaining capacity, which comes from the tier of its first waiting job.
+ * filters removed jobs. It visits waiting groups through job_i18, starting after `cursor`. It stops
+ * once `maxGroups` of them can take a job, or after `maxVisits` groups. A skipped group costs one
+ * index seek, however deep its backlog. A group can take a job when the group filters pass it, it
+ * holds a job the fetch can claim now, and it has capacity left. It gives its first jobs up to that
+ * capacity, which comes from the tier of its first such job.
  *
  * Every row carries `__cursor`, the last group visited. With no job claimed, it returns one row with
  * only `__cursor` set.
@@ -2839,83 +2844,103 @@ export function fetchGroupHop (options: FetchJobOptions, noSkipLocked: boolean, 
   const { values, params } = parts
 
   const cursorParam = hop.cursor != null ? addParam(values, hop.cursor, 'text') : ''
+  const activeCount = 'COALESCE(((SELECT counts FROM active_group_count_map) ->> v.group_id)::int, 0)'
 
-  const groupJobConditions = (alias: string) => `${parts.baseConditionsFor(alias)}
-            AND ${alias}.group_id = h.group_id`
-
-  // The group-level form of fetchParts' group filters, checked once per visited group.
+  // The group-level form of fetchParts' group filters, for the visited group `v`.
   const groupSkip = [
-    params.ignoreGroupsParam ? `h.group_id <> ALL(${params.ignoreGroupsParam})` : '',
+    params.ignoreGroupsParam ? `v.group_id <> ALL(${params.ignoreGroupsParam})` : '',
     parts.hasSingleGroupConcurrency
       ? `NOT EXISTS (
-            SELECT 1
-            FROM ${schema}.${table} active_group_probe
-            WHERE active_group_probe.name = '${name}'
-              AND active_group_probe.state = '${JOB_STATES.active}'
-              AND active_group_probe.group_id IS NOT NULL
-              AND active_group_probe.group_id = h.group_id
-          )`
+              SELECT 1
+              FROM ${schema}.${table} active_group_probe
+              WHERE active_group_probe.name = '${name}'
+                AND active_group_probe.state = '${JOB_STATES.active}'
+                AND active_group_probe.group_id IS NOT NULL
+                AND active_group_probe.group_id = v.group_id
+            )`
       : '',
-    parts.hasActiveGroupCounts
-      ? `COALESCE(((SELECT counts FROM active_group_count_map) ->> h.group_id)::int, 0) < ${addParam(values, parts.maxGroupLimit, 'int')}`
-      : ''
-  ].filter(Boolean).join('\n          AND ')
+    parts.hasActiveGroupCounts ? `${activeCount} < ${addParam(values, parts.maxGroupLimit, 'int')}` : ''
+  ].filter(Boolean).join('\n            AND ')
 
+  // How many jobs the visited group can take, given the first job `f` the fetch can claim from it.
+  // That job's tier sets the group's limit.
   const capacity = [`${limit}`]
 
   if (parts.hasSingleGroupConcurrency) {
     capacity.push('1')
   } else if (parts.hasActiveGroupCounts) {
-    const firstTier = `(
-            SELECT f.group_tier
-            FROM ${schema}.${table} f
-            WHERE ${groupJobConditions('f')}
-            ORDER BY f.priority desc, f.created_on
-            LIMIT 1
-          )`
     const groupLimit = params.tiersParam
-      ? `COALESCE((${params.tiersParam} ->> ${firstTier})::int, ${params.defaultGroupLimitParam})`
+      ? `COALESCE((${params.tiersParam} ->> f.group_tier)::int, ${params.defaultGroupLimitParam})`
       : params.defaultGroupLimitParam
-    capacity.push(`GREATEST(${groupLimit} - COALESCE(((SELECT counts FROM active_group_count_map) ->> h.group_id)::int, 0), 0)`)
+    capacity.push(`GREATEST(${groupLimit} - ${activeCount}, 0)`)
   }
 
   if (hop.localMaxLimit != null) {
     const localMaxParam = addParam(values, hop.localMaxLimit, 'int')
     const localActiveParam = addParam(values, JSON.stringify(hop.localActive ?? {}), 'text::jsonb')
-    capacity.push(`GREATEST(${localMaxParam} - COALESCE((${localActiveParam} ->> h.group_id)::int, 0), 0)`)
+    capacity.push(`GREATEST(${localMaxParam} - COALESCE((${localActiveParam} ->> v.group_id)::int, 0), 0)`)
   }
 
-  const nextGroup = (after: string) => `
-          SELECT g.group_id
-          FROM ${schema}.${table} g
-          WHERE g.name = '${name}'
-            AND g.state < '${JOB_STATES.active}'
-            AND NOT g.blocked
-            AND g.group_id IS NOT NULL
-            ${after ? `AND g.group_id > ${after}` : ''}
-          ORDER BY g.group_id
-          LIMIT 1`
+  const firstJobCap = `(
+            SELECT LEAST(${capacity.join(', ')})
+            FROM ${schema}.${table} f
+            WHERE ${parts.baseConditionsFor('f')}
+              AND f.group_id = v.group_id
+              ${parts.singletonProbe ? `AND ${parts.singletonProbeFor('f')}` : ''}
+            ORDER BY f.priority desc, f.created_on
+            LIMIT 1
+          )`
 
-  // hop_before wraps around to the groups up to the cursor once hop_after reaches the last group.
-  // Its first row is numbered after hop_after's groups. That keeps `ord` one sequence across both.
+  // Visits the first waiting group after `after`, and returns no row past the last group. `cap` is
+  // how many jobs the group can take. It is null for a skipped group, and for a group with no job the
+  // fetch can claim now. The group filters run first. A skipped group then costs the seek that found
+  // it and the filters. A group below its limit costs a read of its jobs up to the first one the fetch
+  // can claim. OFFSET 0 keeps the planner from copying the `cap` subquery into each place that reads
+  // it, which would run it again there.
+  const visit = (after: string) => `
+          SELECT v.group_id, ${groupSkip ? `CASE WHEN ${groupSkip}\n            THEN ${firstJobCap} END` : firstJobCap} as cap
+          FROM (
+            SELECT g.group_id
+            FROM ${schema}.${table} g
+            WHERE g.name = '${name}'
+              AND g.state < '${JOB_STATES.active}'
+              AND NOT g.blocked
+              AND g.group_id IS NOT NULL
+              ${after ? `AND g.group_id > ${after}` : ''}
+            ORDER BY g.group_id
+            LIMIT 1
+          ) v
+          OFFSET 0`
+
+  // `passed` counts the visited groups that can take a job, this one included.
+  const passes = '(COALESCE(s.cap, 0) > 0)::int'
+  const keepWalking = `h.ord < ${hop.maxVisits} AND h.passed < ${hop.maxGroups}`
+
+  // hop_before wraps around to the groups up to the cursor once hop_after reaches the last group. It
+  // starts only when hop_after ran out of groups before either limit. Its first row continues
+  // hop_after's counts. That keeps `ord` and `passed` one sequence across both.
   const wrapCtes = cursorParam
     ? `
       hop_before AS (
-        SELECT (${nextGroup('')}
-        ) as group_id, (SELECT count(*) FROM hop_after WHERE group_id IS NOT NULL)::int + 1 as ord
+        SELECT s.group_id, a.ord, s.cap, a.passed + ${passes} as passed
+        FROM (SELECT count(*)::int + 1 as ord, COALESCE(max(passed), 0) as passed FROM hop_after) a
+        CROSS JOIN LATERAL (${visit('')}
+        ) s
+        WHERE a.ord <= ${hop.maxVisits} AND a.passed < ${hop.maxGroups}
         UNION ALL
-        SELECT (${nextGroup('h.group_id')}
-        ), h.ord + 1
+        SELECT s.group_id, h.ord + 1, s.cap, h.passed + ${passes}
         FROM hop_before h
-        WHERE h.group_id IS NOT NULL AND h.group_id < ${cursorParam} AND h.ord < ${hop.maxGroups}
+        CROSS JOIN LATERAL (${visit('h.group_id')}
+        ) s
+        WHERE ${keepWalking} AND h.group_id < ${cursorParam}
       ),`
     : ''
 
   const wrapGroups = cursorParam
     ? `
         UNION ALL
-        SELECT group_id, ord FROM hop_before
-        WHERE group_id IS NOT NULL AND group_id <= ${cursorParam} AND ord <= ${hop.maxGroups}`
+        SELECT group_id, ord, cap FROM hop_before
+        WHERE group_id <= ${cursorParam}`
     : ''
 
   // The singleton probe runs inside the per-group read. A head job whose key is busy then leaves its
@@ -2926,16 +2951,18 @@ export function fetchGroupHop (options: FetchJobOptions, noSkipLocked: boolean, 
       WITH RECURSIVE
       ${parts.activeGroupCountMapCte}
       hop_after AS (
-        SELECT (${nextGroup(cursorParam)}
-        ) as group_id, 1 as ord
+        SELECT s.group_id, 1 as ord, s.cap, ${passes} as passed
+        FROM (${visit(cursorParam)}
+        ) s
         UNION ALL
-        SELECT (${nextGroup('h.group_id')}
-        ), h.ord + 1
+        SELECT s.group_id, h.ord + 1, s.cap, h.passed + ${passes}
         FROM hop_after h
-        WHERE h.group_id IS NOT NULL AND h.ord < ${hop.maxGroups}
+        CROSS JOIN LATERAL (${visit('h.group_id')}
+        ) s
+        WHERE ${keepWalking}
       ),${wrapCtes}
       hop_groups AS MATERIALIZED (
-        SELECT group_id, ord FROM hop_after WHERE group_id IS NOT NULL${wrapGroups}
+        SELECT group_id, ord, cap FROM hop_after${wrapGroups}
       ),
       candidates AS (
         SELECT c.id, c.priority, c.created_on
@@ -2943,12 +2970,13 @@ export function fetchGroupHop (options: FetchJobOptions, noSkipLocked: boolean, 
         CROSS JOIN LATERAL (
           SELECT j.id, j.priority, j.created_on
           FROM ${schema}.${table} j
-          WHERE ${groupJobConditions('j')}
+          WHERE ${parts.baseConditionsFor('j')}
+            AND j.group_id = h.group_id
             ${parts.singletonProbe ? `AND ${parts.singletonProbe}` : ''}
           ORDER BY j.priority desc, j.created_on
-          LIMIT LEAST(${capacity.join(', ')})
+          LIMIT h.cap
         ) c
-        ${groupSkip ? `WHERE ${groupSkip}` : ''}
+        WHERE h.cap > 0
         ORDER BY c.priority desc, c.created_on
         LIMIT ${4 * limit}
       ),
@@ -2999,6 +3027,7 @@ interface FetchParts {
   baseConditions: string
   baseConditionsFor: (alias: string) => string
   singletonProbe: string
+  singletonProbeFor: (alias: string) => string
   groupFilters: string
   whereConditions: string
   lockClause: string
@@ -3129,16 +3158,17 @@ function fetchParts (options: FetchJobOptions, noSkipLocked: boolean): FetchPart
   // Skips a key whose active slot is taken, so its pending job does not lose the fetch to a
   // job_i2/job_i3 conflict and block the keys behind it. Read live: queue stats can be one
   // monitor interval old or more, and a stale active key would block the key with nothing active.
-  const singletonProbe = singletonPolicy
+  const singletonProbeFor = (a: string) => singletonPolicy
     ? `NOT EXISTS (
             SELECT 1
             FROM ${schema}.${table} singleton_probe
-            WHERE singleton_probe.name = j.name
+            WHERE singleton_probe.name = ${a}.name
               AND singleton_probe.state = '${JOB_STATES.active}'
               AND singleton_probe.policy = '${policy}'
-              AND COALESCE(singleton_probe.singleton_key, '') = COALESCE(j.singleton_key, '')
+              AND COALESCE(singleton_probe.singleton_key, '') = COALESCE(${a}.singleton_key, '')
           )`
     : ''
+  const singletonProbe = singletonProbeFor('j')
 
   const groupFilters = [ignoreGroupsFilter, groupConcurrencyFilter].filter(Boolean).join('\n          AND ')
 
@@ -3235,6 +3265,7 @@ function fetchParts (options: FetchJobOptions, noSkipLocked: boolean): FetchPart
     baseConditions,
     baseConditionsFor,
     singletonProbe,
+    singletonProbeFor,
     groupFilters,
     whereConditions,
     lockClause,
