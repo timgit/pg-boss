@@ -1946,6 +1946,64 @@ describe('bam', function () {
       })).toBe(true)
     })
 
+    // Without partitioning, each migration pins its commands to a table and the row holds the text verbatim.
+    it('should match a table-pinned command only verbatim and on its table', function () {
+      const migrations = getAll('pgboss', true)
+      const migration = migrations.find(m => m.version === 46)!
+      const cmd = migration.async!.find(c => typeof c !== 'string' && c.name === 'queue_stats_retention_index_build') as types.AsyncMigrationCommand
+      const row = { version: 46, name: cmd.name, table: 'queue_stats', command: cmd.command }
+
+      expect(cmd.table).toBe('queue_stats')
+      expect(isMigrationBamCommand(migrations, row)).toBe(true)
+      expect(isMigrationBamCommand(migrations, { ...row, table: 'job' })).toBe(false)
+      expect(isMigrationBamCommand(migrations, { ...row, command: `${cmd.command};` })).toBe(false)
+    })
+
+    // The row keeps its claim when the rejection write fails. The runner still reports the rejection.
+    it('should report a failed rejection write and still report the rejection', async function () {
+      ctx.boss = await helper.start({ ...ctx.bossConfig, noDefault: true, bamIntervalSeconds: 60 })
+      await ctx.boss.stop()
+
+      const db = await helper.getDb()
+      const writeError = new Error('rejection write failed')
+      const failingDb: types.IDatabase = {
+        executeSql: (text: string, values?: unknown[]) => text.includes("SET status = 'rejected'")
+          ? Promise.reject(writeError)
+          : db.executeSql(text, values)
+      }
+
+      const bam = new Bam(failingDb, {
+        schema: ctx.schema,
+        bamIntervalSeconds: 60,
+        migrate: true,
+        clock: systemClock,
+        noIndexProgressView: helper.isCockroachDb,
+        noAdvisoryLocks: helper.isCockroachDb
+      } as any)
+
+      const errors: Error[] = []
+      bam.on('error', err => errors.push(err))
+      const rejected = new Promise<any>(resolve => bam.on('bam', event => { if (event.status === 'rejected') resolve(event) }))
+
+      try {
+        await insertRow({ name: 'forged_unwritten', version: 27, table: 'job_common', command: 'SELECT 1' })
+        await db.executeSql(`UPDATE ${ctx.schema}.version SET bam_on = NULL`)
+
+        await bam.start()
+        const event = await rejected
+
+        expect(event.name).toBe('forged_unwritten')
+        expect(errors[0]).toBe(writeError)
+        expect(errors[1].message).toContain('does not match a pg-boss migration')
+
+        const { rows } = await db.executeSql(`SELECT status FROM ${ctx.schema}.bam WHERE name = 'forged_unwritten'`)
+        expect(rows[0].status).toBe('in_progress')
+      } finally {
+        await bam.stop()
+        await db.close()
+      }
+    }, 10000)
+
     // job_table_format() writes the row text for every enqueue that fans out, and the check rebuilds
     // that text in JavaScript. Every async command of every migration is compared with the function's
     // output, for job_common and for a partition.
