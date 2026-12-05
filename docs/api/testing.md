@@ -167,7 +167,7 @@ The graceful `stop()` deadline stays on real time. It bounds shutdown I/O rather
 ## Example Test
 
 ```js
-const PgBoss = require('pg-boss')
+const { PgBoss } = require('pg-boss')
 const assert = require('assert')
 
 describe('email notifications', () => {

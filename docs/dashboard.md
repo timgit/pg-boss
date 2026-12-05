@@ -347,7 +347,7 @@ A few things worth knowing:
 To capture warnings in the dashboard, enable warning persistence in your pg-boss configuration:
 
 ```javascript
-const PgBoss = require('pg-boss');
+const { PgBoss } = require('pg-boss');
 
 const boss = new PgBoss({
   connectionString: 'postgres://localhost/mydb',

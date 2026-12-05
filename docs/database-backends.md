@@ -9,7 +9,7 @@ which applies all the compatibility behavior that backend needs.
 turns on the right combination of internal compatibility behavior for it:
 
 ```typescript
-import PgBoss from 'pg-boss'
+import { PgBoss } from 'pg-boss'
 
 const boss = new PgBoss({
   connectionString: 'postgresql://root@localhost:26257/pgboss',
@@ -299,7 +299,7 @@ Construct a PGlite instance, wrap it with `fromPglite`, and select the `pglite` 
 
 ```ts
 import { PGlite } from '@electric-sql/pglite'
-import PgBoss, { fromPglite } from 'pg-boss'
+import { PgBoss, fromPglite } from 'pg-boss'
 
 const pglite = new PGlite('idb://my-app')   // or new PGlite() for in-memory
 
@@ -366,7 +366,7 @@ pool, shared between pg-boss and the rest of your Bun application.
 
 ```ts
 import { SQL } from 'bun'
-import PgBoss, { fromBunSql } from 'pg-boss'
+import { PgBoss, fromBunSql } from 'pg-boss'
 
 const sql = new SQL(process.env.DATABASE_URL)
 
