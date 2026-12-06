@@ -1,6 +1,6 @@
 // Verifies Nurse's event loop delay meter on the real Bun runtime (#1037). Bun's
 // monitorEventLoopDelay() shares one process-wide histogram and already omits the timer's
-// resolution from its samples, so Nurse samples its own interval into a private histogram.
+// resolution from its samples. Nurse samples its own interval into a private histogram instead.
 import { monitorEventLoopDelay, performance } from 'node:perf_hooks'
 import { describe, expect, test } from 'bun:test'
 import Nurse from '../../src/nurse.ts'
