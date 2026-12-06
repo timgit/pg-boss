@@ -575,8 +575,8 @@ helper.describeListenNotify('listen/notify deferred wake-up', function () {
     await clock.tick(31_000)
     expect(processed).toEqual([])
 
-    // Backstop poll at 30s saw the remaining ~15s and armed the wake-up timer, so the job runs at
-    // 45s rather than waiting for the 60s backstop poll.
+    // The backstop poll at 30s sees the remaining ~15s and arms the wake-up timer. The job runs at
+    // 45s, before the next backstop poll at 60s.
     await clock.tick(15_000)
     expect(processed).toEqual([{ far: true }])
   })

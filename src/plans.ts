@@ -1319,8 +1319,9 @@ export function notifyQueue (schema: string, name: string): string {
 
 // Earliest future start_after among unblocked queued jobs on a notify-enabled queue, as ms from
 // job_now(). Two single-state LIMIT 1 probes keep exact prefix equality on job_i14
-// (name, state, blocked, start_after), so Postgres answers with index-only scans even on a large
-// deferred backlog. Computing the delta in SQL avoids clock skew between Postgres and the worker.
+// (name, state, blocked, start_after). Each probe reads the first matching index entry, which keeps
+// the lookup cheap on a large deferred backlog. Computing the delta in SQL avoids clock skew between
+// Postgres and the worker.
 export function nextDeferredStartAfter (schema: string, table: string, name: string): string {
   return `
     SELECT CAST(CEIL(EXTRACT(EPOCH FROM (MIN(start_after) - ${schema}.job_now())) * 1000) AS bigint) AS "delayMs"
