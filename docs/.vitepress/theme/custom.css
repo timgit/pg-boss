@@ -31,3 +31,23 @@
       #6a5cf6 70%,
       #8a5cf6);
 }
+.pro-footer {
+  margin-top: 32px;
+  padding-top: 16px;
+  border-top: 1px solid var(--vp-c-divider);
+  font-size: 14px;
+}
+
+.pro-footer a + a::before {
+  content: '·';
+  margin: 0 8px;
+  color: var(--vp-c-text-3);
+}
+
+.pro-footer a {
+  color: var(--vp-c-text-2);
+}
+
+.pro-footer a:hover {
+  color: var(--vp-c-brand-1);
+}
