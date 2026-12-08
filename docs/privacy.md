@@ -4,7 +4,7 @@ aside: false
 
 # Privacy policy
 
-Last updated 2026-12-07
+Last updated 2026-12-08
 
 Armand Software LLC ("we") publishes pg-boss and pg-boss Pro and runs pgboss.io and npm.pgboss.io.
 This policy covers the personal data we receive through those sites, through buying Pro, through
@@ -33,6 +33,11 @@ details of each subscription and payment. Buying Pro requires these details.
 npm.pgboss.io serves Pro's packages and keeps a record of each license, with its contact details,
 subscription, acceptance and downloads. It uses your IP address and keeps logs to protect the
 registry from abuse, and doesn't store IP addresses.
+
+A license can also come without a purchase, as an access grant for a GitHub sponsor or a trial. For
+a sponsor, we read the GitHub account name and the sponsorship's monthly amount from GitHub. A
+grant's record keeps the GitHub account name or the email address its link was sent to, the
+organization name entered when the license was accepted, and the time of the acceptance.
 
 ## Uses
 
