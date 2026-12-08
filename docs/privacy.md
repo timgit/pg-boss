@@ -48,11 +48,10 @@ in running and protecting the service, or when the law requires it.
 
 ## Service providers
 
-Service providers handle personal data for us. They host our websites and license records, run our
-help desk and team messaging, and send email, each under its own data processing terms. They
-process data in the United States, where we are, and may process it in other countries. Where EU or
-UK law applies, transfers rely on the European Commission's standard contractual clauses or the
-UK's equivalent.
+Service providers handle personal data for us. They host our websites and license records and run
+our help desk and email, each under its own data processing terms. They process data in the United
+States, where we are, and may process it in other countries. Where EU or UK law applies, transfers
+rely on the European Commission's standard contractual clauses or the UK's equivalent.
 
 ## Retention
 
