@@ -1,9 +1,13 @@
-import { describe, it, expect } from 'vitest'
+import { describe, it, expect, vi } from 'vitest'
 import { render, screen, fireEvent } from '@testing-library/react'
 import { MemoryRouter } from 'react-router'
 import { AppSidebar } from '~/components/sidebar'
 import { ThemeProvider } from '~/components/theme-provider'
 import { SidebarProvider } from '~/components/ui/sidebar'
+
+// The dashboard's sidebar, whatever the build: a Pro build mounts its overlay at `~pro`,
+// and the wordmark tests below are about what a build without Pro draws.
+vi.mock('~pro', () => ({ default: { nav: [], slots: {} } }))
 
 function renderWithRouter (initialRoute = '/') {
   return render(
@@ -26,6 +30,7 @@ describe('Sidebar', () => {
       expect(screen.getByText('Jobs')).toBeInTheDocument()
       expect(screen.getByText('Queues')).toBeInTheDocument()
       expect(screen.getByText('Schedules')).toBeInTheDocument()
+      expect(screen.getByText('Subscriptions')).toBeInTheDocument()
       expect(screen.getByText('Migrations')).toBeInTheDocument()
       expect(screen.getByText('Warnings')).toBeInTheDocument()
     })
@@ -39,7 +44,9 @@ describe('Sidebar', () => {
       expect(hrefs).toContain('/')
       expect(hrefs).toContain('/jobs')
       expect(hrefs).toContain('/queues')
+      expect(hrefs).not.toContain('/stats')
       expect(hrefs).toContain('/schedules')
+      expect(hrefs).toContain('/subscriptions')
       expect(hrefs).toContain('/migrations')
       expect(hrefs).toContain('/warnings')
     })
@@ -53,6 +60,11 @@ describe('Sidebar', () => {
         link.querySelector('svg')
       )
       expect(iconsInNav.length).toBeGreaterThanOrEqual(5)
+    })
+
+    it('marks Queues current on a queue\'s metrics page', () => {
+      renderWithRouter('/queues/my-queue/metrics')
+      expect(screen.getByRole('link', { name: 'Queues' })).toHaveAttribute('aria-current', 'page')
     })
 
     it('renders navigation items for queues route', () => {
@@ -105,13 +117,21 @@ describe('Sidebar', () => {
       expect(container.querySelector('.pgboss-wordmark')?.textContent).toBe('pg-boss')
     })
 
-    // These tests run against `pro-stub.ts`, which is what a free build gets.
-    // The badge appearing here would mean it appears in the free dashboard.
+    // These tests run against `pro-stub.ts`, which is what a build without Pro gets.
+    // The badge appearing here would mean it appears in the dashboard.
     it('shows no tier badge without an overlay', () => {
       const { container } = renderWithRouter()
 
       expect(container.querySelector('.pgboss-tier')).not.toBeInTheDocument()
       expect(screen.queryByText('Pro')).not.toBeInTheDocument()
+    })
+
+    // Console is Pro's word: interactive, and every change has a person attached.
+    it('calls a build without Pro a dashboard', () => {
+      renderWithRouter()
+
+      expect(screen.getByText('DASHBOARD')).toBeInTheDocument()
+      expect(screen.queryByText('CONSOLE')).not.toBeInTheDocument()
     })
   })
 

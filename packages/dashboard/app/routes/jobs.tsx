@@ -1,17 +1,14 @@
 import { useSearchParams } from 'react-router'
-import { DbLink } from '~/components/db-link'
+import { PageActions } from '~/components/send-job-button'
 import type { Route } from './+types/jobs'
-import { useCan } from '~/lib/use-capabilities'
 import {
   getRecentJobs,
-  getQueueNames,
   type RecentJobsFilterOptions,
 } from '~/lib/queries.server'
-import { dbContext } from '~/lib/db-context'
+import { schemaContext } from '~/lib/schema-context'
 import { Card, CardContent } from '~/components/ui/card'
 import { PageHeader } from '~/components/ui/page-header'
 import { Badge } from '~/components/ui/badge'
-import { Button } from '~/components/ui/button'
 import {
   Table,
   TableHeader,
@@ -20,7 +17,7 @@ import {
   TableHead,
   TableCell,
 } from '~/components/ui/table'
-import { Pagination } from '~/components/ui/pagination'
+import { TablePagination } from '~/components/table-pagination'
 import { ErrorCard } from '~/components/error-card'
 import { QueryTimeoutBanner } from '~/components/query-timeout-banner'
 import { JobsFilterBar, type JobsFilters } from '~/components/jobs-filter-bar'
@@ -38,7 +35,6 @@ import {
 } from '~/lib/job-columns'
 import {
   parsePaging,
-  pagingSearchParams,
   isValidJobState,
   DEFAULT_STATE_FILTER,
   ALL_STATES_FILTER,
@@ -47,6 +43,11 @@ import {
   jobListSortColumn,
   type JobStateFilter,
 } from '~/lib/utils'
+import type { TitleHandle } from '~/lib/page-title'
+import { PAGE_SIZE } from '~/lib/pagination'
+
+/** The browser tab's name for this page. */
+export const handle: TitleHandle = { title: 'Jobs' }
 
 interface ParsedFilters extends JobsFilters {
   serverFilters: RecentJobsFilterOptions
@@ -103,39 +104,35 @@ export function parseFiltersFromUrl (searchParams: URLSearchParams): ParsedFilte
 }
 
 export async function loader ({ request, context }: Route.LoaderArgs) {
-  const { DB_URL, SCHEMA } = context.get(dbContext)
+  const { connection } = context.get(schemaContext)
   const url = new URL(request.url)
   const parsed = parseFiltersFromUrl(url.searchParams)
   const jobColumns = parseJobColumns(url.searchParams, defaultJobColumnsFor(parsed.state))
 
   const { page, cursor } = parsePaging(url.searchParams)
-  const limit = 20
+  const limit = PAGE_SIZE
 
-  const [recentJobsResult, queueNames] = await Promise.all([
-    getRecentJobs(DB_URL, SCHEMA, {
-      ...parsed.serverFilters,
-      limit,
-      cursor,
-      jobColumns,
-    }).then(
-      (jobs) => ({ jobs, timedOut: false }),
-      (err) => {
-        // A cancelled list query (statement_timeout) is an expected outcome on
-        // large tables with broad filters — render an inline banner instead of
-        // the ErrorBoundary so the user can remove the expensive filter.
-        if (isQueryTimeoutError(err)) return { jobs: null, timedOut: true }
-        throw err
-      }
-    ),
-    getQueueNames(DB_URL, SCHEMA),
-  ])
+  const recentJobsResult = await getRecentJobs(connection.url, connection.schema, {
+    ...parsed.serverFilters,
+    limit,
+    cursor,
+    jobColumns,
+  }).then(
+    (jobs) => ({ jobs, timedOut: false }),
+    (err) => {
+      // A cancelled list query (statement_timeout) is an expected outcome on
+      // large tables with broad filters — render an inline banner instead of
+      // the ErrorBoundary so the user can remove the expensive filter.
+      if (isQueryTimeoutError(err)) return { jobs: null, timedOut: true }
+      throw err
+    }
+  )
 
   const { jobs } = recentJobsResult
   const recentJobs: JobResult[] = jobs?.rows ?? []
 
   return {
     recentJobs,
-    queueNames,
     page: jobs?.atStart ? 1 : page,
     timedOut: recentJobsResult.timedOut,
     queryTimeoutMs: getQueryTimeoutMs(),
@@ -157,7 +154,7 @@ export async function loader ({ request, context }: Route.LoaderArgs) {
 }
 
 export function ErrorBoundary ({ error }: Route.ErrorBoundaryProps) {
-  return <ErrorCard title="Failed to load jobs" error={error} />
+  return <ErrorCard title="Error loading jobs" error={error} />
 }
 
 // Exported for tests: must round-trip through parseFiltersFromUrl.
@@ -206,10 +203,8 @@ export function buildParams (
 }
 
 export default function Jobs ({ loaderData }: Route.ComponentProps) {
-  const mayAct = useCan('job:send')
   const {
     recentJobs,
-    queueNames,
     page,
     filters,
     hasActiveFilters,
@@ -224,14 +219,14 @@ export default function Jobs ({ loaderData }: Route.ComponentProps) {
 
   const setQueryParams = (params: URLSearchParams) => {
     const current = new URLSearchParams(window.location.search)
-    if (current.has('db')) params.set('db', current.get('db')!)
+    if (current.has('schema')) params.set('schema', current.get('schema')!)
     setSearchParams(params)
   }
 
   const getShareUrl = (columns: JobColumn[]) => {
     const params = buildParams(filters, columns)
     const current = new URLSearchParams(window.location.search)
-    if (current.has('db')) params.set('db', current.get('db')!)
+    if (current.has('schema')) params.set('schema', current.get('schema')!)
     return `${window.location.origin}${window.location.pathname}?${params.toString()}`
   }
 
@@ -248,9 +243,6 @@ export default function Jobs ({ loaderData }: Route.ComponentProps) {
     setQueryParams(buildParams(filters, columns))
   }
 
-  const handlePageChange = (newPage: number) => {
-    setQueryParams(pagingSearchParams(buildParams(filters, jobColumns), newPage, loaderData))
-  }
 
   const clearAll = () => {
     const cleared: JobsFilters = {
@@ -264,21 +256,15 @@ export default function Jobs ({ loaderData }: Route.ComponentProps) {
     setQueryParams(buildParams(cleared, columnsFor(cleared)))
   }
 
-  const subtitle = `${sortColumn === 'completedOn' ? 'Recently finished' : 'Recently created'} jobs ${filters.queues.length > 0 ? 'in the selected queues' : 'across all queues'}`
-
   return (
     <div className="space-y-4">
       <PageHeader
         title="Jobs"
-        subtitle={subtitle}
-        action={!mayAct ? undefined : (
-          <Button variant="primary" size="md" render={<DbLink to="/send" />}>Send Job</Button>
-        )}
+        action={<PageActions page="jobs" />}
       />
 
       <JobsFilterBar
         filters={filters}
-        queueOptions={queueNames}
         onChange={handleFiltersChange}
       />
 
@@ -332,12 +318,13 @@ export default function Jobs ({ loaderData }: Route.ComponentProps) {
           </Table>
         </CardContent>
 
-        <Pagination
+        <TablePagination
           page={page}
+          nextCursor={loaderData.nextCursor}
+          prevCursor={loaderData.prevCursor}
           totalPages={null}
           hasNextPage={hasNextPage}
           hasPrevPage={hasPrevPage}
-          onPageChange={handlePageChange}
         />
       </Card>
     </div>

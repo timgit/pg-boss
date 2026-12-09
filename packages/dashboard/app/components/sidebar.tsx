@@ -1,12 +1,14 @@
-import { NavLink, useRouteLoaderData, useSearchParams, useNavigate, useLocation, useMatch } from 'react-router'
-import { useState, useRef, useEffect, useCallback } from 'react'
-import { createPortal } from 'react-dom'
+import { useEffect, useState } from 'react'
+import { NavLink, matchPath, useLocation, useMatch, useSearchParams } from 'react-router'
+import { ChevronRight } from 'lucide-react'
 import overlay from '~pro'
 import { ProSlot } from '~/components/pro-slot'
 import { proPresent } from '~/lib/pro-present'
 import { ColorThemePicker } from '~/components/ui/color-theme-picker'
 import { cn } from '~/lib/utils'
-import type { PublicDatabase } from '~/lib/types'
+import type { ProNavItem } from '~/lib/pro-contract'
+import { Collapsible, CollapsibleContent, CollapsibleTrigger } from '~/components/ui/collapsible'
+import { HoverCard, HoverCardContent, HoverCardTrigger } from '~/components/ui/hover-card'
 import markWhite from '~/assets/pg-boss-mark-white.svg?raw'
 import {
   Sidebar,
@@ -14,26 +16,28 @@ import {
   SidebarFooter,
   SidebarGroup,
   SidebarGroupContent,
+  SidebarGroupLabel,
   SidebarHeader,
   SidebarMenu,
+  SidebarMenuAction,
   SidebarMenuButton,
   SidebarMenuItem,
+  SidebarMenuSub,
+  SidebarMenuSubButton,
+  SidebarMenuSubItem,
+  SidebarTrigger,
   useSidebar,
 } from '~/components/ui/sidebar'
 
-interface RootLoaderData {
-  databases: PublicDatabase[]
-  currentDb: PublicDatabase
-}
-
 const navigation = [
   { name: 'Overview', href: '/', icon: HomeIcon },
-  { name: 'Jobs', href: '/jobs', icon: JobsIcon },
   { name: 'Queues', href: '/queues', icon: QueueIcon },
   { name: 'Schedules', href: '/schedules', icon: SchedulesIcon },
+  { name: 'Subscriptions', href: '/subscriptions', icon: SubscriptionsIcon },
+  { name: 'Instances', href: '/instances', icon: InstancesIcon },
+  { name: 'Jobs', href: '/jobs', icon: JobsIcon },
   { name: 'Migrations', href: '/migrations', icon: MigrationsIcon },
   { name: 'Warnings', href: '/warnings', icon: WarningIcon },
-  ...overlay.nav,
 ]
 
 function HomeIcon ({ className }: { className?: string }) {
@@ -68,6 +72,22 @@ function SchedulesIcon ({ className }: { className?: string }) {
   )
 }
 
+function SubscriptionsIcon ({ className }: { className?: string }) {
+  return (
+    <svg className={className} fill="none" viewBox="0 0 24 24" strokeWidth={1.5} stroke="currentColor">
+      <path strokeLinecap="round" strokeLinejoin="round" d="M7.217 10.907a2.25 2.25 0 1 0 0 2.186m0-2.186c.18.324.283.696.283 1.093s-.103.77-.283 1.093m0-2.186 9.566-5.314m-9.566 7.5 9.566 5.314m0 0a2.25 2.25 0 1 0 3.935 2.186 2.25 2.25 0 0 0-3.935-2.186Zm0-12.814a2.25 2.25 0 1 0 3.933-2.185 2.25 2.25 0 0 0-3.933 2.185Z" />
+    </svg>
+  )
+}
+
+function InstancesIcon ({ className }: { className?: string }) {
+  return (
+    <svg className={className} fill="none" viewBox="0 0 24 24" strokeWidth={1.5} stroke="currentColor">
+      <path strokeLinecap="round" strokeLinejoin="round" d="M5.25 14.25h13.5m-13.5 0a3 3 0 0 1-3-3m3 3a3 3 0 1 0 0 6h13.5a3 3 0 1 0 0-6m-16.5-3a3 3 0 0 1 3-3h13.5a3 3 0 0 1 3 3m-19.5 0a4.5 4.5 0 0 1 .9-2.7L5.737 5.1a3.375 3.375 0 0 1 2.7-1.35h7.126c1.062 0 2.062.5 2.7 1.35l2.587 3.45a4.5 4.5 0 0 1 .9 2.7m0 0a3 3 0 0 1-3 3m0 3h.008v.008h-.008v-.008Zm0-6h.008v.008h-.008v-.008Zm-3 6h.008v.008h-.008v-.008Zm0-6h.008v.008h-.008v-.008Z" />
+    </svg>
+  )
+}
+
 function WarningIcon ({ className }: { className?: string }) {
   return (
     <svg className={className} fill="none" viewBox="0 0 24 24" strokeWidth={1.5} stroke="currentColor">
@@ -84,127 +104,6 @@ function MigrationsIcon ({ className }: { className?: string }) {
   )
 }
 
-function DatabaseIcon ({ className }: { className?: string }) {
-  return (
-    <svg className={className} fill="none" viewBox="0 0 24 24" strokeWidth={1.5} stroke="currentColor">
-      <path strokeLinecap="round" strokeLinejoin="round" d="M20.25 6.375c0 2.278-3.694 4.125-8.25 4.125S3.75 8.653 3.75 6.375m16.5 0c0-2.278-3.694-4.125-8.25-4.125S3.75 4.097 3.75 6.375m16.5 0v11.25c0 2.278-3.694 4.125-8.25 4.125s-8.25-1.847-8.25-4.125V6.375m16.5 0v3.75m-16.5-3.75v3.75m16.5 0v3.75C20.25 16.153 16.556 18 12 18s-8.25-1.847-8.25-4.125v-3.75m16.5 0c0 2.278-3.694 4.125-8.25 4.125s-8.25-1.847-8.25-4.125" />
-    </svg>
-  )
-}
-
-function ChevronIcon ({ className }: { className?: string }) {
-  return (
-    <svg className={className} fill="none" viewBox="0 0 24 24" strokeWidth={1.5} stroke="currentColor">
-      <path strokeLinecap="round" strokeLinejoin="round" d="m19.5 8.25-7.5 7.5-7.5-7.5" />
-    </svg>
-  )
-}
-
-function DatabaseSelector ({
-  databases,
-  currentDb,
-  onSelect,
-}: {
-  databases: PublicDatabase[]
-  currentDb: PublicDatabase
-  onSelect: (db: PublicDatabase) => void
-}) {
-  const [isOpen, setIsOpen] = useState(false)
-  const buttonRef = useRef<HTMLButtonElement>(null)
-  const [menuPosition, setMenuPosition] = useState<{ top: number, left: number, width: number } | null>(null)
-
-  const updateMenuPosition = useCallback(() => {
-    const rect = buttonRef.current?.getBoundingClientRect()
-    if (rect) {
-      setMenuPosition({ top: rect.bottom + 4, left: rect.left, width: Math.max(rect.width, 256) })
-    }
-  }, [])
-
-  // While open, the menu is `fixed` relative to the viewport, so keep it pinned
-  // to the button as the page scrolls or the window resizes. Capture-phase scroll
-  // catches scrolling in any ancestor, not just the window.
-  useEffect(() => {
-    if (!isOpen) return
-    window.addEventListener('scroll', updateMenuPosition, true)
-    window.addEventListener('resize', updateMenuPosition)
-    return () => {
-      window.removeEventListener('scroll', updateMenuPosition, true)
-      window.removeEventListener('resize', updateMenuPosition)
-    }
-  }, [isOpen, updateMenuPosition])
-
-  if (databases.length <= 1) {
-    return null
-  }
-
-  const openMenu = () => {
-    updateMenuPosition()
-    setIsOpen(true)
-  }
-
-  return (
-    <div className="relative">
-      <button
-        ref={buttonRef}
-        type="button"
-        onClick={() => (isOpen ? setIsOpen(false) : openMenu())}
-        className={cn(
-          'w-full flex items-center justify-between px-3 py-2 text-sm rounded-lg transition-colors cursor-pointer',
-          'hover:bg-sidebar-accent hover:text-sidebar-accent-foreground'
-        )}
-      >
-        <div className="flex items-center gap-2 min-w-0">
-          <DatabaseIcon className="w-4 h-4 flex-shrink-0" />
-          <span className="font-medium truncate">{currentDb.name}</span>
-        </div>
-        <ChevronIcon className={cn('w-4 h-4 flex-shrink-0 transition-transform', isOpen && 'rotate-180')} />
-      </button>
-
-      {isOpen && menuPosition && typeof document !== 'undefined' && createPortal(
-        <>
-          {/* Backdrop */}
-          <div
-            className="fixed inset-0 z-40"
-            onClick={() => setIsOpen(false)}
-          />
-          {/* Dropdown rendered in a portal so it is not clipped by the sidebar's overflow */}
-          <div
-            className={cn(
-              'fixed rounded-lg shadow-lg z-50 py-1',
-              'bg-sidebar border border-sidebar-border'
-            )}
-            style={{ top: menuPosition.top, left: menuPosition.left, width: menuPosition.width }}
-          >
-            {databases.map((db) => (
-              <button
-                key={db.id}
-                type="button"
-                onClick={() => {
-                  onSelect(db)
-                  setIsOpen(false)
-                }}
-                className={cn(
-                  'w-full flex items-center gap-2 px-3 py-2 text-sm text-left transition-colors cursor-pointer text-sidebar-foreground',
-                  db.id === currentDb.id
-                    ? 'bg-sidebar-accent text-sidebar-accent-foreground font-medium'
-                    : 'hover:bg-sidebar-accent hover:text-sidebar-accent-foreground'
-                )}
-              >
-                <DatabaseIcon className={cn('w-4 h-4 flex-shrink-0')} />
-                <span className="truncate">{db.name}</span>
-                {db.schema !== 'pgboss' && (
-                  <span className="ml-auto text-xs opacity-70">({db.schema})</span>
-                )}
-              </button>
-            ))}
-          </div>
-        </>,
-        document.body
-      )}
-    </div>
-  )
-}
-
 /*
   One nav row. `render` hands the menu button's props to the NavLink so the row is a
   single <a>: rendered as siblings the way this used to be, the button nested inside
@@ -214,20 +113,26 @@ function DatabaseSelector ({
   Losing NavLink's `isActive` render prop in the trade, the match is asked for directly.
   `useMatch` is the same matcher NavLink uses, with `end` set the same way, so the two
   cannot drift; it is a hook, which is why this is a component rather than inline JSX.
-  The href carries the `?db=` param but the match is asked about the path alone —
+  The href carries the `?schema=` param but the match is asked about the path alone —
   NavLink ignores the search string when matching, and so must this.
 */
 function NavItem ({
   item,
   href,
+  buildHref,
   onNavigate,
 }: {
-  item: (typeof navigation)[number]
+  item: ProNavItem
   href: string
+  buildHref: (path: string) => string
   onNavigate: () => void
 }) {
   const end = item.href === '/'
   const isActive = useMatch({ path: item.href, end }) !== null
+
+  if (item.children?.length) {
+    return <NavGroup item={item} href={href} buildHref={buildHref} onNavigate={onNavigate} />
+  }
 
   return (
     <SidebarMenuItem>
@@ -243,40 +148,129 @@ function NavItem ({
   )
 }
 
-export function AppSidebar () {
-  const rootData = useRouteLoaderData('root') as RootLoaderData | undefined
-  const [searchParams] = useSearchParams()
-  const navigate = useNavigate()
-  const location = useLocation()
-  const { setOpenMobile } = useSidebar()
+/*
+  A row with pages under it. The chevron opens and closes the group from any page, and the choice
+  is kept in this browser; landing on the row's page or any page under it opens the group whatever
+  was chosen. The row stays a link to its own page. On the icon rail there is no room for nested
+  rows, so hovering the icon opens a small menu of the same pages in place of the tooltip.
+*/
+function NavGroup ({
+  item,
+  href,
+  buildHref,
+  onNavigate,
+}: {
+  item: ProNavItem
+  href: string
+  buildHref: (path: string) => string
+  onNavigate: () => void
+}) {
+  const { state } = useSidebar()
+  const { pathname } = useLocation()
+  const children = item.children ?? []
+  const inside = matchPath({ path: item.href, end: false }, pathname) !== null
+  const onChild = children.some((child) => matchPath({ path: child.href, end: false }, pathname) !== null)
+  const key = `sidebar:group:${item.href}`
+  const [open, setOpen] = useState(inside)
 
-  const databases = rootData?.databases || []
-  const currentDb = rootData?.currentDb
-  const dbParam = searchParams.get('db')
+  useEffect(() => {
+    if (inside) return setOpen(true)
+    try {
+      setOpen(localStorage.getItem(key) === 'open')
+    } catch {}
+  }, [inside, key])
 
-  const handleDatabaseSelect = (db: PublicDatabase) => {
-    const params = new URLSearchParams(searchParams)
-    if (db.id === databases[0]?.id) {
-      params.delete('db')
-    } else {
-      params.set('db', db.id)
-    }
-    const newSearch = params.toString()
-    navigate({
-      pathname: location.pathname,
-      search: newSearch ? `?${newSearch}` : '',
-    })
+  const choose = (next: boolean) => {
+    setOpen(next)
+    try {
+      localStorage.setItem(key, next ? 'open' : 'closed')
+    } catch {}
   }
 
+  const icon = <item.icon className="h-5 w-5 flex-shrink-0" />
+  const menuLink = 'flex h-8 items-center rounded-md px-2 text-sm text-[var(--text-primary)] hover:bg-sidebar-accent'
+
+  if (state === 'collapsed') {
+    return (
+      <SidebarMenuItem>
+        <HoverCard>
+          <HoverCardTrigger
+            delay={100}
+            closeDelay={150}
+            render={<SidebarMenuButton isActive={inside} render={<NavLink to={href} onClick={onNavigate} />} />}
+          >
+            {icon}
+            <span className="sr-only">{item.name}</span>
+          </HoverCardTrigger>
+          <HoverCardContent side="right" align="start" sideOffset={10} alignOffset={-6} className="w-44 p-1.5">
+            <p className="px-2 pb-1 pt-0.5 text-[11px] font-semibold uppercase tracking-wider text-[var(--text-tertiary)]">{item.name}</p>
+            <NavLink to={href} end onClick={onNavigate} className={menuLink}>All {item.name.toLowerCase()}</NavLink>
+            {children.map((child) => (
+              <NavLink key={child.href} to={buildHref(child.href)} onClick={onNavigate} className={menuLink}>{child.name}</NavLink>
+            ))}
+          </HoverCardContent>
+        </HoverCard>
+      </SidebarMenuItem>
+    )
+  }
+
+  return (
+    <Collapsible open={open} onOpenChange={choose} render={<SidebarMenuItem />}>
+      <SidebarMenuButton
+        isActive={inside && !onChild}
+        render={<NavLink to={href} onClick={onNavigate} />}
+        // On a page under it, the row reads as the section you are in without a second accent rail.
+        className={cn(onChild && 'font-medium text-[var(--sidebar-active-text)]')}
+      >
+        {icon}
+        <span className="whitespace-nowrap">{item.name}</span>
+      </SidebarMenuButton>
+      <CollapsibleTrigger
+        render={<SidebarMenuAction aria-label={`${open ? 'Hide' : 'Show'} the pages under ${item.name}`} />}
+        className="cursor-pointer [&>svg]:transition-transform [&[data-panel-open]>svg]:rotate-90"
+      >
+        <ChevronRight aria-hidden="true" />
+      </CollapsibleTrigger>
+      <CollapsibleContent>
+        {/* The guide line under the icon's center, and each label in line with the row's own. */}
+        <SidebarMenuSub className="mt-0.5 ml-[21px] pl-3">
+          {children.map((child) => (
+            <NavChild key={child.href} name={child.name} path={child.href} href={buildHref(child.href)} onNavigate={onNavigate} />
+          ))}
+        </SidebarMenuSub>
+      </CollapsibleContent>
+    </Collapsible>
+  )
+}
+
+function NavChild ({ name, path, href, onNavigate }: { name: string, path: string, href: string, onNavigate: () => void }) {
+  const isActive = useMatch({ path, end: false }) !== null
+
+  return (
+    <SidebarMenuSubItem>
+      <SidebarMenuSubButton isActive={isActive} render={<NavLink to={href} onClick={onNavigate} />} className={cn(isActive && 'font-medium')}>
+        <span>{name}</span>
+      </SidebarMenuSubButton>
+    </SidebarMenuSubItem>
+  )
+}
+
+export function AppSidebar () {
+  const [searchParams] = useSearchParams()
+  const { setOpenMobile, state } = useSidebar()
+
+  const schemaParam = searchParams.get('schema')
+
   const buildHref = (path: string) => {
-    if (!dbParam) return path
-    return `${path}?db=${dbParam}`
+    if (!schemaParam) return path
+    return `${path}?schema=${schemaParam}`
   }
 
   return (
     <Sidebar>
-      <SidebarHeader>
-        <div className="flex items-center gap-2.5 pl-1.5 pr-3 py-2">
+      {/* The top bar's height, centered, so the lockup sits on one line with the schema beside it. */}
+      <SidebarHeader className="h-14 shrink-0 justify-center py-0">
+        <div className="flex items-center gap-2.5 pl-1.5 pr-3">
           {/*
             The square is a themed element and the glyph is the knockout mark on
             top of it, rather than one image carrying both. An <img> is an
@@ -312,7 +306,13 @@ export function AppSidebar () {
           </ColorThemePicker>
           <div className="leading-tight whitespace-nowrap group-data-[state=collapsed]:hidden">
             <div className="pgboss-wordmark text-sm text-sidebar-accent-foreground">pg-boss</div>
-            <div className="font-mono text-[9px] tracking-[0.15em] text-sidebar-foreground/60">CONSOLE</div>
+            {/*
+              A build without Pro is a dashboard; with Pro it is a console, where every
+              change is made by a signed-in person and recorded as theirs.
+            */}
+            <div className="font-mono text-[9px] tracking-[0.15em] text-sidebar-foreground/60">
+              {proPresent ? 'CONSOLE' : 'DASHBOARD'}
+            </div>
           </div>
           {/*
             Beside the whole lockup rather than on the wordmark's line: the
@@ -321,7 +321,7 @@ export function AppSidebar () {
             riding high against the square. The row's own `items-center` is what
             centres it once it is a sibling of the mark.
 
-            Only in a build that carries the overlay — the free dashboard has no
+            Only in a build that carries the overlay. The dashboard has no
             tier to announce, and a badge reading PRO on it would be a lie about
             what somebody is running. See `pro-present.ts` for why this is
             derived from the overlay rather than from the build flag.
@@ -330,15 +330,6 @@ export function AppSidebar () {
             <span className="pgboss-tier group-data-[state=collapsed]:hidden">Pro</span>
           )}
         </div>
-        {databases && currentDb && databases.length > 1 && (
-          <div className="group-data-[state=collapsed]:hidden">
-            <DatabaseSelector
-              databases={databases}
-              currentDb={currentDb}
-              onSelect={handleDatabaseSelect}
-            />
-          </div>
-        )}
       </SidebarHeader>
 
       <SidebarContent>
@@ -350,12 +341,36 @@ export function AppSidebar () {
                   key={item.name}
                   item={item}
                   href={buildHref(item.href)}
+                  buildHref={buildHref}
                   onNavigate={() => setOpenMobile(false)}
                 />
               ))}
             </SidebarMenu>
           </SidebarGroupContent>
         </SidebarGroup>
+        {/* The overlay's pages under a rule of their own, so what it adds reads apart from the dashboard. */}
+        {overlay.nav.length > 0 && (
+          <SidebarGroup role="group" aria-label={overlay.navLabel} className="border-t border-[var(--border-subtle)] pt-3">
+            {overlay.navLabel && (
+              <SidebarGroupLabel className="pb-1.5 text-[11px] font-semibold uppercase tracking-wider text-[var(--text-tertiary)] group-data-[state=collapsed]:hidden">
+                {overlay.navLabel}
+              </SidebarGroupLabel>
+            )}
+            <SidebarGroupContent>
+              <SidebarMenu>
+                {overlay.nav.map((item) => (
+                  <NavItem
+                    key={item.name}
+                    item={item}
+                    href={buildHref(item.href)}
+                    buildHref={buildHref}
+                    onNavigate={() => setOpenMobile(false)}
+                  />
+                ))}
+              </SidebarMenu>
+            </SidebarGroupContent>
+          </SidebarGroup>
+        )}
       </SidebarContent>
 
       {/*
@@ -365,8 +380,16 @@ export function AppSidebar () {
         every page. Light and dark is one button in the topbar now, and the
         palette hangs off the mark above.
       */}
-      <SidebarFooter>
+      {/*
+        At the foot of the sidebar, so collapsing and expanding are always in the same place: here,
+        and on the icon rail it collapses to. The menu scrolls in its own box above it, so nothing
+        passes under the footer and it has no background or rule of its own: the sidebar's one
+        gradient runs to the bottom rather than starting again here as a band. The toggle is smaller
+        and quieter than the menu's icons, so it does not read as one more page.
+      */}
+      <SidebarFooter className="sticky bottom-0">
         <ProSlot name="sidebarFooter" />
+        <SidebarTrigger className="ml-2 self-start p-1.5 text-sidebar-foreground/60 [&>svg]:size-4" title={`${state === 'expanded' ? 'Collapse' : 'Expand'} the sidebar (Ctrl+B)`} />
       </SidebarFooter>
     </Sidebar>
   )

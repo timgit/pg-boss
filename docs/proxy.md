@@ -1,23 +1,23 @@
 # Proxy
 
-An HTTP proxy is available in the [`@pg-boss/proxy`](https://www.npmjs.com/package/@pg-boss/proxy) package, exposing pg-boss methods over a simple JSON API. It's useful for platform compatibility (calling pg-boss from non-Node runtimes or serverless functions) and for connection pooling and scalability.
+The [`@pg-boss/proxy`](https://www.npmjs.com/package/@pg-boss/proxy) package is an HTTP proxy that exposes pg-boss methods over a JSON API. Use it to call pg-boss from non-Node runtimes or serverless functions, or to pool connections as you scale.
 
-By default the proxy runs statelessly. Job supervision, scheduling, and migrations are all disabled, so it only opens a database connection and serves requests. A pg-boss instance is started via `start()`, which opens the database connection.
+By default the proxy is stateless. It only opens a database connection and serves requests, because it turns off job supervision, scheduling and migrations. `start()` starts its pg-boss instance, which opens the database connection.
 
 ## Features
 
-- **HTTP API**: Call pg-boss methods (`send`, `fetch`, `complete`, `getQueue`, and more) over plain JSON
-- **Runtime Neutral**: Ships a runtime-neutral entry point plus a Node convenience server, with shutdown adapters for Node, Deno, and Bun
-- **Interactive Docs**: Built-in Swagger UI and an OpenAPI spec served alongside the API
-- **Route Filtering**: Allowlist or denylist specific pg-boss methods to control what's exposed
-- **Auth & CORS**: Optional basic authentication and configurable CORS
-- **Configurable**: Drive everything from code options or environment variables
+- Call pg-boss methods (`send`, `fetch`, `complete`, `getQueue`, and more) over plain JSON.
+- Run it on any runtime. It ships a runtime-neutral entry point and a Node server, with shutdown adapters for Node, Deno and Bun.
+- Explore the API in the built-in Swagger UI, or read the OpenAPI spec served next to it.
+- Allowlist or denylist specific pg-boss methods to control what's exposed.
+- Turn on optional basic authentication and CORS.
+- Configure everything from code options or environment variables.
 
-## Quick Start
+## Quick start
 
 ```bash
 npm install @pg-boss/proxy
-DATABASE_URL="postgres://user:password@localhost:5432/mydb" npx pg-boss-proxy
+DATABASE_URL="postgres://user:password@localhost:5432/mydb" npx @pg-boss/proxy
 ```
 
 Then visit:
@@ -26,7 +26,7 @@ Then visit:
 - `http://localhost:3000/docs`: interactive Swagger documentation
 - `http://localhost:3000/openapi.json`: OpenAPI spec
 
-Or embed it in your own Node app:
+To run the proxy inside an existing Node app, start it from code:
 
 ```ts
 import { createProxyServerNode } from '@pg-boss/proxy/node'
@@ -36,9 +36,9 @@ await proxy.start()
 // Reads DATABASE_URL from process.env, listens on PORT (default 3000)
 ```
 
-## API Usage
+## API usage
 
-Once the proxy is running, interact with it using any HTTP client:
+Once the proxy is running, call it from any HTTP client:
 
 ```bash
 # Send a job to a queue
@@ -64,9 +64,9 @@ curl "http://localhost:3000/api/getQueue?name=my-queue"
 curl "http://localhost:3000/api/getQueues"
 ```
 
-## Response Format
+## Response format
 
-All endpoints return a consistent JSON envelope:
+Every endpoint returns the same JSON envelope:
 
 ```json
 // Success
@@ -76,15 +76,15 @@ All endpoints return a consistent JSON envelope:
 { "ok": false, "error": { "message": "..." } }
 ```
 
-The `result` field contains the direct return value of the underlying pg-boss method. HTTP status codes used: `200` for success, `400` for invalid input, `413` for body too large, and `500` for server errors.
+The `result` field holds the return value of the pg-boss method. The proxy answers `200` for success, `400` for invalid input, `413` for a body that's too large, and `500` for a server error.
 
-## Entry Points
+## Entry points
 
 This package ships a runtime-neutral entry point and a Node-only entry point.
 
 ### Runtime-neutral (default)
 
-Use this when you want a runtime-neutral entry point:
+This entry point runs on any runtime:
 
 ```ts
 import { createProxyService } from '@pg-boss/proxy'
@@ -100,9 +100,9 @@ await start()
 await stop()
 ```
 
-### Node Convenience Entry Point
+### Node convenience entry point
 
-If you want a ready-to-listen Node server with automatic shutdown signal wiring:
+This entry point returns a Node server that's ready to listen and handles shutdown signals for you:
 
 ```ts
 import { createProxyServerNode } from '@pg-boss/proxy/node'
@@ -111,11 +111,11 @@ const proxy = await createProxyServerNode()
 await proxy.start()
 ```
 
-## Lifecycle Wiring by Runtime
+## Lifecycle wiring by runtime
 
 `createProxyServerNode` automatically attaches `SIGINT` and `SIGTERM` handlers. Set `attachSignals: false` to opt out and manage shutdown yourself.
 
-For `createProxyService` (runtime-neutral), or for non-Node runtimes, wire shutdown manually using `attachShutdownListeners` and the appropriate adapter:
+With `createProxyService`, or on a runtime other than Node, wire up shutdown yourself with `attachShutdownListeners` and the adapter for your runtime:
 
 ### Node
 
@@ -163,9 +163,9 @@ attachShutdownListeners(['SIGINT', 'SIGTERM'], bunShutdownAdapter, stop)
 
 ## Configuration
 
-You can configure the proxy using either **code options** or **environment variables**. Code options take precedence over environment variables if both are set.
+Configure the proxy with **code options** or **environment variables**. When both set the same thing, the code option wins.
 
-### Code Options
+### Code options
 
 The proxy accepts the following options:
 
@@ -200,64 +200,308 @@ const { app, boss } = await createProxyService({
 })
 ```
 
-| Option | Type | Default | Description |
-|--------|------|---------|-------------|
-| `options` | `ConstructorOptions` | - | PgBoss constructor options |
-| `prefix` | `string` | `/api` | URL prefix for all API routes |
-| `port` | `number` | `3000` | Listening port |
-| `hostname` | `string` | `localhost` | Listening hostname |
-| `env` | `Record<string, string>` | `process.env` | Environment variables |
-| `middleware` | `MiddlewareHandler \| MiddlewareHandler[]` | - | Hono middleware to apply to API routes |
-| `authorize` | `(context, method) => AuthorizeResult` | - | Decides each API request with the pg-boss method it calls. See [Authorizing Each Call](#authorizing-each-call) |
-| `requestLogger` | `boolean` | `true` | Enable/disable default request logging middleware |
-| `logFormat` | `'text' \| 'json'` | `text` | Log output format |
-| `exposeErrors` | `boolean` | `false` | Return actual error messages to clients |
-| `bodyLimit` | `number` | `1048576` (1MB) | Max request body size in bytes |
-| `routes.allow` | `string[]` | all | List of pg-boss methods to expose |
-| `routes.deny` | `string[]` | none | List of pg-boss methods to exclude |
-| `pages.root` | `boolean` | `true` | Enable/disable the root page (`/`) |
-| `pages.docs` | `boolean` | `true` | Enable/disable Swagger docs (`/docs`) |
-| `pages.openapi` | `boolean` | `true` | Enable/disable OpenAPI spec (`/openapi.json`) |
-| `auth.username` | `string` | - | Basic auth username |
-| `auth.password` | `string` | - | Basic auth password |
-| `cors.origin` | `string` | - | CORS allowed origins |
-| `cors.methods` | `string` | `GET,POST,PUT,DELETE,PATCH,OPTIONS` | CORS allowed methods |
-| `cors.headers` | `string` | `Content-Type,Authorization` | CORS allowed headers |
+| Option | Default |
+| - | - |
+| [`options`](#options) | |
+| [`prefix`](#prefix) | `/api` |
+| [`port`](#port) | `3000` |
+| [`hostname`](#hostname) | `localhost` |
+| [`env`](#env) | `process.env` |
+| [`middleware`](#middleware) | |
+| [`authorize`](#authorize) | |
+| [`requestLogger`](#requestlogger) | `true` |
+| [`logFormat`](#logformat) | `text` |
+| [`exposeErrors`](#exposeerrors) | `false` |
+| [`bodyLimit`](#bodylimit) | `1048576` (1MB) |
+| [`routes.allow`](#routes-allow) | all |
+| [`routes.deny`](#routes-deny) | none |
+| [`pages.root`](#pages-root) | `true` |
+| [`pages.docs`](#pages-docs) | `true` |
+| [`pages.openapi`](#pages-openapi) | `true` |
+| [`auth.username`](#auth-username) | |
+| [`auth.password`](#auth-password) | |
+| [`cors.origin`](#cors-origin) | |
+| [`cors.methods`](#cors-methods) | `GET,POST,PUT,DELETE,PATCH,OPTIONS` |
+| [`cors.headers`](#cors-headers) | `Content-Type,Authorization` |
 
-### Environment Variables
+#### `options`
 
-Alternatively, configure everything via environment variables:
+`ConstructorOptions`
 
-| Variable | Default | Description |
-|---|---|---|
-| `DATABASE_URL` | - | PostgreSQL connection string |
-| `PORT` | `3000` | Listening port |
-| `HOST` | `localhost` | Listening hostname |
-| `PGBOSS_PROXY_INSTANCE_NAME` | `pg-boss-proxy` | Name in the instance registry, used when `instanceName` is not passed |
-| `PGBOSS_PROXY_PREFIX` | `/api` | URL prefix for API routes |
-| `PGBOSS_PROXY_REQUEST_LOGGER` | `true` | Enable request logging |
-| `PGBOSS_PROXY_LOG_FORMAT` | `text` | Log format: `text` or `json` |
-| `PGBOSS_PROXY_EXPOSE_ERRORS` | `false` | Return actual error messages to clients |
-| `PGBOSS_PROXY_BODY_LIMIT` | `1048576` | Max request body size in bytes |
-| `PGBOSS_PROXY_ROUTES_ALLOW` | all | Comma-separated list of routes to expose |
-| `PGBOSS_PROXY_ROUTES_DENY` | none | Comma-separated list of routes to exclude |
-| `PGBOSS_PROXY_PAGE_ROOT` | `true` | Enable root page |
-| `PGBOSS_PROXY_PAGE_DOCS` | `true` | Enable Swagger docs |
-| `PGBOSS_PROXY_PAGE_OPENAPI` | `true` | Enable OpenAPI spec |
-| **Authentication** | | |
-| `PGBOSS_PROXY_AUTH_USERNAME` | - | Basic auth username (must be set with password) |
-| `PGBOSS_PROXY_AUTH_PASSWORD` | - | Basic auth password (must be set with username) |
-| **CORS** | | |
-| `PGBOSS_PROXY_CORS_ORIGIN` | - | CORS allowed origins (comma-separated or `*`) |
-| `PGBOSS_PROXY_CORS_METHODS` | `GET,POST,PUT,DELETE,PATCH,OPTIONS` | CORS allowed methods |
-| `PGBOSS_PROXY_CORS_HEADERS` | `Content-Type,Authorization` | CORS allowed headers |
-| `PGBOSS_PROXY_CORS_EXPOSE_HEADERS` | - | CORS exposed headers |
-| `PGBOSS_PROXY_CORS_CREDENTIALS` | `false` | CORS allow credentials |
-| `PGBOSS_PROXY_CORS_MAX_AGE` | - | CORS preflight cache duration (seconds) |
+The PgBoss constructor options. See [PgBoss constructor options](#pgboss-constructor-options).
 
-### PgBoss Constructor Options
+#### `prefix`
 
-You can pass any PgBoss constructor options via the `options` object:
+`string`, defaults to `/api`
+
+The URL prefix for all API routes.
+
+#### `port`
+
+`number`, defaults to `3000`
+
+The listening port.
+
+#### `hostname`
+
+`string`, defaults to `localhost`
+
+The listening hostname.
+
+#### `env`
+
+`Record<string, string>`, defaults to `process.env`
+
+The environment variables the proxy reads. See [Environment variables](#environment-variables).
+
+#### `middleware`
+
+`MiddlewareHandler | MiddlewareHandler[]`
+
+Hono middleware to apply to API routes. See [Custom middleware](#custom-middleware).
+
+#### `authorize`
+
+`(context, method) => AuthorizeResult`
+
+Decides each API request with the pg-boss method it calls. See [Authorizing each call](#authorizing-each-call).
+
+#### `requestLogger`
+
+`boolean`, defaults to `true`
+
+Turns the default request logging middleware on or off.
+
+#### `logFormat`
+
+`'text' | 'json'`, defaults to `text`
+
+The log output format.
+
+#### `exposeErrors`
+
+`boolean`, defaults to `false`
+
+Returns actual error messages to clients.
+
+#### `bodyLimit`
+
+`number`, defaults to `1048576` (1MB)
+
+The maximum request body size in bytes.
+
+#### `routes.allow`
+
+`string[]`, defaults to all
+
+The pg-boss methods to expose. See [Route filtering](#route-filtering).
+
+#### `routes.deny`
+
+`string[]`, defaults to none
+
+The pg-boss methods to exclude. See [Route filtering](#route-filtering).
+
+#### `pages.root`
+
+`boolean`, defaults to `true`
+
+Turns the root page (`/`) on or off. See [Disabling pages](#disabling-pages).
+
+#### `pages.docs`
+
+`boolean`, defaults to `true`
+
+Turns the Swagger docs (`/docs`) on or off.
+
+#### `pages.openapi`
+
+`boolean`, defaults to `true`
+
+Turns the OpenAPI spec (`/openapi.json`) on or off.
+
+#### `auth.username`
+
+`string`
+
+The basic auth username. See [Authentication](#authentication).
+
+#### `auth.password`
+
+`string`
+
+The basic auth password.
+
+#### `cors.origin`
+
+`string`
+
+The CORS allowed origins. See [CORS](#cors).
+
+#### `cors.methods`
+
+`string`, defaults to `GET,POST,PUT,DELETE,PATCH,OPTIONS`
+
+The CORS allowed methods.
+
+#### `cors.headers`
+
+`string`, defaults to `Content-Type,Authorization`
+
+The CORS allowed headers.
+
+### Environment variables
+
+The proxy also reads these environment variables.
+
+| Variable | Default |
+| - | - |
+| [`DATABASE_URL`](#database-url) | |
+| [`PORT`](#env-port) | `3000` |
+| [`HOST`](#env-host) | `localhost` |
+| [`PGBOSS_PROXY_INSTANCE_NAME`](#pgboss-proxy-instance-name) | `pg-boss-proxy` |
+| [`PGBOSS_PROXY_PREFIX`](#pgboss-proxy-prefix) | `/api` |
+| [`PGBOSS_PROXY_REQUEST_LOGGER`](#pgboss-proxy-request-logger) | `true` |
+| [`PGBOSS_PROXY_LOG_FORMAT`](#pgboss-proxy-log-format) | `text` |
+| [`PGBOSS_PROXY_EXPOSE_ERRORS`](#pgboss-proxy-expose-errors) | `false` |
+| [`PGBOSS_PROXY_BODY_LIMIT`](#pgboss-proxy-body-limit) | `1048576` |
+| [`PGBOSS_PROXY_ROUTES_ALLOW`](#pgboss-proxy-routes-allow) | all |
+| [`PGBOSS_PROXY_ROUTES_DENY`](#pgboss-proxy-routes-deny) | none |
+| [`PGBOSS_PROXY_PAGE_ROOT`](#pgboss-proxy-page-root) | `true` |
+| [`PGBOSS_PROXY_PAGE_DOCS`](#pgboss-proxy-page-docs) | `true` |
+| [`PGBOSS_PROXY_PAGE_OPENAPI`](#pgboss-proxy-page-openapi) | `true` |
+| [`PGBOSS_PROXY_AUTH_USERNAME`](#pgboss-proxy-auth-username) | |
+| [`PGBOSS_PROXY_AUTH_PASSWORD`](#pgboss-proxy-auth-password) | |
+| [`PGBOSS_PROXY_CORS_ORIGIN`](#pgboss-proxy-cors-origin) | |
+| [`PGBOSS_PROXY_CORS_METHODS`](#pgboss-proxy-cors-methods) | `GET,POST,PUT,DELETE,PATCH,OPTIONS` |
+| [`PGBOSS_PROXY_CORS_HEADERS`](#pgboss-proxy-cors-headers) | `Content-Type,Authorization` |
+| [`PGBOSS_PROXY_CORS_EXPOSE_HEADERS`](#pgboss-proxy-cors-expose-headers) | |
+| [`PGBOSS_PROXY_CORS_CREDENTIALS`](#pgboss-proxy-cors-credentials) | `false` |
+| [`PGBOSS_PROXY_CORS_MAX_AGE`](#pgboss-proxy-cors-max-age) | |
+
+#### `DATABASE_URL`
+
+The PostgreSQL connection string.
+
+#### `PORT` {#env-port}
+
+The listening port.
+
+Default: `3000`
+
+#### `HOST` {#env-host}
+
+The listening hostname.
+
+Default: `localhost`
+
+#### `PGBOSS_PROXY_INSTANCE_NAME`
+
+The name in the instance registry, used when `instanceName` is not passed.
+
+Default: `pg-boss-proxy`
+
+#### `PGBOSS_PROXY_PREFIX`
+
+The URL prefix for API routes.
+
+Default: `/api`
+
+#### `PGBOSS_PROXY_REQUEST_LOGGER`
+
+Turns request logging on or off.
+
+Default: `true`
+
+#### `PGBOSS_PROXY_LOG_FORMAT`
+
+The log format, `text` or `json`.
+
+Default: `text`
+
+#### `PGBOSS_PROXY_EXPOSE_ERRORS`
+
+Returns actual error messages to clients.
+
+Default: `false`
+
+#### `PGBOSS_PROXY_BODY_LIMIT`
+
+The maximum request body size in bytes.
+
+Default: `1048576`
+
+#### `PGBOSS_PROXY_ROUTES_ALLOW`
+
+A comma-separated list of routes to expose.
+
+Default: all
+
+#### `PGBOSS_PROXY_ROUTES_DENY`
+
+A comma-separated list of routes to exclude.
+
+Default: none
+
+#### `PGBOSS_PROXY_PAGE_ROOT`
+
+Turns the root page on or off.
+
+Default: `true`
+
+#### `PGBOSS_PROXY_PAGE_DOCS`
+
+Turns the Swagger docs on or off.
+
+Default: `true`
+
+#### `PGBOSS_PROXY_PAGE_OPENAPI`
+
+Turns the OpenAPI spec on or off.
+
+Default: `true`
+
+#### `PGBOSS_PROXY_AUTH_USERNAME`
+
+The basic auth username. It must be set with `PGBOSS_PROXY_AUTH_PASSWORD`.
+
+#### `PGBOSS_PROXY_AUTH_PASSWORD`
+
+The basic auth password. It must be set with `PGBOSS_PROXY_AUTH_USERNAME`.
+
+#### `PGBOSS_PROXY_CORS_ORIGIN`
+
+The CORS allowed origins, comma-separated or `*`.
+
+#### `PGBOSS_PROXY_CORS_METHODS`
+
+The CORS allowed methods.
+
+Default: `GET,POST,PUT,DELETE,PATCH,OPTIONS`
+
+#### `PGBOSS_PROXY_CORS_HEADERS`
+
+The CORS allowed headers.
+
+Default: `Content-Type,Authorization`
+
+#### `PGBOSS_PROXY_CORS_EXPOSE_HEADERS`
+
+The CORS exposed headers.
+
+#### `PGBOSS_PROXY_CORS_CREDENTIALS`
+
+Allows credentials in CORS requests.
+
+Default: `false`
+
+#### `PGBOSS_PROXY_CORS_MAX_AGE`
+
+The CORS preflight cache duration in seconds.
+
+### PgBoss constructor options
+
+Pass any PgBoss constructor options in the `options` object:
 
 ```ts
 const { app, boss } = await createProxyService({
@@ -271,24 +515,24 @@ const { app, boss } = await createProxyService({
 })
 ```
 
-By default, `supervise`, `schedule`, and `migrate` are set to `false` to run the proxy in a stateless manner. Set any of these to `true` to enable that functionality.
+By default, the proxy sets `supervise`, `schedule` and `migrate` to `false` so it runs stateless. Set any of them to `true` to turn that feature on.
 
 The proxy registers in the [instance registry](./api/ops.md#getinstances-options) as `pg-boss-proxy`. Pass `instanceName`, or set `PGBOSS_PROXY_INSTANCE_NAME`, to name each deployment.
 
 ### Authentication
 
-Basic auth can be enabled via environment variables:
+Turn on basic auth with environment variables:
 
 ```bash
 PGBOSS_PROXY_AUTH_USERNAME=admin
 PGBOSS_PROXY_AUTH_PASSWORD=secret
 ```
 
-Both variables must be set together. When enabled, auth is applied to all routes under the prefix (e.g., `/api/*`). The root page (`/`), Swagger docs (`/docs`), and OpenAPI spec (`/openapi.json`) sit outside the prefix and remain publicly accessible.
+Set both variables or neither. Auth then applies to every route under the prefix (`/api/*`, for example). The root page (`/`), the Swagger docs (`/docs`) and the OpenAPI spec (`/openapi.json`) sit outside the prefix and stay public.
 
 ### CORS
 
-CORS can be enabled via environment variables:
+Turn on CORS with environment variables:
 
 ```bash
 # Required: comma-separated list of allowed origins (use "*" for any)
@@ -310,11 +554,11 @@ PGBOSS_PROXY_CORS_CREDENTIALS=true
 PGBOSS_PROXY_CORS_MAX_AGE=3600
 ```
 
-When `PGBOSS_PROXY_CORS_ORIGIN` is set, CORS middleware is applied to all routes under the prefix. The root page and docs remain unaffected.
+When `PGBOSS_PROXY_CORS_ORIGIN` is set, the proxy applies CORS middleware to every route under the prefix, but not to the root page or docs.
 
-### Custom Middleware
+### Custom middleware
 
-You can add custom Hono middleware to the API routes:
+Add your own Hono middleware to the API routes:
 
 ```ts
 import { secureHeaders } from 'hono/secure-headers'
@@ -330,9 +574,9 @@ const { app, boss } = await createProxyService({
 })
 ```
 
-### Authorizing Each Call
+### Authorizing each call
 
-`middleware` runs before every route under the prefix without knowing which method was called. `authorize` is called for each API request with the pg-boss method name, so access can depend on the method and the caller:
+`middleware` runs before every route under the prefix and doesn't know which method was called. The proxy calls `authorize` for each API request with the pg-boss method name so that you can grant access by method and by caller:
 
 ```ts
 const { app, boss } = await createProxyService({
@@ -349,16 +593,16 @@ const { app, boss } = await createProxyService({
 })
 ```
 
-- It runs after `middleware`, so anything a middleware sets on the context is available, and before the request body or query is validated.
-- Return `true` to let the call through. `false` refuses it with `403 Forbidden`, and `{ status, message }` refuses it with that status. Anything else, including returning nothing, refuses the call with `403`.
-- Headers set on the context before returning, such as `WWW-Authenticate`, are kept on the refusal.
-- `/meta` is authorized as the method `meta`. The root page, the docs and the OpenAPI spec are not API routes and are not passed to it.
-- A hook that throws answers `500`, with the message only when `exposeErrors` is on.
-- Methods removed by `routes.allow` or `routes.deny` have no route, so they answer `404` before `authorize` is called.
+- `authorize` runs after `middleware` and sees anything a middleware set on the context. It runs before the proxy validates the request body or query.
+- Return `true` to let the call through. `false` refuses it with `403 Forbidden`. `{ status, message }` refuses it with that status. Anything else, including returning nothing, refuses the call with `403`.
+- The refusal keeps any headers you set on the context before returning, such as `WWW-Authenticate`.
+- `/meta` is authorized as the method `meta`. Requests for the root page, the docs and the OpenAPI spec don't reach `authorize`, because they aren't API routes.
+- An `authorize` hook that throws answers `500`. The response includes the message only when `exposeErrors` is on.
+- A request for a method removed by `routes.allow` or `routes.deny` answers `404` before `authorize` is called, because the method has no route.
 
-### Mounting Several Services
+### Mounting several services
 
-`app` is a Hono app, so it can be mounted in another one with `route()`. Each service wraps its own `PgBoss` instance, so one parent app can serve several databases:
+`app` is a Hono app, which you can mount in another Hono app with `route()`. One parent app can serve several databases, because each service wraps its own `PgBoss` instance:
 
 ```ts
 import { Hono } from 'hono'
@@ -377,14 +621,14 @@ for (const [name, connectionString] of Object.entries(databases)) {
 }
 ```
 
-- With `prefix: ''`, a database's methods are at `/db/<name>/send` and so on. With the default prefix they are at `/db/<name>/api/send`.
-- The root page, the docs and the OpenAPI spec are served under the mount too (`/db/<name>/docs`) and link through it. The spec lists the mount as its server, so the docs' **Try it out** calls the right database.
-- `env: {}` keeps every service from reading `PGBOSS_PROXY_*` variables and `DATABASE_URL` from the process, which would otherwise apply to all of them.
-- Each service has its own `stop()`. Call each one when the parent shuts down.
+- With `prefix: ''`, a database's methods are at `/db/<name>/send` and so on. With the default prefix they're at `/db/<name>/api/send`.
+- The root page, the docs and the OpenAPI spec are served under the mount too (`/db/<name>/docs`) and link through it. The docs' **Try it out** calls the right database, because the spec lists the mount as its server.
+- `env: {}` keeps every service from reading `PGBOSS_PROXY_*` variables and `DATABASE_URL` from the process, which would otherwise apply to every service.
+- Call each service's `stop()` when the parent shuts down.
 
-### Custom PgBoss Factory
+### Custom PgBoss factory
 
-For advanced customization, you can provide a custom `bossFactory` function to wrap or modify pg-boss behavior:
+To wrap or change pg-boss behavior, pass a `bossFactory` function:
 
 ```ts
 import { PgBoss } from 'pg-boss'
@@ -410,9 +654,9 @@ const { app, boss } = await createProxyService({
 await boss.start()
 ```
 
-### Route Filtering
+### Route filtering
 
-You can allowlist or denylist pg-boss methods to control which API routes are exposed:
+Allowlist or denylist pg-boss methods to control which API routes the proxy exposes:
 
 ```ts
 const { app, boss } = await createProxyService({
@@ -424,7 +668,7 @@ const { app, boss } = await createProxyService({
 })
 ```
 
-Or deny specific methods:
+To expose every method except the listed methods, use `deny`:
 
 ```ts
 const { app, boss } = await createProxyService({
@@ -436,9 +680,9 @@ const { app, boss } = await createProxyService({
 })
 ```
 
-### Disabling Pages
+### Disabling pages
 
-You can disable the root page, docs, or OpenAPI spec:
+Turn off the root page, the docs or the OpenAPI spec:
 
 ```ts
 const { app, boss } = await createProxyService({
@@ -482,7 +726,7 @@ services:
   proxy:
     image: node:24
     working_dir: /app
-    command: sh -c "npm install -g @pg-boss/proxy && pg-boss-proxy"
+    command: sh -c "npm install -g @pg-boss/proxy && exec pg-boss-proxy"
     environment:
       DATABASE_URL: postgres://user:pass@db:5432/mydb
       PORT: 3000
@@ -506,7 +750,7 @@ services:
       - "5432:5432"
 ```
 
-## API Reference
+## API reference
 
 - `http://localhost:3000/docs`: Swagger UI for exploring all endpoints
 - `http://localhost:3000/openapi.json`: machine-readable OpenAPI specification

@@ -2,11 +2,11 @@
 
 ### `work()`
 
-Adds a new polling worker for a queue and executes the provided callback function when jobs are found. Each call to work() will add a new worker and resolve a unqiue worker id.
+Adds a polling worker to a queue and runs your handler on the jobs it finds. Each call to `work()` adds another worker and resolves its unique worker id.
 
-Workers can be stopped via `offWork()` all at once by queue name or individually by using the worker id. Worker activity may be monitored by listening to the `wip` event or by polling [`getWipData()`](#getwipdata-options).
+`offWork()` stops a queue's workers all at once by queue name, or one at a time by worker id. To watch what workers are doing, listen to the `wip` event or poll [`getWipData()`](#getwipdata-options).
 
-The default options for `work()` is 1 job every 2 seconds.
+By default, a worker fetches 1 job every 2 seconds.
 
 ### `work(name, options, handler)`
 
@@ -27,7 +27,7 @@ The default options for `work()` is 1 job every 2 seconds.
 
 * **perJobResults**, bool, *(default=false)*
 
-  Opt in to per-job settlement for batch handlers. By default a batch handler is all-or-nothing: returning completes every job in the batch (and the return value is only stored as `output` when `batchSize` is 1), while throwing fails every job. When `perJobResults` is true, the handler must instead resolve with an array of `JobResult` objects, one per job it processed. pg-boss then settles each job individually, preserving its own output:
+  When true, a batch handler completes or fails each job on its own. By default a batch handler is all or nothing. Returning completes every job in the batch and throwing fails every job. The return value is stored as `output` only when `batchSize` is 1. With `perJobResults` on, the handler resolves with an array of `JobResult` objects instead, one per job it processed. pg-boss settles each job with its own output:
 
   ```js
   await boss.work('resize-image', { batchSize: 10, perJobResults: true }, async (jobs) => {
@@ -46,14 +46,14 @@ The default options for `work()` is 1 job every 2 seconds.
 
   Each `JobResult` is `{ id, status, output? }` where `id` matches a job from the batch, `status` is `'completed'`, `'failed'`, or `'deadletter'`, and `output` is stored on that job (the completion result, or the failure detail). Notes:
 
-  - **`deadletter`** fails the job terminally and routes it straight to the queue's configured dead letter queue, bypassing any remaining retries (the `output` travels to the dead letter job). If the queue has no dead letter queue configured, the job simply fails terminally, which is equivalent to a `failed` job that has exhausted its retries.
-  - Any job in the batch the handler omits from the array is **failed** with a descriptive error so it retries (or dead-letters) per the queue config. A returned result is never assumed.
-  - **Throwing** from the handler still fails the entire batch, exactly as without `perJobResults`. Use the returned array to express per-job failures; reserve throwing for batch-wide errors.
-  - Resolving with anything other than an array is treated as a contract violation and fails the whole batch.
+  - **`deadletter`** fails the job for good and sends it straight to the queue's dead letter queue, skipping any retries it has left. The `output` goes with it to the dead letter job. On a queue with no dead letter queue, the job fails for good, as a `failed` job with no retries left does.
+  - A job the handler leaves out of the array is **failed** with the error `no disposition returned by handler`. The job then retries or goes to the dead letter queue under the queue's settings. pg-boss doesn't assume a result.
+  - **Throwing** from the handler still fails the whole batch, as it does without `perJobResults`. Report a failed job in the returned array, and throw only for an error that affects the whole batch.
+  - Resolving with anything other than an array fails the whole batch.
 
 * **transactional**, bool, *(default=false)*
 
-  Run the handler and the job's completion inside one database transaction. The handler receives a second argument: a `db` for that transaction, with the same `executeSql` interface every pg-boss `db` option takes.
+  Runs the handler and the job's completion inside one database transaction. The handler receives a second argument: a `db` for that transaction, with the same `executeSql` interface every pg-boss `db` option takes.
 
   ```js
   await boss.work('charge-customer', { transactional: true }, async (jobs, tx) => {
@@ -66,34 +66,34 @@ The default options for `work()` is 1 job every 2 seconds.
   })
   ```
 
-  Everything written through `tx` commits with the job's completion, so the handler cannot leave its side effects committed and the job unfinished, or the reverse. On a throw, the writes and the completion roll back together and the job is failed on a pooled connection, so retries and dead lettering behave as they do for any other worker. Nothing else about the job changes: it is claimed before the transaction opens, so `expireInSeconds` bounds it and heartbeats refresh it while the handler runs.
+  Everything written through `tx` and the job's completion commit together or not at all. On a throw, the writes and the completion roll back together. Because pg-boss then fails the job on a pooled connection, retries and dead lettering work as they do for any other worker. Nothing else about the job changes. `expireInSeconds` bounds the job and heartbeats refresh the job while the handler runs, because pg-boss claims the job before the transaction opens.
 
-  A commit needs the claim the handler started with. Anything that takes the job away meanwhile rolls the transaction back rather than committing under a job that is about to run again. That covers the expiration, a heartbeat the database stopped seeing, an operator's `cancel()` or `fail()`, another instance's supervisor, and a shutdown that abandons the handler. Settling the job yourself is not that, as long as it goes through `complete()`, `fail()`, `cancel()` or `deleteJob()` with `{ db: tx }`; a raw `UPDATE` of the job table is indistinguishable from a lost claim and is rolled back.
+  A commit needs the claim the handler started with. If anything takes the job away meanwhile, the transaction rolls back, because the job is about to run again. The job can be taken away by its expiration, a heartbeat the database stopped seeing, an operator's `cancel()` or `fail()`, another instance's supervisor, or a shutdown that abandons the handler. Settling the job yourself is fine, as long as the call goes through `complete()`, `fail()`, `cancel()` or `deleteJob()` with `{ db: tx }`. The transaction rolls back after a raw `UPDATE` of the job table, because a raw `UPDATE` looks the same as a lost claim.
 
   **Requirements and limits**
 
   - Needs a database connection pg-boss can open a transaction on: the built-in pool, or a `db` adapter implementing `beginTransaction`. Passing `transactional: true` without one throws from `work()`.
-  - Cannot be combined with `perJobResults`: one transaction has a single outcome, so per-job settlement has nothing to commit separately. Rejected rather than silently degraded.
-  - **Every handler in flight holds a pool connection for its own duration.** Size `max` above `localConcurrency` (summed over your transactional queues) with room to spare for fetches, failures, and maintenance, or those queries wait out `connectionTimeoutMillis` and reject. pg-boss emits a `warning` at `work()` time when the pool has no room left.
-  - **The transaction is open for as long as the handler runs.** A long transaction blocks vacuum from reclaiming dead rows database-wide, so this suits handlers that finish in seconds. For long work, keep the default worker and use the `db` option on `complete()` instead. The database bounds it either way: see `transactionTimeoutSeconds` below.
-  - **Some backends cannot carry a transactional worker and heartbeats at once.** The heartbeat writes the claimed row from a pooled connection, and an engine that then refuses the handler's transaction a write to that row (CockroachDB, under serializable isolation) fails the completion. `work()` rejects the combination there rather than shipping a worker that fails every batch; `expireInSeconds` is the liveness bound instead. See [database backends](../database-backends.md#compatibility-flags).
-  - **A SQL error the handler catches leaves the transaction aborted.** Postgres then rejects every later statement in it, including the completion pg-boss runs there, so the job fails even though the handler returned. Either let such an error propagate, or isolate the statement behind a `SAVEPOINT` of your own.
+  - Can't be combined with `perJobResults`, because one transaction has one outcome and can't commit job by job. `work()` refuses the combination.
+  - **Every handler in flight holds a pool connection until it finishes.** Set `max` above `localConcurrency` (summed over your transactional queues) and leave room for fetches, failures and maintenance. Otherwise the fetch, fail and maintenance queries wait out `connectionTimeoutMillis` and reject. pg-boss emits a `warning` from `work()` when the pool has no room left.
+  - **The transaction stays open for as long as the handler runs.** `transactional` suits handlers that finish in seconds, because a long transaction stops vacuum from reclaiming dead rows anywhere in the database. For long work, keep the default worker and use the `db` option on `complete()` instead. The database bounds the transaction either way, as `transactionTimeoutSeconds` below describes.
+  - **Some backends can't run a transactional worker with heartbeats.** The heartbeat writes the claimed row from a pooled connection. An engine that then refuses the handler's transaction a write to that row (CockroachDB, under serializable isolation) fails the completion. On those backends `work()` refuses the combination, because the worker would fail every batch. `expireInSeconds` takes the heartbeat's place as the bound on a stuck handler. See [database backends](../database-backends.md#compatibility-flags).
+  - **A SQL error the handler catches leaves the transaction aborted.** Postgres then rejects every later statement in it, including the completion pg-boss runs there. The job fails even though the handler returned. Either let such an error propagate, or isolate the statement behind a `SAVEPOINT` of your own.
 
 * **transactionTimeoutSeconds**, int, *(default=`expireInSeconds` + 5)*
 
-  How long the database gives the handler's transaction before it kills the connection under it. Only valid alongside `transactional`; `0` removes the bound. The maximum is 2147483 (about 24.8 days).
+  How long the handler's transaction may run before the database kills its connection. Only valid alongside `transactional`; `0` removes the bound. The maximum is 2147483 (about 24.8 days).
 
   Transactional jobs whose `expireInSeconds` exceeds 24 hours require an explicit `transactionTimeoutSeconds`. `work()` rejects the worker when its queue's `expireInSeconds` exceeds 24 hours. A job whose own `expireInSeconds` exceeds 24 hours fails when it is fetched. This keeps a multi-day job deadline from setting a multi-day transaction bound by default.
 
-  This is not the timer that ends a slow handler. `expireInSeconds` is, and it fires first by design. What this covers is the case no timer inside the process can: the process itself failing under an open transaction (a starved event loop, a driver wedged below the promise). That transaction goes on advertising `backend_xmin` and holding vacuum off every table in the database until something closes it, which is the condition [`monitorVacuum`](./constructor.md#monitorvacuum) reports as an `xmin_horizon` warning.
+  `expireInSeconds` is the timer that ends a slow handler and fires first. This option covers what no timer inside the process can, which is the process itself failing under an open transaction (a starved event loop, or a driver stuck below the promise). Until something closes that transaction, it keeps advertising `backend_xmin` and holds vacuum off every table in the database. [`monitorVacuum`](./constructor.md#monitorvacuum) reports such a transaction as an `xmin_horizon` warning.
 
   ```js
   await boss.work('charge-customer', { transactional: true, transactionTimeoutSeconds: 60 }, handler)
   ```
 
-  The default leaves the handler's own timeout and its rollback the whole window they need, so the server only gives up once neither ran. Applied as `transaction_timeout` where the server has it (PostgreSQL 17+, CockroachDB) and `idle_in_transaction_session_timeout` otherwise, which bounds the gaps between the handler's statements rather than the transaction as a whole. Either way the connection is dropped, so the batch ends on the rolled-back path, and the job is retried under its own retry policy.
+  Because the default leaves the handler's own timeout and its rollback all the time they need, the server gives up only once neither has run. pg-boss sets it as `transaction_timeout` where the server has that setting (PostgreSQL 17+, CockroachDB). Elsewhere it sets `idle_in_transaction_session_timeout`, which bounds the gaps between the handler's statements, not the whole transaction. Either way the server drops the connection, the batch rolls back, and the job retries under its own retry policy.
 
-  A bound the connection already carries is never widened. Where a role, a managed provider, or a pooler has already set the GUC to something stricter, that value stands and this option cannot raise it. These are the longest transactions pg-boss opens, so they are the last place to relax someone else's limit. If pg-boss cannot ask the server which GUC it recognises, or cannot read the bound the connection already carries from `pg_settings`, it emits a [`transaction_timeout_probe`](./events.md#warning) warning once, runs its batches with no database-side bound, and asks again a minute later.
+  pg-boss doesn't widen a bound the connection already has. Where a role, a managed provider or a pooler has set the GUC to something stricter, that value stands and this option can't raise it. Transactional handlers are the last place to relax someone else's limit, because they run the longest transactions pg-boss opens. If pg-boss can't ask the server which GUC it recognizes, or can't read the connection's existing bound from `pg_settings`, it emits a [`transaction_timeout_probe`](./events.md#warning) warning once. It then runs its batches with no database-side bound and asks again a minute later.
 
 * **priority**, bool, **deprecated, ignored since 12.30.0**
 
@@ -111,32 +111,32 @@ The default options for `work()` is 1 job every 2 seconds.
 
   Same as in [`fetch()`](./jobs#fetch-name-options)
 
-* **pollingIntervalSeconds**, int, *(default=2)*
+* **pollingIntervalSeconds**, number, *(default=2)*
 
   Base interval to check for new jobs, in seconds. Must be >=0.5 (500ms). Used when no faster or slower mode applies: queues without `notify`, or notify-enabled queues when the LISTEN/NOTIFY listener is unavailable.
 
-  > **Note**: When [LISTEN/NOTIFY](#low-latency-dispatch-with-listen-notify) is active for a queue, workers are woken the instant a job is created and polling automatically falls back to the slower `notifyPollingIntervalSeconds` backstop, so you don't need to raise `pollingIntervalSeconds` yourself.
+  > **Note**: When [LISTEN/NOTIFY](#low-latency-dispatch-with-listen-notify) is active for a queue, workers are woken the instant a job is created. Polling then falls back to the slower `notifyPollingIntervalSeconds` backstop. You don't need to raise `pollingIntervalSeconds` yourself.
 
-* **notifyPollingIntervalSeconds**, int, *(default=30)*
+* **notifyPollingIntervalSeconds**, number, *(default=30, or `pollingIntervalSeconds` when that's larger)*
 
-  Polling interval used only while [LISTEN/NOTIFY](#low-latency-dispatch-with-listen-notify) is active for the queue (the queue has `notify: true` and the instance listener is established). Since NOTIFY wakes workers immediately, polling only needs to run as a slow safety net, so this can be much larger than `pollingIntervalSeconds`. When notify is off or unavailable, `pollingIntervalSeconds` is used instead. Must be >=0.5 (500ms).
+  Polling interval used only while [LISTEN/NOTIFY](#low-latency-dispatch-with-listen-notify) is active for the queue (the queue has `notify: true` and the instance listener is established). This interval can be much larger than `pollingIntervalSeconds`, because NOTIFY wakes workers immediately and polling only needs to run as a slow safety net. When notify is off or unavailable, `pollingIntervalSeconds` is used instead. Must be >=0.5 (500ms) and at least `pollingIntervalSeconds`.
 
 * **burstWhenReadyExceeds**, int
 
   When the queue's cached `readyCount` (the runnable backlog) exceeds this value, the worker fetches continuously with no delay until it catches up; the first fetch that comes back short ends burst mode. Takes precedence over `notifyPollingIntervalSeconds` and `pollingIntervalSeconds`. Must be an integer >=1.
 
-  > **Note**: `readyCount` is read from the stats cache, so reaction latency is bounded by the instance-level stats pipeline (`monitorIntervalSeconds` / `superviseIntervalSeconds` / `queueCacheIntervalSeconds`).
+  > **Note**: Reaction latency is bounded by the instance-level stats pipeline (`monitorIntervalSeconds` / `superviseIntervalSeconds` / `queueCacheIntervalSeconds`), because `readyCount` is read from the stats cache.
 
 * **burstWhenBatchFull**, bool, *(default=false)*
 
-  While each fetch returns a full `batchSize` batch there is clearly more work, so the worker keeps fetching continuously with no delay; the first short fetch ends burst mode. Unlike `burstWhenReadyExceeds` this reacts instantly and needs no cached stats. Ignored when `batchSize` is 1 (every successful fetch would otherwise be "full").
+  While each fetch returns a full `batchSize` batch, the worker keeps fetching with no delay, because more work is waiting. The first short fetch ends burst mode. Unlike `burstWhenReadyExceeds`, this reacts at once and needs no cached stats. Ignored when `batchSize` is 1, since every successful fetch would count as full.
 
 * **localConcurrency**, int, *(default=1)*
 
-  Number of workers to spawn for this queue within the current Node.js process. Each worker polls and processes jobs independently, enabling parallel job processing within a single `work()` call.
+  Number of workers to start for this queue in the current Node.js process. One `work()` call can process jobs in parallel, because each worker polls and processes jobs on its own.
 
   > [!NOTE]
-  > This is a per-node setting. In a distributed deployment with multiple nodes, each node manages its own workers independently. For example, if you have 3 nodes each calling `work()` with `localConcurrency: 5`, you'll have 15 total workers across your cluster.
+  > `localConcurrency` is a per-node setting. In a distributed deployment with multiple nodes, each node manages its own workers independently. For example, if you have 3 nodes each calling `work()` with `localConcurrency: 5`, you'll have 15 total workers across your cluster.
 
 
   ```js
@@ -148,14 +148,14 @@ The default options for `work()` is 1 job every 2 seconds.
 
 * **localGroupConcurrency**, int | object
 
-  Limits how many jobs from the same group can be processed simultaneously **within the current Node.js process**. This is tracked in-memory with no database overhead.
+  Limits how many jobs from the same group run at once **in the current Node.js process**. pg-boss counts them in memory, with no database queries.
 
-  Can be specified as:
-  - A simple number: `localGroupConcurrency: 2` - limits all groups to 2 concurrent jobs per node
-  - An object with tier-based limits (see `groupConcurrency` below for format)
+  Set it as either:
+  - A number. `localGroupConcurrency: 2` limits every group to 2 concurrent jobs per node.
+  - An object with limits by tier, in the format `groupConcurrency` below describes.
 
   > [!NOTE]
-  > This is a per-node limit. In a distributed deployment, each node enforces its own limit independently. Use `groupConcurrency` instead if you need global coordination across nodes.
+  > `localGroupConcurrency` is a per-node limit. In a distributed deployment, each node enforces its own limit independently. Use `groupConcurrency` instead if you need global coordination across nodes.
 
   ```js
   // Limit each tenant to 2 concurrent jobs on this node (no DB overhead)
@@ -169,13 +169,13 @@ The default options for `work()` is 1 job every 2 seconds.
 
 * **heartbeatRefreshSeconds**, number
 
-  Custom interval in seconds at which the worker sends heartbeats for active jobs. Defaults to `heartbeatSeconds / 2` (derived from the job's heartbeat configuration). Must be strictly less than `heartbeatSeconds`. This is a worker-level setting only. It is not available on queue or job configuration.
+  Custom interval in seconds at which the worker sends heartbeats for active jobs. Defaults to `heartbeatSeconds / 2` (derived from the job's heartbeat configuration). Keep it below `heartbeatSeconds`, or a job can miss its heartbeat between refreshes. `heartbeatRefreshSeconds` is set on the worker only, not on a queue or a job.
 
   The distinction between `heartbeatSeconds` and `heartbeatRefreshSeconds`:
   - `heartbeatSeconds` (queue/job level) defines the **contract**: how long before a missing heartbeat is considered a failure
   - `heartbeatRefreshSeconds` (worker level) controls the **implementation**: how often the worker sends heartbeats to fulfill that contract
 
-  This option only applies when jobs have `heartbeatSeconds` configured (either on the queue or per-job). Heartbeats are sent automatically by `work()`, so no user action is needed unless a custom refresh interval is desired. When using `fetch()` for manual processing, call `touch()` directly instead.
+  This option applies only to jobs with `heartbeatSeconds` set, on the queue or on the job. Because `work()` sends heartbeats for you, set this only to change how often. When you process jobs yourself with `fetch()`, call `touch()` instead.
 
   ```js
   // Queue configured with 60s heartbeat, worker sends heartbeats every 10s
@@ -186,11 +186,11 @@ The default options for `work()` is 1 job every 2 seconds.
 
 * **groupConcurrency**, int | object
 
-  Limits how many jobs from the same group can be processed simultaneously **globally across all nodes**. This is enforced via database queries.
+  Limits how many jobs from the same group run at once **across all nodes**. pg-boss enforces it with database queries.
 
-  Can be specified as:
-  - A simple number: `groupConcurrency: 2` - limits all groups to 2 concurrent jobs globally
-  - An object with tier-based limits:
+  Set it as either:
+  - A number. `groupConcurrency: 2` limits every group to 2 concurrent jobs across all nodes.
+  - An object with limits by tier:
     ```js
     groupConcurrency: {
       default: 1,           // Default limit for groups without a tier
@@ -201,7 +201,7 @@ The default options for `work()` is 1 job every 2 seconds.
     }
     ```
 
-  Jobs are assigned to groups using the `group` option in `send()`. Jobs without a group are not limited by groupConcurrency.
+  The `group` option on `send()` puts a job in a group. `groupConcurrency` doesn't limit jobs without a group.
 
   Concurrent fetches can briefly claim past the limit. Each fetch counts its groups again after claiming and gives the extra jobs back before any handler runs. The exception is `fetch()` with `db` inside your own transaction: other fetches cannot see its claim until that transaction commits, so the group can exceed the limit.
 
@@ -215,7 +215,7 @@ The default options for `work()` is 1 job every 2 seconds.
   })
   ```
 
-#### Understanding concurrency options
+#### Concurrency options
 
 The three concurrency options work together to control job processing at different levels:
 
@@ -242,22 +242,22 @@ await boss.work('process-tenant-data', {
 ```
 
 In this setup:
-- Each node can process up to 5 jobs simultaneously (limited by `localConcurrency`)
-- Across all 3 nodes, at most 10 jobs from the same group/tenant can be active (enforced by `groupConcurrency` via DB)
-- This ensures predictable load on external resources (APIs, databases) per tenant
+- Each node processes up to 5 jobs at once (`localConcurrency`)
+- Across all 3 nodes, at most 10 jobs from the same group or tenant are active at once (`groupConcurrency`, enforced in the database)
+- So each tenant puts a predictable load on the APIs and databases its jobs call
 
 **Choosing between `localGroupConcurrency` and `groupConcurrency`:**
 
-- Use `localGroupConcurrency` when you only need per-node fairness and want zero database overhead
-- Use `groupConcurrency` when you need strict global limits across a distributed deployment
-- You cannot use both simultaneously - choose one based on your requirements
+- Use `localGroupConcurrency` when fairness on each node is enough and you want no database queries for it
+- Use `groupConcurrency` when you need a strict limit across all your nodes
+- A single worker can't use both options
 
 **Handler function**
 
-`handler` should return a promise (Usually this is an `async` function). If the `handler` returns a value or an object, it will be stored in the `output` property. If an unhandled error occurs in a handler, `fail()` will automatically be called for the jobs, storing the error in the `output` property, making the job or jobs available for retry.
+`handler` returns a promise, usually by being an `async` function. A value or object it returns is stored in the job's `output` property. If it throws, pg-boss calls `fail()` for its jobs and stores the error in `output`. The jobs then become available for retry.
 
 > [!TIP]
-> By default this is all-or-nothing across the batch. To complete and fail individual jobs within a batch, each with its own `output`, enable the **perJobResults** option above.
+> By default the handler's outcome is all-or-nothing across the batch. To complete and fail individual jobs within a batch, each with its own `output`, enable the **perJobResults** option above.
 
 The jobs argument is an array of jobs with the following properties.
 
@@ -271,13 +271,13 @@ The jobs argument is an array of jobs with the following properties.
 |`signal`| AbortSignal | Aborted when the handler runs past `expireInSeconds`, when pg-boss shuts down while it runs, or when a heartbeat finds this job no longer active under this worker's claim |
 
 
-An example of a worker that checks for a job every 10 seconds.
+The following worker checks for a job every 10 seconds.
 
 ```js
 await boss.work('email-welcome', { pollingIntervalSeconds: 10 }, ([ job ]) => myEmailService.sendWelcomeEmail(job.data))
 ```
 
-An example of a worker that returns a maximum of 5 jobs in a batch.
+The following worker receives a maximum of 5 jobs in a batch.
 
 ```js
 await boss.work('email-welcome', { batchSize: 5 }, (jobs) => myEmailService.sendWelcomeEmails(jobs.map(job => job.data)))
@@ -285,13 +285,13 @@ await boss.work('email-welcome', { batchSize: 5 }, (jobs) => myEmailService.send
 
 ### Low-latency dispatch with LISTEN/NOTIFY
 
-By default, workers fetch new jobs by polling on their `pollingIntervalSeconds`, so a freshly created job waits up to one interval before it is picked up. pg-boss can optionally use Postgres [`LISTEN/NOTIFY`](https://www.postgresql.org/docs/current/sql-notify.html) to wake workers the instant a job is created, cutting dispatch latency to milliseconds.
+By default, workers fetch new jobs by polling every `pollingIntervalSeconds`. A new job waits up to one interval before a worker picks it up. pg-boss can also use Postgres [`LISTEN/NOTIFY`](https://www.postgresql.org/docs/current/sql-notify.html) to wake workers the moment a job is created, which cuts the wait to milliseconds.
 
-This is an **opt-in optimization on top of polling, not a replacement for it.** Polling always keeps running as a safety net, so jobs are never lost if a notification is missed (for example during a brief connection drop). A notification is only ever a hint that tells a worker to fetch now instead of waiting. The normal locking fetch, queue policies, and concurrency limits are unchanged.
+**LISTEN/NOTIFY is opt-in and runs on top of polling.** A missed notification (during a brief connection drop, for example) doesn't lose a job, because polling keeps running as a safety net. A notification only tells a worker to fetch now instead of waiting. The locking fetch, queue policies and concurrency limits work the same with or without notifications.
 
-**Enabling it requires two opt-ins:**
+**Enabling LISTEN/NOTIFY requires two opt-ins:**
 
-1. Start the instance with [`useListenNotify: true`](./constructor.md#uselistennotify). This runs a listener on one dedicated database connection.
+1. Start the instance with [`useListenNotify: true`](./constructor.md#uselistennotify). The instance then runs a listener on one dedicated database connection.
 2. Mark each queue that should emit notifications with the [`notify: true`](./queues.md#createqueue-name-queue) option on `createQueue()` (or `updateQueue()`).
 
 ```js
@@ -313,19 +313,19 @@ await boss.send('email-welcome', { to: 'new@user.com' })
 **Notes and limitations:**
 
 - Only **immediately-available** jobs emit a notification. Future-dated jobs (`startAfter`, `sendAfter()`, throttling/debouncing) and jobs blocked by [flow](./jobs.md) dependencies are picked up by polling once they become eligible.
-- A NOTIFY is emitted transactionally with the insert, so it fires on commit. When you create jobs inside your own transaction via the `db` option, the notification commits atomically with your transaction.
-- The listener needs a **session-pinned** connection. It works with the built-in pool and with a `db` adapter that implements `listen`, but **not** through PgBouncer in transaction or statement pooling mode, which disables `LISTEN/NOTIFY`. When a listener cannot be established, pg-boss emits a [`warning`](./events.md#warning) of type `listen_notify_unavailable` and polls while it retries the listener with backoff. It emits [`listening`](./events.md#listening) once the listener is established.
-- The notification channel is namespaced per `schema`, so multiple pg-boss instances (and other services) on the same database do not collide.
+- A NOTIFY is emitted transactionally with the insert and fires on commit. When you create jobs inside your own transaction via the `db` option, the notification commits atomically with your transaction.
+- The listener needs a **session-pinned** connection. The listener works with the built-in pool and with a `db` adapter that implements `listen`, but **not** through PgBouncer in transaction or statement pooling mode, which disables `LISTEN/NOTIFY`. When a listener cannot be established, pg-boss emits a [`warning`](./events.md#warning) of type `listen_notify_unavailable` and polls while it retries the listener with backoff. It emits [`listening`](./events.md#listening) once the listener is established.
+- Multiple pg-boss instances (and other services) on the same database do not collide, because the notification channel is namespaced per `schema`.
 
 ### `work(name, handler)`
 
-Simplified work() without an options argument
+`work()` can be called without an options argument:
 
 ```js
 await boss.work('email-welcome', ([ job ]) => emailer.sendWelcomeEmail(job.data))
 ```
 
-work() with active job deletion
+A handler can delete its job once the work is done:
 
 ```js
 const queue = 'email-welcome'
@@ -336,7 +336,7 @@ await boss.work(queue, async ([ job ]) => {
 })
 ```
 
-work() with abort signal
+A handler can pass `job.signal` to any call that accepts an abort signal:
 
 ```js
 await boss.work('process-video', async ([ job ]) => {
@@ -344,15 +344,17 @@ await boss.work('process-video', async ([ job ]) => {
 })
 ```
 
-Each job has its own signal. On a queue with `heartbeatSeconds`, a heartbeat that finds a job no longer active under this worker's claim aborts that job's signal. Either the job was failed after its heartbeat went stale or it expired (and may already be running elsewhere), or it was completed, failed, cancelled or deleted, including by the handler itself. The rest of the batch keeps running. Whatever the handler returns for a job it no longer holds is discarded, so stopping early only saves the work. A heartbeat that fails to reach the database does not abort anything.
+Each job has its own signal. On a queue with `heartbeatSeconds`, a heartbeat that finds a job no longer active under this worker's claim aborts that job's signal. A job stops being active under the claim when the job failed after its heartbeat went stale or when the job expired. In both cases the job may already be running elsewhere. Completing, failing, cancelling or deleting the job also ends the claim, even when the handler makes the call. The rest of the batch keeps running. Stopping early only saves the work, because pg-boss discards whatever the handler returns for a job it no longer holds. A heartbeat that fails to reach the database aborts nothing.
 
-A handler that runs past `expireInSeconds` has its batch failed and every signal in it aborted. Aborting cannot stop a handler that ignores its signal, so the worker waits for the handler to return before it fetches again, and emits a [`handler_overrun`](./events.md#warning) warning while it waits. `localConcurrency` and `localGroupConcurrency` therefore count a handler that outran its timeout until it actually stops, and its worker does not pick up the job's retry while the abandoned attempt is still running. A handler that never returns holds its worker until the worker is stopped with [`offWork()`](#offwork-name-options) or [`stop()`](./ops.md#stop-options), which do not wait for it, though its `localGroupConcurrency` slots stay taken until it returns. While it waits, [`getWipData()`](#getwipdata-options) shows the worker as `active` with a `count` of 0, since its jobs were already failed.
+When a handler runs past `expireInSeconds`, pg-boss fails its batch and aborts every signal in it. Because aborting can't stop a handler that ignores its signal, the worker waits for the handler to return before it fetches again. The worker emits a [`handler_overrun`](./events.md#warning) warning while it waits. Until that handler stops, it counts against `localConcurrency` and `localGroupConcurrency`. Its worker doesn't pick up the job's retry in that time.
+
+A handler that doesn't return holds its worker until [`offWork()`](#offwork-name-options) or [`stop()`](./ops.md#stop-options) stops the worker. Neither waits for the handler, but its `localGroupConcurrency` slots stay taken until it returns. While the worker waits, [`getWipData()`](#getwipdata-options) shows it as `active` with a `count` of 0, since its jobs have already failed.
 
 When the worker completes or fails a batch and the connection drops under the statement, the worker runs the statement again, up to two more times. Each run is limited to the attempt that was fetched. A statement that landed before the drop therefore doesn't settle the job twice. If the completion still fails, the batch is failed with the connection error. A [`transactional`](#work-name-options-handler) worker's completion is not run again, because the handler's writes were on the connection that dropped. Its jobs are failed, and they run again under the queue's retry settings.
 
 ### `getWipData(options)`
 
-Returns a snapshot of all workers in this instance of pg-boss with state `created`, `active`, or `stopping`. This is the same data payload emitted by the `wip` event, but available on-demand without waiting for a job transition.
+Returns a snapshot of all workers in this instance of pg-boss with state `created`, `active`, or `stopping`. The snapshot holds the same data as the `wip` event's payload. `getWipData()` returns it without waiting for a job transition.
 
 Use this for continuous monitoring of worker utilization, for example driving metrics or autoscaling signals when jobs are long-running and the `wip` event may not fire frequently enough.
 
@@ -432,19 +434,19 @@ await boss.stop()
 
 Removes a worker by name or id and stops polling.
 
-** Arguments **
-- name: string
-- options: object
+**Arguments**
+- `name`: string
+- `options`: object
 
 **Options**
 
-* **wait**, boolean, *(default=true)*
+* **wait**, boolean, *(default=true when no options are passed)*
 
-  If the promise should wait until current jobs finish. It does not wait for a handler that outran its timeout, which keeps running on its own (see [`work(name, handler)`](#work-name-handler)).
+  Whether the promise waits for current jobs to finish. It doesn't wait for a handler that outran its timeout, which keeps running on its own (see [`work(name, handler)`](#work-name-handler)). When options such as `{ id }` are passed without `wait`, the promise doesn't wait. Pass `wait: true` with them to wait.
 
 * **id**, string
 
-  Only stop polling by worker id
+  Stops only the worker with this id.
 
 ```js
 const workerId = await boss.work('email-welcome', handler)

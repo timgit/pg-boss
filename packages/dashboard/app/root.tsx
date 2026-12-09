@@ -5,28 +5,38 @@ import {
   Scripts,
   ScrollRestoration,
   isRouteErrorResponse,
+  useLoaderData,
+  useMatches,
+  useHref,
 } from "react-router";
 import type { Route } from "./+types/root";
+import { DocumentTitle } from "~/components/document-title";
+import { useCspNonce } from "~/components/csp-nonce";
+// Geist and Geist Mono ship with the dashboard, so a page asks no other host for its fonts.
+import "@fontsource-variable/geist";
+import "@fontsource-variable/geist-mono";
 import "./app.css";
 import { AppSidebar } from "~/components/sidebar";
 import { ThemeToggle } from "~/components/ui/theme-toggle";
 import { LoadingBar } from "~/components/loading-bar";
 import { ThemeProvider } from "~/components/theme-provider";
-import { Breadcrumbs } from "~/components/breadcrumbs";
+import { SchemaSwitcher } from "~/components/schema-switcher";
 import { ProSlot } from "~/components/pro-slot";
 import { SidebarProvider, SidebarTrigger, useSidebar } from "~/components/ui/sidebar";
 import { cn } from "~/lib/utils";
-import { dbContext } from "~/lib/db-context";
-import { toPublicDatabase } from "~/lib/config.server";
+import { showsSchema } from "~/lib/page-scope";
+import { schemaContext } from "~/lib/schema-context";
+import { toPublicSchema } from "~/lib/config.server";
+import { isPgBossInstalled } from "~/lib/queries.server";
 import { isReadOnly } from "~/lib/read-only.server";
-import { capabilityContext } from "~/lib/capability-context";
-import { DEFAULT_DENIAL, defaultCapabilities } from "~/lib/capabilities";
+import { MissingPgBossContext } from "~/lib/missing-pgboss";
 import faviconSource from "~/assets/pg-boss-favicon.svg?raw";
 import markWhite from "~/assets/pg-boss-mark-white.svg?raw";
-import { BRAND_COBALT, COLOR_HEX, DEFAULT_COLOR_THEME } from "~/lib/favicon";
+import { BAR_COLOR, BRAND_COBALT, COLOR_HEX, DEFAULT_COLOR_THEME } from "~/lib/favicon";
 
 function MainContent ({ children }: { children: React.ReactNode }) {
   const { open, isMobile, state } = useSidebar()
+  const schema = showsSchema(useMatches())
 
   return (
     <main
@@ -36,14 +46,16 @@ function MainContent ({ children }: { children: React.ReactNode }) {
       )}
       style={{ background: 'var(--gradient-app)' }}
     >
-      {/* Frosted console topbar: breadcrumbs + global chrome */}
+      {/* Frosted console topbar: the schema, then global chrome. Pages name themselves and link up a level. */}
       <div
         className="sticky top-0 z-20 flex h-14 items-center justify-between gap-3 px-6 border-b border-[var(--border-subtle)] backdrop-blur-md backdrop-saturate-150"
         style={{ background: 'var(--surface-topbar)', boxShadow: 'var(--topbar-shadow)' }}
       >
-        <div className="flex items-center gap-4">
-          <SidebarTrigger />
-          <Breadcrumbs />
+        <div className="flex min-w-0 flex-1 items-center gap-2">
+          {/* Phones only: the sidebar is a sheet there, so its own toggle cannot open it. */}
+          <SidebarTrigger className="-ml-2 md:hidden" />
+          {/* The schema first, as Supabase leads with the project: in view on every page about one, at every width. */}
+          {schema && <SchemaSwitcher />}
           <ProSlot name="topbarStart" />
         </div>
         <div className="flex items-center gap-2">
@@ -76,7 +88,9 @@ function MainContent ({ children }: { children: React.ReactNode }) {
           <ProSlot name="topbarEnd" />
         </div>
       </div>
-      <div className="px-6 py-6 lg:px-8 lg:py-8">
+      {/* The top is the side padding less the 6.5px a page title's line box leaves above its
+          capitals, so the title's letters sit as far below the bar as they do from the sidebar. */}
+      <div className="px-6 pt-4.5 pb-6 lg:px-8 lg:pt-6.5 lg:pb-8">
         {children}
       </div>
     </main>
@@ -105,6 +119,13 @@ const themeScript = `
       theme = window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
     }
     document.documentElement.classList.add(theme);
+
+    // The browser bar meets the top bar. Set here for the same reason as the
+    // icon below: only the client knows the stored mode.
+    var themeColor = document.createElement('meta');
+    themeColor.name = 'theme-color';
+    themeColor.content = ${JSON.stringify(BAR_COLOR)}[theme];
+    document.head.appendChild(themeColor);
     // Expose the selected mode (light/dark/system) so the sidebar theme label
     // can render from CSS on the first paint instead of client-only React state.
     document.documentElement.dataset.themeMode = mode;
@@ -113,8 +134,8 @@ const themeScript = `
     document.documentElement.dataset.colorTheme = colorTheme;
 
     // Tint the mark's square to the chosen theme. This runs before first paint
-    // and is the only thing that sets the icon on load — links() deliberately
-    // emits none, because the server has never seen localStorage. Only the
+    // and is the only thing that sets the icon on load. The document has no
+    // icon link of its own, because the server has never seen localStorage. Only the
     // square's fill is swapped, so the queue row comes straight from the asset
     // and cannot drift from the one the sidebar draws.
     const hex = colorHex[colorTheme] || colorHex[${JSON.stringify(DEFAULT_COLOR_THEME)}];
@@ -131,41 +152,51 @@ const themeScript = `
 `;
 
 export async function loader({ context }: Route.LoaderArgs) {
-  const { databases, currentDb } = context.get(dbContext);
-
-  // Set by the Pro overlay from `loadContext`, absent in every free build. It is
-  // read with a fallback rather than required, so the dashboard has exactly one
-  // answer to "what may this person do" whether or not an overlay is mounted.
-  const actor = context.get(capabilityContext);
+  const { schemas, internal = [], currentSchema } = context.get(schemaContext);
 
   // Project before returning. The sidebar needs an id, a display name and the
   // schema; it never needs the connection string. A loader's return value is
   // serialized into the HTML for hydration, so returning the raw config puts
   // every connection string, passwords included, in page source.
   return {
-    databases: databases.map(toPublicDatabase),
-    currentDb: currentDb ? toPublicDatabase(currentDb) : currentDb,
-    // Drives whether mutating controls render. The server refuses mutations
-    // regardless — `read-only.server.ts` here, the overlay's middleware when one
-    // is mounted — so this is presentation, not enforcement.
-    //
-    // One field, not two. A `readOnly` boolean beside this would be a second
-    // answer to the same question, and the two would disagree the first time a
-    // role permitted something the global switch forbade.
-    can: actor?.capabilities ?? defaultCapabilities(isReadOnly()),
-    denial: actor?.denial ?? DEFAULT_DENIAL,
+    schemas: schemas.map(toPublicSchema),
+    internal: internal.map(toPublicSchema),
+    currentSchema: currentSchema ? toPublicSchema(currentSchema) : currentSchema,
+    // For the error card: a page that failed on a database with no pg-boss schema says so, rather
+    // than blaming the connection.
+    pgbossMissing: currentSchema ? (await isPgBossInstalled(currentSchema.connection.url, currentSchema.connection.schema)) === false : false,
+    // For the headers' Send job, which read-only mode leaves out.
+    readOnly: isReadOnly(),
   };
 }
 
 export function Layout({ children }: { children: React.ReactNode }) {
+  // The home screen icon and the web app manifest are files in public/assets.
+  // Relative to the root route, so they resolve under the router's basename,
+  // and the build stays portable across base paths (check-build-portable.ts).
+  //
+  // The PNGs there were rendered once from ~/assets/pg-boss-favicon.svg: the
+  // touch icon and the maskable icon from the full square (the rect's rx set to
+  // 0), the 192 and 512 icons from the rounded mark. Render them again if the
+  // mark changes, under new names, because assets/ is cached for a year.
+  const touchIcon = useHref("assets/apple-touch-icon.png");
+  const manifest = useHref("assets/manifest.webmanifest");
+  // A server hook's script CSP nonce, or undefined when it sends none.
+  const nonce = useCspNonce();
+
   return (
     <html lang="en" suppressHydrationWarning>
       <head>
         <meta charSet="utf-8" />
         <meta name="viewport" content="width=device-width, initial-scale=1" />
+        <meta name="apple-mobile-web-app-title" content="pg-boss" />
+        <link rel="apple-touch-icon" href={touchIcon} />
+        {/* With credentials, so a dashboard behind basic auth or Pro's sign-in still gets it. */}
+        <link rel="manifest" href={manifest} crossOrigin="use-credentials" />
+        <DocumentTitle />
         <Meta />
-        <Links />
-        <script dangerouslySetInnerHTML={{ __html: themeScript }} />
+        <Links nonce={nonce} />
+        <script nonce={nonce} dangerouslySetInnerHTML={{ __html: themeScript }} />
       </head>
       <body className="bg-[var(--surface-app)]">
         <ThemeProvider>
@@ -175,15 +206,21 @@ export function Layout({ children }: { children: React.ReactNode }) {
             <MainContent>{children}</MainContent>
           </SidebarProvider>
         </ThemeProvider>
-        <ScrollRestoration />
-        <Scripts />
+        <ScrollRestoration nonce={nonce} />
+        <Scripts nonce={nonce} />
       </body>
     </html>
   );
 }
 
 export default function App() {
-  return <Outlet />;
+  const { pgbossMissing, currentSchema } = useLoaderData<typeof loader>();
+
+  return (
+    <MissingPgBossContext.Provider value={pgbossMissing && currentSchema ? currentSchema : null}>
+      <Outlet />
+    </MissingPgBossContext.Provider>
+  );
 }
 
 export function ErrorBoundary({ error }: Route.ErrorBoundaryProps) {
@@ -215,23 +252,8 @@ export function ErrorBoundary({ error }: Route.ErrorBoundaryProps) {
   );
 }
 
+// The title is rendered by `DocumentTitle`, which can see every matched page; `meta` cannot.
 export function meta() {
-  return [
-    { title: "pg-boss Dashboard" },
-    { name: "description", content: "Monitor and manage pg-boss job queues" },
-  ];
+  return [{ name: "description", content: "Monitor pg-boss job queues" }];
 }
 
-export function links() {
-  return [
-    { rel: "preconnect", href: "https://fonts.googleapis.com" },
-    { rel: "preconnect", href: "https://fonts.gstatic.com", crossOrigin: "anonymous" },
-    {
-      rel: "stylesheet",
-      // Geist and Geist Mono only. The wordmark's face is Space Grotesk and it
-      // is not requested here — seven glyphs of it are inlined in `app.css`,
-      // which is a smaller thing to carry than a round trip to fetch.
-      href: "https://fonts.googleapis.com/css2?family=Geist:wght@300..700&family=Geist+Mono:wght@400..600&display=swap",
-    },
-  ];
-}
