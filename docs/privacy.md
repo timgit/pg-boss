@@ -32,15 +32,10 @@ details of each subscription and payment. Buying Pro requires these details.
 
 ## Licenses
 
-We keep a record of each license, with its contact details, subscription, acceptance and downloads.
+We keep a record of each license, with its contact details or GitHub account name, subscription,
+acceptance and downloads.
 buy.pgboss.io and npm.pgboss.io use your IP address and keep logs to protect against abuse, and
 don't store IP addresses.
-
-A license can also come without a purchase, as an access grant for a GitHub sponsor or a trial. For
-a sponsor, we read the GitHub account name and the sponsorship's monthly amount from GitHub. A
-grant's record keeps the GitHub account name or the email address its link was sent to, the
-organization name entered on buy.pgboss.io when the license was accepted, and the time of the
-acceptance.
 
 ## Uses
 
