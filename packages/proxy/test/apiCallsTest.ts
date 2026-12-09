@@ -615,6 +615,55 @@ describe('proxy api routes', () => {
     expect(calls.get('findJobs')?.[0]).toEqual(['queue', { id: '1', queued: true, limit: 50 }])
   })
 
+  it('GET findJobs passes the state filter and the order to pg-boss', async () => {
+    const { boss, calls } = createBossMock()
+    const { app } = await createProxyService({ options: {}, bossFactory: () => boss as any })
+
+    const cases: Array<[string, object]> = [
+      ['state=completed', { state: 'completed' }],
+      ['orderByField=createdOn&orderByDirection=asc', { orderBy: { field: 'createdOn', direction: 'asc' } }],
+      ['state=completed&orderByField=startedOn&orderByDirection=desc&limit=1', {
+        state: 'completed', orderBy: { field: 'startedOn', direction: 'desc' }, limit: 1
+      }]
+    ]
+
+    for (const [query, options] of cases) {
+      const res = await app.fetch(new Request(`http://local/api/findJobs?name=queue&${query}`))
+      expect(res.status, query).toBe(200)
+      expect(calls.get('findJobs')?.at(-1), query).toEqual(['queue', options])
+    }
+  })
+
+  it('GET findJobs rejects invalid states and incomplete or invalid order pairs', async () => {
+    const { boss, calls } = createBossMock()
+    const { app } = await createProxyService({ options: {}, bossFactory: () => boss as any })
+
+    for (const query of [
+      'state=running',
+      'orderByField=startedOn',
+      'orderByDirection=desc',
+      'orderByField=completedOn&orderByDirection=desc',
+      'orderByField=startedOn&orderByDirection=sideways'
+    ]) {
+      const res = await app.fetch(new Request(`http://local/api/findJobs?name=queue&${query}`))
+      expect(res.status, query).toBe(400)
+    }
+    expect(calls.get('findJobs')).toEqual([])
+  })
+
+  it('OpenAPI lists the findJobs state and order enums', async () => {
+    const { boss } = createBossMock()
+    const { app } = await createProxyService({ options: {}, bossFactory: () => boss as any })
+    const spec = await (await app.fetch(new Request('http://local/openapi.json'))).json() as any
+    const params = spec.paths['/api/findJobs'].get.parameters
+
+    expect(params).toEqual(expect.arrayContaining([
+      expect.objectContaining({ name: 'state', in: 'query', required: false, schema: { type: 'string', enum: ['created', 'retry', 'active', 'completed', 'cancelled', 'failed'] } }),
+      expect.objectContaining({ name: 'orderByField', in: 'query', required: false, schema: { type: 'string', enum: ['createdOn', 'startedOn'] } }),
+      expect.objectContaining({ name: 'orderByDirection', in: 'query', required: false, schema: { type: 'string', enum: ['asc', 'desc'] } })
+    ]))
+  })
+
   it('GET list reads pass a limit through as ListOptions', async () => {
     const { boss, calls } = createBossMock()
     const { app } = await createProxyService({ options: {}, bossFactory: () => boss as any })

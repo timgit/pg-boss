@@ -893,7 +893,7 @@ Retrieves a job with all metadata by name and id
 
 ### `findJobs(name, options)`
 
-Finds jobs in a queue by id, singleton key, and/or data. Returns an array of jobs with all metadata, oldest first.
+Finds jobs in a queue by id, singleton key, data, or state. Returns jobs with all metadata in creation order by default.
 
 **Arguments**
 - `name`: string, *required*
@@ -915,7 +915,17 @@ Finds jobs in a queue by id, singleton key, and/or data. Returns an array of job
 
 * **queued**, bool, *default: false*
 
-  If `true`, only return jobs in queued state (created or retry). If `false`, return jobs in any state.
+  If `true`, only return jobs in queued state (created or retry). If `false`, this option does not filter the state.
+
+* **state**, string
+
+  Only return jobs in this state: `created`, `retry`, `active`, `completed`, `cancelled`, or `failed`.
+
+* **orderBy**, object
+
+  Set `field` to `createdOn` or `startedOn` and `direction` to `asc` or `desc`.
+  Defaults to creation time ascending. Ties use job ID in the same direction.
+  When ordering by start time, jobs without one come last in either direction.
 
 * **limit**, int, *default: 1000*
 
@@ -923,8 +933,8 @@ Finds jobs in a queue by id, singleton key, and/or data. Returns an array of job
 
 * **after**, string
 
-  The id of the last job of the previous page, to read the next one. Rejects if that job no
-  longer exists.
+  The ID of the last job of the previous page. Keep the same filters and order on each page.
+  Rejects if the job no longer exists.
 
 * **db**, object, see notes in `send()`
 
@@ -945,6 +955,14 @@ const jobs = await boss.findJobs('my-queue', { key: 'user-123', queued: true })
 
 // At most 100 jobs from a large queue
 const jobs = await boss.findJobs('my-queue', { data: { type: 'email' }, limit: 100 })
+
+// Most recently started successful job for one recurring sync
+const [lastRun] = await boss.findJobs('sync', {
+  data: { schedule: 'hourly' },
+  state: 'completed',
+  orderBy: { field: 'startedOn', direction: 'desc' },
+  limit: 1
+})
 
 // Every job, 500 at a time
 let after

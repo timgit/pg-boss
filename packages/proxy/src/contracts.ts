@@ -1,5 +1,5 @@
 import type * as types from './types.js'
-import { scheduleKinds, scheduleMissedPolicies, schedulePrecisions } from 'pg-boss'
+import { scheduleKinds, scheduleMissedPolicies, schedulePrecisions, states } from 'pg-boss'
 import { z } from 'zod'
 
 // ============== Base Types ==============
@@ -116,12 +116,21 @@ export const fetchOptionsSchema = z.object({
 // document would keep it as text after the `$`, and that pattern matches nothing.
 export const UUID_INPUT = /^(?:\{[0-9a-fA-F]{4}(?:-?[0-9a-fA-F]{4}){7}\}|[0-9a-fA-F]{4}(?:-?[0-9a-fA-F]{4}){7})$/
 
-// The bounds core asserts on limit and after.
+export const findJobsStateSchema = z.enum(states)
+
+export const findJobsOrderSchema = z.object({
+  field: z.enum(['createdOn', 'startedOn']),
+  direction: z.enum(['asc', 'desc'])
+})
+
+// These bounds match the core checks for limit and after.
 export const findJobsOptionsSchema = z.object({
   id: z.string().optional(),
   key: z.string().optional(),
   data: jsonRecordSchema.optional(),
   queued: z.boolean().optional(),
+  state: findJobsStateSchema.optional(),
+  orderBy: findJobsOrderSchema.optional(),
   limit: z.number().int().min(1).max(100000).optional(),
   after: z.string().regex(UUID_INPUT, 'must be a uuid').optional(),
 }) satisfies z.ZodType<types.HttpFindJobsOptions>
