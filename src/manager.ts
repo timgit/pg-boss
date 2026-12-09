@@ -1478,6 +1478,15 @@ class Manager extends EventEmitter implements types.EventsMixin {
       return isNotifyActive() ? notifyInterval : interval
     }
 
+    const getNextDeferredDelay = async (): Promise<number | null> => {
+      if (!isNotifyActive()) return null
+
+      const { table } = this.queues![name]
+      const { rows } = await this.db.executeSql(plans.nextDeferredStartAfter(this.config.schema, table, name))
+      const raw = rows[0]?.delayMs
+      return raw == null ? null : Number(raw)
+    }
+
     const createWorker = (workerId: string, workId: string) => {
       const fetch = () => {
         const ignoreGroups = localGroupConcurrency != null
@@ -1582,7 +1591,7 @@ class Manager extends EventEmitter implements types.EventsMixin {
         }
       }
 
-      return new Worker<ReqData>({ id: workerId, workId, name, options, resolveInterval, fetch: fetchForDrain, onFetch: onFetchForDrain, onError, clock: this.config.clock })
+      return new Worker<ReqData>({ id: workerId, workId, name, options, resolveInterval, getNextDeferredDelay, fetch: fetchForDrain, onFetch: onFetchForDrain, onError, clock: this.config.clock })
     }
 
     // Spawn workers based on localConcurrency setting
@@ -1910,12 +1919,20 @@ class Manager extends EventEmitter implements types.EventsMixin {
     return !!queueNotify && !this.config.noListenNotify
   }
 
-  // Wake every worker on a queue so it fetches now instead of waiting out its poll delay.
-  // Called by the LISTEN/NOTIFY listener when a job lands on a notify-enabled queue.
-  notifyQueue (name: string): void {
+  // Wake every worker on a queue so it fetches now instead of waiting out its poll delay, or
+  // bring its deferred wake-up timer forward when the payload carries a relative delay (`name|ms`).
+  notifyQueue (payload: string): void {
+    const sep = payload.indexOf('|')
+    const name = sep === -1 ? payload : payload.slice(0, sep)
+    const delayMs = sep === -1 ? null : Number(payload.slice(sep + 1))
+
     for (const worker of this.workers.values()) {
       if (worker.name === name) {
-        worker.notify()
+        if (delayMs !== null) {
+          worker.notifyDeferred(delayMs)
+        } else {
+          worker.notify()
+        }
       }
     }
   }

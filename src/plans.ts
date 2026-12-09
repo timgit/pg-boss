@@ -1317,6 +1317,40 @@ export function notifyQueue (schema: string, name: string): string {
   return `SELECT pg_notify(${notifyChannelSql(schema)}, '${name}')`
 }
 
+// Earliest future start_after among unblocked queued jobs on a notify-enabled queue, as ms from
+// job_now(). Two single-state LIMIT 1 probes keep exact prefix equality on job_i14
+// (name, state, blocked, start_after). Each probe reads the first matching index entry, which keeps
+// the lookup cheap on a large deferred backlog. Computing the delta in SQL avoids clock skew between
+// Postgres and the worker.
+export function nextDeferredStartAfter (schema: string, table: string, name: string): string {
+  return `
+    SELECT CAST(CEIL(EXTRACT(EPOCH FROM (MIN(start_after) - ${schema}.job_now())) * 1000) AS bigint) AS "delayMs"
+    FROM (
+      (
+        SELECT start_after
+        FROM ${schema}.${table}
+        WHERE name = '${name}'
+          AND state = '${JOB_STATES.created}'
+          AND NOT blocked
+          AND start_after > ${schema}.job_now()
+        ORDER BY start_after ASC
+        LIMIT 1
+      )
+      UNION ALL
+      (
+        SELECT start_after
+        FROM ${schema}.${table}
+        WHERE name = '${name}'
+          AND state = '${JOB_STATES.retry}'
+          AND NOT blocked
+          AND start_after > ${schema}.job_now()
+        ORDER BY start_after ASC
+        LIMIT 1
+      )
+    ) next_due
+  `
+}
+
 // Another queue, or a job of another queue, that still names $1 as its dead letter queue. Either
 // fails delete_queue() on a foreign key, which a queue in the shared table only reaches after its jobs
 // were deleted in batches, so deleteQueue() asks first. Nothing indexes job.dead_letter, so the job
@@ -3331,11 +3365,12 @@ export function insertJobs (schema: string, { table, name, returnId = true, noti
     return insert
   }
 
-  // Fire a single transactional NOTIFY (committed atomically with the insert) only when
-  // at least one inserted row is immediately runnable. Future-dated/throttled jobs are
-  // left to the polling floor. The `notified` CTE is referenced from the final WHERE so
-  // Postgres actually evaluates it; pg_notify runs at most once thanks to LIMIT 1. The
-  // comparator shapes the output rows to honor returnId without changing notify behavior.
+  // Fire a single transactional NOTIFY (committed atomically with the insert): bare queue name when
+  // at least one inserted row is immediately runnable, or `name|<delayMs>` (earliest future
+  // start_after relative to job_now()) when all inserted rows are deferred. Nothing fires when
+  // ON CONFLICT skipped every row. The `notified` CTE is referenced from the final WHERE so
+  // Postgres actually evaluates it; HAVING count(*) > 0 emits at most one row. The comparator
+  // shapes the output rows to honor returnId without changing notify behavior.
   const comparator = returnId ? '>= 0' : '< 0'
 
   return `
@@ -3343,8 +3378,15 @@ export function insertJobs (schema: string, { table, name, returnId = true, noti
       ${insert}
     ),
     notified AS (
-      SELECT pg_notify(${notifyChannelSql(schema)}, '${name}')
-      FROM ins WHERE start_after <= ${schema}.job_now() LIMIT 1
+      SELECT pg_notify(
+        ${notifyChannelSql(schema)},
+        CASE
+          WHEN bool_or(start_after <= ${schema}.job_now()) THEN '${name}'
+          ELSE '${name}|' || CAST(CEIL(EXTRACT(EPOCH FROM (MIN(start_after) - ${schema}.job_now())) * 1000) AS bigint)
+        END
+      )
+      FROM ins
+      HAVING count(*) > 0
     )
     SELECT id FROM ins WHERE (SELECT count(*) FROM notified) ${comparator}
   `
@@ -3416,8 +3458,16 @@ export function sendScheduledJobs (schema: string, notify: string[] = [], { next
 
   const notified = notify.length > 0
     ? `, notified AS (
-      SELECT pg_notify(${notifyChannelSql(schema)}, n.name)
-      FROM (SELECT DISTINCT name FROM ins WHERE start_after <= ${schema}.job_now() AND name = ANY(${serializeArrayParam(notify)})) n
+      SELECT pg_notify(
+        ${notifyChannelSql(schema)},
+        CASE
+          WHEN bool_or(start_after <= ${schema}.job_now()) THEN name
+          ELSE name || '|' || CAST(CEIL(EXTRACT(EPOCH FROM (MIN(start_after) - ${schema}.job_now())) * 1000) AS bigint)
+        END
+      )
+      FROM ins
+      WHERE name = ANY(${serializeArrayParam(notify)})
+      GROUP BY name
     )`
     : ''
 
@@ -4488,8 +4538,16 @@ export function updateJob (schema: string, table: string, name: string, by: 'id'
 
   const tail = notify
     ? `, notified AS (
-      SELECT pg_notify(${notifyChannelSql(schema)}, '${name}')
-      FROM upd WHERE start_after <= ${schema}.job_now() LIMIT 1
+      SELECT pg_notify(
+        ${notifyChannelSql(schema)},
+        CASE
+          WHEN bool_or(upd.start_after <= ${schema}.job_now()) THEN '${name}'
+          ELSE '${name}|' || CAST(CEIL(EXTRACT(EPOCH FROM (MIN(upd.start_after) - ${schema}.job_now())) * 1000) AS bigint)
+        END
+      )
+      FROM upd, o
+      WHERE upd.start_after <= ${schema}.job_now() OR (o.data -> 'startAfter') IS NOT NULL
+      HAVING count(*) > 0
     )
     SELECT id FROM upd WHERE (SELECT count(*) FROM notified) >= 0`
     : `
