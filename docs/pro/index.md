@@ -39,7 +39,7 @@ A reseller sells Pro as the Merchant of Record named at checkout, and handles bi
 
 ## Terms
 
-The [pg-boss Pro license](https://npm.pgboss.io/terms) applies to every plan.
+The [pg-boss Pro license](https://buy.pgboss.io/terms) applies to every plan.
 
 ## Refunds
 

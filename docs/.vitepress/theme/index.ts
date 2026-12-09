@@ -4,7 +4,7 @@ import { h } from 'vue'
 import './custom.css'
 
 const PRO_FOOTER_LINKS = [
-  ['Terms', 'https://npm.pgboss.io/terms'],
+  ['Terms', 'https://buy.pgboss.io/terms'],
   ['Refunds', '/pro/#refunds'],
   ['Privacy policy', '/privacy'],
 ]
