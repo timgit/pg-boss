@@ -1,14 +1,11 @@
-import neostandard, { resolveIgnoresFromGitignore } from 'neostandard'
-import { defineConfig, globalIgnores } from 'eslint/config'
+import path from 'node:path'
+import neostandard from 'neostandard'
+import { defineConfig, includeIgnoreFile } from 'eslint/config'
 
-// resolveIgnoresFromGitignore() reads the root .gitignore only. A nested one is invisible here.
-// packages/dashboard/app/pro is ignored by packages/dashboard/.gitignore: it is the Pro overlay,
-// mounted into a dashboard checkout from the separate Pro repository and owned by it. Linting a
-// working copy that happens to have the overlay mounted reports findings against source this
-// repository cannot fix. The ignore has to be stated again for eslint.
-const PRO_OVERLAY = 'packages/dashboard/app/pro/**'
-
-const ignores = globalIgnores([...resolveIgnoresFromGitignore(), PRO_OVERLAY])
+const ignores = includeIgnoreFile([
+  path.join(import.meta.dirname, '.gitignore'),
+  path.join(import.meta.dirname, 'packages/dashboard/.gitignore'),
+], { gitignoreResolution: true })
 
 const config = neostandard({
   ts: true,
