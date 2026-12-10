@@ -2,6 +2,7 @@ import { describe, it, expect } from 'vitest'
 import { ctx, createTestQueue, getBoss, makeContext } from './helpers'
 import { isDeadLetterQueue } from '~/lib/queries.server'
 import { action, loader } from '~/routes/queues.$name'
+import { loader as metricsLoader } from '~/routes/queues.$name.metrics'
 
 async function loadQueue (name: string) {
   return loader({
@@ -9,6 +10,14 @@ async function loadQueue (name: string) {
     context: makeContext(ctx),
     request: new Request(`http://localhost/queues/${name}`),
   } as Parameters<typeof loader>[0])
+}
+
+async function loadMetrics (name: string) {
+  return metricsLoader({
+    params: { name },
+    context: makeContext(ctx),
+    request: new Request(`http://localhost/queues/${name}/metrics`),
+  })
 }
 
 async function post (name: string, intent: string) {
@@ -39,6 +48,16 @@ describe('queue page loader', () => {
 
     expect((await loadQueue('test-dlq')).isDeadLetter).toBe(true)
     expect((await loadQueue('test-queue')).isDeadLetter).toBe(false)
+  })
+})
+
+describe('queue metrics loader', () => {
+  it('says whether the queue is paused', async () => {
+    await createTestQueue('test-queue')
+    expect((await loadMetrics('test-queue')).paused).toBe(false)
+
+    await getBoss().pauseQueue('test-queue')
+    expect((await loadMetrics('test-queue')).paused).toBe(true)
   })
 })
 
