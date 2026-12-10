@@ -28,6 +28,8 @@
  * - A registry of instances and their workers, written directly rather than by
  *   running them: see `dev-instances.ts`, whose `npm run dev:instances` keeps
  *   them live.
+ * - `report-generation`, one of the worker queues, left paused with a backlog.
+ *   Resume it to watch a worker drain the backlog.
  */
 import { setTimeout as sleep } from 'node:timers/promises'
 import { Client } from 'pg'
@@ -36,6 +38,10 @@ import { seedInstances } from './dev-instances.ts'
 
 const connectionString = process.env.DATABASE_URL || 'postgres://postgres:postgres@127.0.0.1:5432/pgboss'
 const schema = process.env.PGBOSS_SCHEMA || 'pgboss_dev'
+
+const PAUSED_QUEUE = 'report-generation'
+const PAUSED_HOURS = 3
+const PAUSED_BACKLOG = 80
 
 /**
  * This script drops its schema before seeding, so it must never be pointed at one
@@ -100,6 +106,7 @@ async function main () {
   await boss.start()
 
   await seedWorkerQueues()
+  await seedPausedQueue()
   await seedEveryJobState()
   await seedFleetQueues()
   await seedFlows()
@@ -159,6 +166,30 @@ async function seedWorkerQueues () {
   await boss.send('tenant-jobs', { action: 'backup-data' }, { group: { id: 'tenant-initech', tier: 'basic' } })
 
   console.log(`  worker queues: ${queues.length}, with jobs ready to process`)
+}
+
+/**
+ * Gives PAUSED_QUEUE a backlog and pauses it. `pauseQueue()` stamps the current time, which is
+ * later than every stats sample `seedQueueStats` writes. The update moves the pause PAUSED_HOURS
+ * back, and `seedQueueStats` shapes the queue's history around it.
+ */
+async function seedPausedQueue () {
+  await boss.insert(PAUSED_QUEUE, Array.from({ length: PAUSED_BACKLOG }, (_, i) => ({ data: { reportType: 'daily', seq: i } })))
+  await boss.pauseQueue(PAUSED_QUEUE)
+
+  const client = new Client({ connectionString })
+  await client.connect()
+
+  try {
+    await client.query(
+      `UPDATE ${schema}.queue SET paused_on = ${schema}.job_now() - make_interval(hours => $2) WHERE name = $1`,
+      [PAUSED_QUEUE, PAUSED_HOURS]
+    )
+  } finally {
+    await client.end()
+  }
+
+  console.log(`  paused queue: ${PAUSED_QUEUE}, paused ${PAUSED_HOURS}h ago over ${PAUSED_BACKLOG} jobs`)
 }
 
 const FLEET_DOMAINS = ['orders', 'invoices', 'shipments', 'inventory', 'accounts', 'search', 'media', 'alerts', 'analytics', 'ledger', 'catalog', 'support']
@@ -527,7 +558,8 @@ async function seedReadyHistory () {
     'dead-letters': (i) => Math.floor(i / 10),
     'email-notifications': (i) => Math.round(8 * Math.sin((i / WINDOW) * Math.PI) + (i % 3)),
     'payment-processing': (i) => Math.round(Math.abs(Math.sin(i / 4)) * 9),
-    'report-generation': (i) => (i * 7) % 5,
+    // Its backlog only climbs while it is paused.
+    'report-generation': (i) => Math.round(PAUSED_BACKLOG * (0.4 + (0.6 * i) / WINDOW)),
     'tenant-jobs': (i) => (i < 40 ? 11 + ((i * 5) % 4) : Math.max(0, 11 - (i - 39))),
     // Held flat by FLAT above; the generator is never consulted for these.
     'user-sync': () => 0,
@@ -811,6 +843,21 @@ async function seedQueueStats () {
         deferred: Number(queue.deferred_count),
         blocked: Number(queue.blocked_count),
         total: Number(queue.total_count),
+      }
+
+      // Workers fetch nothing after the pause, and ready climbs to the backlog the queue holds now.
+      if (queue.name === PAUSED_QUEUE) {
+        const from = SAMPLES - 1 - (PAUSED_HOURS * 60) / INTERVAL_MINUTES
+        const start = series.ready[from]
+        for (let i = from + 1; i < SAMPLES; i++) {
+          series.ready[i] = Math.round(start + (ends.ready - start) * ((i - from) / (SAMPLES - 1 - from)))
+          series.active[i] = 0
+          throughput.completed[i] = 0
+          throughput.failed[i] = 0
+          throughput.readyOldest[i] = throughput.readyOldest[from] + (i - from) * INTERVAL_MINUTES * 60
+          throughput.waitBins[i] = binsLiteral(0, 0)
+          throughput.runBins[i] = binsLiteral(0, 0)
+        }
       }
 
       for (const key of Object.keys(series)) {
