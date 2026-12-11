@@ -3,6 +3,7 @@ import Db, { TRANSACTION_ROLLBACK_TIMEOUT_MS } from '../src/db.ts'
 import { PgBoss, systemClock } from '../src/index.ts'
 import * as Attorney from '../src/attorney.ts'
 import * as helper from './testHelper.ts'
+import { assertTruthy } from './testHelper.ts'
 import packageJson from '../package.json' with { type: 'json' }
 import { ctx } from './hooks.ts'
 
@@ -115,12 +116,14 @@ describe('config', function () {
 
     it('send() treats them as not set', function () {
       const { options: resolved } = Attorney.checkSendArgs(['queue', null, options])
+      assertTruthy(resolved)
       expect(resolved.priority).toBe(0)
       expect('retryLimit' in resolved).toBe(false)
     })
 
     it('update() treats them as not set', function () {
       const { options: resolved } = Attorney.checkUpdateArgs(['queue', null, { id: 'a', ...options }])
+      assertTruthy(resolved)
       expect(Object.keys(resolved)).toEqual(['id'])
     })
   })
