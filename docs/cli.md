@@ -209,7 +209,7 @@ The CLI reads the database connection from these sources, in order of precedence
 | `--user` | `-u` | Database user |
 | `--password` | `-p` | Database password |
 | `--schema` | `-s` | pg-boss schema name (default: pgboss) |
-| `--config` | `-c` | Path to config file (default: pgboss.json, .pgbossrc, .pgbossrc.json) |
+| `--config` | `-c` | Path to config file (default: pgboss.json, .pgbossrc, .pgbossrc.json). A file named here must exist. |
 | `--ssl` | | Enable SSL connection (`rejectUnauthorized: false`) |
 | `--backend` | | Database backend profile: `postgres` (default), `cockroachdb`, `citus` |
 | `--dry-run` | | Show SQL without executing (for `migrate`, `create`, `rollback`, `plans`, `reindex`) |
