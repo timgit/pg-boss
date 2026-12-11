@@ -511,12 +511,12 @@ function getConfig (value: string | types.ConstructorOptions): types.ResolvedCon
     ? { connectionString: value }
     : { ...value }
 
-  config.schedule = ('schedule' in config) ? config.schedule : true
-  config.supervise = ('supervise' in config) ? config.supervise : true
-  config.migrate = ('migrate' in config) ? config.migrate : true
-  config.createSchema = ('createSchema' in config) ? config.createSchema : true
-  config.useListenNotify = ('useListenNotify' in config) ? config.useListenNotify : false
-  config.reindex = ('reindex' in config) ? config.reindex : true
+  config.schedule = config.schedule === undefined ? true : config.schedule
+  config.supervise = config.supervise === undefined ? true : config.supervise
+  config.migrate = config.migrate === undefined ? true : config.migrate
+  config.createSchema = config.createSchema === undefined ? true : config.createSchema
+  config.useListenNotify = config.useListenNotify === undefined ? false : config.useListenNotify
+  config.reindex = config.reindex === undefined ? true : config.reindex
 
   resolveBackend(config)
 
