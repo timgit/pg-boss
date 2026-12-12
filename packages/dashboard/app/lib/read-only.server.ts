@@ -1,13 +1,13 @@
 import type { Hono } from 'hono'
 
 /**
- * Read-only mode. `PGBOSS_DASHBOARD_READ_ONLY=true` (or `1`) turns off sending, retrying,
- * cancelling, resuming and deleting jobs, adding and removing schedules, subscribing and
- * unsubscribing queues, and publishing events: every request that could change something is refused, and the buttons are
- * hidden.
+ * Read-only mode.
+ * `PGBOSS_DASHBOARD_READ_ONLY=true` (or `1`) turns off sending, retrying, cancelling, resuming and deleting jobs,
+ * pausing and resuming queues, adding and removing schedules, subscribing and unsubscribing queues, and publishing events.
+ * The server refuses every request that could change something, and the pages hide the buttons.
  *
- * A global switch, not authentication: everyone who can reach the dashboard gets the same view.
- * Read at call time rather than at import time so tests can exercise both states.
+ * The switch is global. Everyone who can reach the dashboard gets the same view.
+ * `isReadOnly()` reads the variable on each call, which lets tests exercise both states.
  */
 export function isReadOnly (): boolean {
   const value = process.env.PGBOSS_DASHBOARD_READ_ONLY
@@ -25,7 +25,7 @@ export const READ_ONLY_MESSAGE = 'This dashboard is read-only (PGBOSS_DASHBOARD_
 export function openWritesWarning (checksAuth: boolean, credential: boolean): string | null {
   if (!checksAuth || credential || isReadOnly()) return null
 
-  return 'pg-boss dashboard: anyone who can reach this dashboard can send, retry, cancel, resume and delete jobs, add and remove schedules, subscribe and unsubscribe queues, and publish events. ' +
+  return 'pg-boss dashboard: anyone who can reach this dashboard can send, retry, cancel, resume and delete jobs, pause and resume queues, add and remove schedules, subscribe and unsubscribe queues, and publish events. ' +
     'Set PGBOSS_DASHBOARD_AUTH_USERNAME and PGBOSS_DASHBOARD_AUTH_PASSWORD to ask for a password, ' +
     'or PGBOSS_DASHBOARD_READ_ONLY=true to turn changes off.'
 }

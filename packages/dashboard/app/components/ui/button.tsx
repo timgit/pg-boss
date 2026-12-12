@@ -18,6 +18,10 @@ const buttonVariants = cva(
           'text-gray-700 hover:bg-gray-100 focus-visible:ring-primary-600 dark:text-gray-300 dark:hover:bg-gray-800',
         danger:
           'bg-red-600 text-white hover:bg-red-700 focus-visible:ring-red-600 shadow-sm',
+        warning:
+          'bg-[var(--state-retry-bg)] text-[var(--state-retry-fg)] border border-current/40 hover:bg-current/15 focus-visible:ring-[var(--state-retry-dot)] shadow-sm',
+        success:
+          'bg-[var(--state-completed-bg)] text-[var(--state-completed-fg)] border border-current/40 hover:bg-current/15 focus-visible:ring-[var(--state-completed-dot)] shadow-sm',
       },
       size: {
         sm: 'px-3 py-1.5 text-sm',

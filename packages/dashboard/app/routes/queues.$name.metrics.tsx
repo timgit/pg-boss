@@ -3,6 +3,7 @@ import { useSearchParams } from 'react-router'
 import type { AlignedData } from 'uplot'
 import type { RouterContextProvider } from 'react-router'
 import {
+  getQueue,
   getQueueStatsHistory,
   getQueueStatsCollectionStatus,
   resolveAggregate,
@@ -10,6 +11,7 @@ import {
 import { schemaContext } from '~/lib/schema-context'
 import { waitingBreakdown } from '~/lib/queue-metrics'
 import { PageHeader } from '~/components/ui/page-header'
+import { PausedBadge } from '~/components/paused-badge'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '~/components/ui/card'
 import { Checkbox } from '~/components/ui/checkbox'
 import { Count } from '~/components/ui/count'
@@ -98,13 +100,15 @@ export async function loader ({ params, request, context }: { params: { name?: s
     from = new Date(Date.now() - seconds * 1000)
   }
 
-  const [history, collection] = await Promise.all([
+  const [history, collection, queue] = await Promise.all([
     getQueueStatsHistory(connection.url, connection.schema, name, { from, to, aggregate, maxDataPoints }),
     getQueueStatsCollectionStatus(connection.url, connection.schema),
+    getQueue(connection.url, connection.schema, name),
   ])
 
   return {
     name,
+    paused: queue?.paused ?? false,
     history,
     statsAvailable: collection.available,
     range,
@@ -196,7 +200,7 @@ function ChartPlaceholder ({ children }: { children: ReactNode }) {
 }
 
 export default function QueueMetrics ({ loaderData }: { loaderData: Awaited<ReturnType<typeof loader>> }) {
-  const { name, history, statsAvailable, range, aggregate, showTotal, from, to } = loaderData
+  const { name, paused, history, statsAvailable, range, aggregate, showTotal, from, to } = loaderData
   const [searchParams, setSearchParams] = useSearchParams()
 
   const [mounted, setMounted] = useState(false)
@@ -278,6 +282,7 @@ export default function QueueMetrics ({ loaderData }: { loaderData: Awaited<Retu
       <PageHeader
         parent={{ to: `/queues/${encodeURIComponent(name)}`, label: name }}
         title={`${name}: counts over time`}
+        badge={<PausedBadge paused={paused} />}
       />
 
       {!statsAvailable ? (
