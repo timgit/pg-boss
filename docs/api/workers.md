@@ -157,6 +157,8 @@ By default, a worker fetches 1 job every 2 seconds.
   > [!NOTE]
   > `localGroupConcurrency` is a per-node limit. In a distributed deployment, each node enforces its own limit independently. Use `groupConcurrency` instead if you need global coordination across nodes.
 
+  Fetch order behind a skipped group works as described in [Fetching past a busy group](#fetching-past-a-busy-group).
+
   ```js
   // Limit each tenant to 2 concurrent jobs on this node (no DB overhead)
   await boss.work('process-data', {
@@ -205,6 +207,8 @@ By default, a worker fetches 1 job every 2 seconds.
 
   Concurrent fetches can briefly claim past the limit. Each fetch counts its groups again after claiming and gives the extra jobs back before any handler runs. The exception is `fetch()` with `db` inside your own transaction: other fetches cannot see its claim until that transaction commits, so the group can exceed the limit.
 
+  Fetch order behind a skipped group works as described in [Fetching past a busy group](#fetching-past-a-busy-group).
+
   ```js
   // Limit each tenant to 2 concurrent jobs globally across all nodes
   await boss.work('process-data', {
@@ -251,6 +255,18 @@ In this setup:
 - Use `localGroupConcurrency` when fairness on each node is enough and you want no database queries for it
 - Use `groupConcurrency` when you need a strict limit across all your nodes
 - A single worker can't use both options
+
+#### Fetching past a busy group
+
+A group at its limit is skipped. With `localGroupConcurrency`, this applies once a group reaches its limit in the current process. A fetch that skips a group first reads at most 500 waiting jobs, or 4 batches if that is more, in priority and creation order. When that read fills the batch, the order is exact.
+
+When a skipped group's backlog fills that read, the rest of the batch comes from a second step. It visits waiting groups in turn until 50 of them can take a job, or until it has visited 500. A group can take a job when it is below its limit and holds a job the fetch can claim now. The second step passes over a group at its limit in one index seek, however deep its backlog. A group below its limit costs a read of its jobs up to the first one the fetch can claim. A group whose waiting jobs are all deferred costs a read of all of them. Each second step starts after the group the previous one in this process ended on, and wraps around. Every waiting group is visited within (waiting groups ÷ 50, rounded up) second steps. Priority and creation order hold among the jobs of the groups one second step visits. The second step reads only grouped jobs.
+
+Once a minute per queue in each process, the fetch runs the full scan in place of the second step. That full scan claims in exact order, including jobs without a group that sit behind the skipped group's backlog. Such a job is claimed by the first full scan whose batch reaches it. A full scan that claims a job without a group runs again on the next fetch that the first read leaves short. Once a full scan claims no job without a group, the next one runs a minute later. The full scan also runs in place of the second step whenever the first read comes up short for another reason, such as a singleton key that is already running.
+
+A `fetch()` given its own `db` keeps a single statement and reads the whole backlog as before. When the second step fails after the first one claimed jobs, the fetch returns those jobs and emits the error as an `error` event.
+
+The second step needs the `job_i18` index. After an upgrade, until that index finishes building, a fetch that the first read leaves short runs the full scan after it.
 
 **Handler function**
 

@@ -305,6 +305,37 @@ describe('failure', function () {
     expect(dlq.rows[0].expire_seconds).toBe(3600)
   })
 
+  it('dead letter copy takes policy, deadLetter and retryDelayMax from the dead letter queue', async function () {
+    ctx.boss = await helper.start({ ...ctx.bossConfig, noDefault: true })
+
+    const deadLetter = `${ctx.schema}_dlq`
+    const nextDeadLetter = `${ctx.schema}_dlq2`
+
+    await ctx.boss.createQueue(nextDeadLetter)
+    await ctx.boss.createQueue(deadLetter, { policy: 'key_strict_fifo', deadLetter: nextDeadLetter, retryLimit: 0, retryBackoff: true, retryDelayMax: 120 })
+    await ctx.boss.createQueue(ctx.schema, { deadLetter, retryLimit: 0 })
+
+    const jobId = await ctx.boss.send(ctx.schema, { key: ctx.schema }, { singletonKey: 'order-1' })
+    assertTruthy(jobId)
+
+    await ctx.boss.fetch(ctx.schema)
+    await ctx.boss.fail(ctx.schema, jobId)
+
+    const [copy] = await helper.fetchWithRetry<{ key: string }>(ctx.boss, deadLetter)
+    expect(copy.data.key).toBe(ctx.schema)
+
+    const copyMeta = await ctx.boss.getJobById(deadLetter, copy.id)
+    assertTruthy(copyMeta)
+    expect(copyMeta.policy).toBe('key_strict_fifo')
+    expect(copyMeta.deadLetter).toBe(nextDeadLetter)
+    expect(copyMeta.retryDelayMax).toBe(120)
+
+    await ctx.boss.fail(deadLetter, copy.id)
+
+    const [nextCopy] = await helper.fetchWithRetry<{ key: string }>(ctx.boss, nextDeadLetter)
+    expect(nextCopy.data.key).toBe(ctx.schema)
+  })
+
   it('redrive tolerates destination policy collisions instead of aborting the batch', async function () {
     ctx.boss = await helper.start({ ...ctx.bossConfig, noDefault: true })
 

@@ -35,10 +35,10 @@
     "@types/luxon": "^3.7.6",
     "@types/node": "^22.20.7",
     "@types/pg": "^8.23.1",
-    "@vitest/coverage-v8": "^4.1.12",
+    "@vitest/coverage-v8": "^5.1.2",
     "cross-env": "^10.1.0",
     "drizzle-orm": "^1.0.0-rc.5-ab785fc",
-    "eslint": "^10.16.0",
+    "eslint": "^10.17.0",
     "knex": "^3.3.0",
     "kysely": "^0.29.9",
     "luxon": "^3.7.2",
@@ -48,7 +48,7 @@
     "tsx": "^4.23.15",
     "typescript": "^6.0.3",
     "vite": "^8.3.8",
-    "vitest": "^4.1.12"
+    "vitest": "^5.1.2"
   },
   "scripts": {
     "build": "npm run clean && tsc --project tsconfig.build.json",
@@ -85,7 +85,7 @@
     "test:browser": "vite --config test/browser/vite.config.mjs"
   },
   "pgboss": {
-    "schema": 48
+    "schema": 49
   },
   "repository": {
     "type": "git",
