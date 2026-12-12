@@ -3777,7 +3777,7 @@ function failJobsBody (schema: string, table: string, where: string, output: str
     ),
     dlq_jobs as (
       INSERT INTO ${schema}.job (name, priority, data, retry_limit, retry_backoff, retry_delay, start_after, created_on, keep_until, deletion_seconds,
-        expire_seconds, singleton_key, group_id, group_tier, heartbeat_seconds,
+        expire_seconds, singleton_key, group_id, group_tier, heartbeat_seconds, policy, dead_letter, retry_delay_max,
         source_name, source_id, source_created_on, source_retry_count, source_output, source_root_id, trace_context)
       SELECT
         r.dead_letter,
@@ -3795,6 +3795,9 @@ function failJobsBody (schema: string, table: string, where: string, output: str
         r.group_id,
         r.group_tier,
         q.heartbeat_seconds,
+        q.policy,
+        q.dead_letter,
+        q.retry_delay_max,
         r.name,
         r.id,
         r.created_on,
@@ -3805,6 +3808,7 @@ function failJobsBody (schema: string, table: string, where: string, output: str
       FROM results r
         JOIN ${schema}.queue q ON q.name = r.dead_letter
       WHERE state = '${JOB_STATES.failed}'
+      ON CONFLICT DO NOTHING
     )`
 }
 
@@ -4035,12 +4039,13 @@ export function insertRetryJob (schema: string, table: string): string {
 export function insertDeadLetterJob (schema: string): string {
   return `
     INSERT INTO ${schema}.job (name, data, priority, retry_limit, retry_backoff, retry_delay, start_after, created_on, keep_until, deletion_seconds,
-      expire_seconds, singleton_key, group_id, group_tier, heartbeat_seconds,
+      expire_seconds, singleton_key, group_id, group_tier, heartbeat_seconds, policy, dead_letter, retry_delay_max,
       source_name, source_id, source_created_on, source_retry_count, source_output, source_root_id, trace_context)
     SELECT $1, $2::text::jsonb, $9, q.retry_limit, q.retry_backoff, q.retry_delay, ${schema}.job_now(), ${schema}.job_now(), ${schema}.job_now() + q.retention_seconds * interval '1s', q.deletion_seconds,
-      q.expire_seconds, $8, $10, $11, q.heartbeat_seconds,
+      q.expire_seconds, $8, $10, $11, q.heartbeat_seconds, q.policy, q.dead_letter, q.retry_delay_max,
       $4, $5, $6, $7, $3::text::jsonb, COALESCE($12::uuid, $5::uuid), $13::text::jsonb
     FROM ${schema}.queue q WHERE q.name = $1
+    ON CONFLICT DO NOTHING
   `
 }
 
