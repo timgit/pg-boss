@@ -1,6 +1,6 @@
 import { expect } from 'vitest'
 import Worker from '../src/worker.ts'
-import { systemClock } from '../src/clock.ts'
+import { systemClock, TestClock } from '../src/clock.ts'
 import type { Clock, ClockTimer, Job } from '../src/types.ts'
 
 // Direct unit coverage for Worker's self-contained guards. The manager suites drive Worker through
@@ -201,5 +201,53 @@ describe('worker', function () {
     expect(worker.lastJobDuration).toBeLessThan(60_000)
 
     await worker.stop()
+  })
+
+  it('notifyDeferred keeps the earliest wake-up timer, ignores out-of-range delays, and clears on stop', async function () {
+    const clock = new TestClock(Date.parse('2026-01-01T12:00:00Z'))
+    let fetches = 0
+
+    const worker = new Worker<unknown>({
+      id: 'worker-id',
+      workId: 'work-id',
+      name: 'queue',
+      options: {},
+      resolveInterval: () => 30_000,
+      fetch: async () => {
+        fetches++
+        return []
+      },
+      onFetch: async () => {},
+      onError: () => {},
+      clock
+    })
+
+    worker.start()
+    await clock.tick(100)
+    expect(fetches).toBe(1)
+
+    // Delay >= interval is left to the polling backstop.
+    worker.notifyDeferred(30_000)
+    await clock.tick(10_000)
+    expect(fetches).toBe(1)
+
+    // Arm a 5s timer, then send a later 8s delay (ignored), then an earlier 2s delay (replaces).
+    worker.notifyDeferred(5000)
+    worker.notifyDeferred(8000)
+    worker.notifyDeferred(2000)
+
+    await clock.tick(1999)
+    expect(fetches).toBe(1)
+
+    await clock.tick(1)
+    expect(fetches).toBe(2)
+
+    // Stopping clears a pending deferred timer, and notifyDeferred after stop is a no-op.
+    worker.notifyDeferred(5000)
+    await worker.stop()
+    worker.notifyDeferred(1000)
+
+    await clock.tick(10_000)
+    expect(fetches).toBe(2)
   })
 })
