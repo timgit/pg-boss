@@ -2583,7 +2583,7 @@ AS $function$
       ]
     },
     {
-      release: '12.41.0',
+      release: '12.42.0',
       version: 49,
       previous: 48,
       // BAM builds job_i18 on every backend. The upgrade does not wait for the build. It starts with
