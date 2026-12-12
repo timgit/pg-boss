@@ -105,7 +105,7 @@ describe('config', function () {
     })
   })
 
-  describe('job options set to undefined', function () {
+  describe('options set to undefined', function () {
     const options = {
       priority: undefined,
       retryLimit: undefined,
@@ -125,6 +125,31 @@ describe('config', function () {
       const { options: resolved } = Attorney.checkUpdateArgs(['queue', null, { id: 'a', ...options }])
       assertTruthy(resolved)
       expect(Object.keys(resolved)).toEqual(['id'])
+    })
+
+    it('send() treats a group tier set to undefined as not set', function () {
+      const { options: resolved } = Attorney.checkSendArgs(['queue', null, { group: { id: 'tenant', tier: undefined } }])
+      assertTruthy(resolved)
+      expect(resolved.group).toEqual({ id: 'tenant', tier: undefined })
+    })
+
+    it('work() treats them as not set', function () {
+      const { options: resolved } = Attorney.checkWorkArgs('queue', [{ batchSize: undefined, pollingIntervalSeconds: undefined, localConcurrency: undefined }, async () => {}])
+      expect('batchSize' in resolved).toBe(false)
+      expect('localConcurrency' in resolved).toBe(false)
+      expect(resolved.pollingInterval).toBe(Attorney.checkWorkArgs('queue', [async () => {}]).options.pollingInterval)
+    })
+
+    it('fetch() treats them as not set', function () {
+      expect(Attorney.checkFetchArgs('queue', { batchSize: undefined, ignoreStartAfter: undefined })).toEqual({})
+    })
+
+    it('the constructor treats them as not set', function () {
+      const connectionString = 'postgres://localhost/db'
+      const resolved = Attorney.getConfig({ connectionString, maintenanceIntervalSeconds: undefined, monitorIntervalSeconds: undefined })
+      const defaults = Attorney.getConfig({ connectionString })
+      expect(resolved.maintenanceIntervalSeconds).toBe(defaults.maintenanceIntervalSeconds)
+      expect(resolved.monitorIntervalSeconds).toBe(defaults.monitorIntervalSeconds)
     })
   })
 

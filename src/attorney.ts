@@ -142,8 +142,8 @@ function pinZonelessDateTime (value: string) {
 }
 
 // An option set to undefined counts as not set.
-function withoutUndefined (options: object): Record<string, any> {
-  return Object.fromEntries(Object.entries(options).filter(([, value]) => value !== undefined))
+function withoutUndefined<T extends object> (options: T): T {
+  return Object.fromEntries(Object.entries(options).filter(([, value]) => value !== undefined)) as T
 }
 
 function checkSendArgs (args: any): types.Request {
@@ -270,7 +270,7 @@ function validateGroupConfig (config: any) {
   }
   assert(typeof config.group === 'object', 'group must be an object')
   assert(typeof config.group.id === 'string' && config.group.id.length > 0, 'group.id must be a non-empty string')
-  assert(!('tier' in config.group) || (typeof config.group.tier === 'string' && config.group.tier.length > 0), 'group.tier must be a non-empty string if provided')
+  assert(config.group.tier === undefined || (typeof config.group.tier === 'string' && config.group.tier.length > 0), 'group.tier must be a non-empty string if provided')
 }
 
 function validateFlowJobs (jobs: types.FlowJob[]) {
@@ -458,7 +458,7 @@ function checkWorkArgs (name: string, args: any[]): {
   assert(typeof callback === 'function', 'expected callback to be a function')
   assert(typeof options === 'object', 'expected config to be an object')
 
-  options = { ...options }
+  options = withoutUndefined(options)
 
   applyPollingInterval(options)
 
@@ -498,23 +498,27 @@ function validateTransactionalConfig (options: any) {
   assert(!options.perJobResults, 'transactional cannot be combined with perJobResults')
 }
 
-function checkFetchArgs (name: string, options: any) {
+function checkFetchArgs (name: string, rawOptions: any): types.FetchOptions {
   assert(name, 'missing queue name')
+
+  const options = withoutUndefined(rawOptions)
 
   assert(!('batchSize' in options) || (Number.isInteger(options.batchSize) && options.batchSize >= 1), 'batchSize must be an integer > 0')
   assert(!('includeMetadata' in options) || typeof options.includeMetadata === 'boolean', 'includeMetadata must be a boolean')
   assert(!('priority' in options) || typeof options.priority === 'boolean', 'priority must be a boolean')
   assert(!('ignoreStartAfter' in options) || typeof options.ignoreStartAfter === 'boolean', 'ignoreStartAfter must be a boolean')
   validatePriorityRangeConfig(options)
+
+  return options
 }
 
 function getConfig (value: string | types.ConstructorOptions): types.ResolvedConstructorOptions {
   assert(value && (typeof value === 'object' || typeof value === 'string'),
     'configuration assert: string or config object is required to connect to postgres')
 
-  const config = (typeof value === 'string')
+  const config: types.ConstructorOptions = (typeof value === 'string')
     ? { connectionString: value }
-    : { ...value }
+    : withoutUndefined(value)
 
   config.schedule = config.schedule === undefined ? true : config.schedule
   config.supervise = config.supervise === undefined ? true : config.supervise
@@ -990,5 +994,6 @@ export {
   POLICY,
   validateFlowJobs,
   validateGroupConfig,
-  validateQueueArgs
+  validateQueueArgs,
+  withoutUndefined
 }

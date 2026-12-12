@@ -2607,7 +2607,7 @@ class Manager extends EventEmitter implements types.EventsMixin {
   fetch<T>(name: string, options: types.FetchOptions & { includeMetadata: true }): Promise<types.JobWithMetadata<T>[]>
   fetch<T>(name: string, options: types.FetchOptions): Promise<types.Job<T>[]>
   async fetch<T = object> (name: string, options: types.FetchOptions = {}): Promise<types.Job<T>[]> {
-    Attorney.checkFetchArgs(name, options)
+    options = Attorney.checkFetchArgs(name, options)
 
     return this.#telemetry.receive(name, () => this.#fetch<T>(name, options), job => this.#traceContexts.get(job))
   }
@@ -3369,6 +3369,7 @@ class Manager extends EventEmitter implements types.EventsMixin {
   }
 
   async createQueue (name: string, options: Omit<types.Queue, 'name'> & { name?: string } = {}) {
+    options = Attorney.withoutUndefined(options)
     name = name || options.name!
 
     Attorney.assertQueueName(name)
@@ -3441,6 +3442,8 @@ class Manager extends EventEmitter implements types.EventsMixin {
 
   async updateQueue (name: string, options: types.UpdateQueueOptions = {}) {
     Attorney.assertQueueName(name)
+
+    options = Attorney.withoutUndefined(options)
 
     assert(Object.keys(options).length > 0, 'no properties found to update')
 
