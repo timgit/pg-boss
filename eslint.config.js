@@ -2,6 +2,8 @@ import path from 'node:path'
 import neostandard from 'neostandard'
 import { defineConfig, includeIgnoreFile } from 'eslint/config'
 
+// packages/dashboard/.gitignore ignores app/pro, the Pro overlay mounted from the Pro repository.
+// Linting a checkout with the overlay mounted would report code this repository can't fix.
 const ignores = includeIgnoreFile([
   path.join(import.meta.dirname, '.gitignore'),
   path.join(import.meta.dirname, 'packages/dashboard/.gitignore'),
