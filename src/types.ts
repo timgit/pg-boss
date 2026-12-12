@@ -1273,11 +1273,13 @@ export interface WorkConcurrencyOptions {
   /**
    * Limit concurrent jobs per group within this node (in-memory tracking).
    * No database overhead. Does not coordinate across nodes.
+   * @see https://pgboss.io/api/workers#fetching-past-a-busy-group
    */
   localGroupConcurrency?: number | GroupConcurrencyConfig;
   /**
    * Limit concurrent jobs per group globally across all nodes (database tracking).
    * Coordinates across distributed deployments via database queries.
+   * @see https://pgboss.io/api/workers#fetching-past-a-busy-group
    */
   groupConcurrency?: number | GroupConcurrencyConfig;
 }
