@@ -1,4 +1,4 @@
-export interface DatabaseInput {
+export interface SchemaInput {
   url: string;
   /** Defaults to the database name in the connection string. */
   name?: string;
@@ -7,8 +7,11 @@ export interface DatabaseInput {
 }
 
 export interface CreateDashboardHandlerOptions {
-  /** The first one is selected by default. */
-  databases: DatabaseInput[];
+  /**
+   * The schemas the dashboard reads, each a connection string and the pg-boss schema in it. The first
+   * one is selected by default. At least one is required.
+   */
+  schemas: SchemaInput[];
   /** Where the host mounts the handler, e.g. `/admin/queues`. Requests keep this prefix. */
   basePath?: string;
   /**
@@ -33,12 +36,6 @@ export interface CreateDashboardHandlerOptions {
    * @see https://pgboss.io/dashboard#reverse-proxy
    */
   siteUrl?: string;
-  /**
-   * Hosts a form may be submitted from when a proxy hides the public origin, as
-   * `host[:port]` or `*.example.com`.
-   * @deprecated Use `siteUrl`. Dashboard 2.0 removes this option.
-   */
-  allowedActionOrigins?: string[];
 }
 
 export interface DashboardHandler {

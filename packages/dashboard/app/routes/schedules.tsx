@@ -1,16 +1,14 @@
-import { useSearchParams } from 'react-router'
-import { DbLink } from '~/components/db-link'
+import { SchemaLink } from '~/components/schema-link'
+import { SchedulesPageActions } from '~/components/schedule-actions'
 import type { Route } from './+types/schedules'
-import { useCan } from '~/lib/use-capabilities'
 import {
   getSchedules,
   getScheduleCount,
 } from '~/lib/queries.server'
-import { nextScheduleOccurrence } from '~/lib/schedule.server'
+import { describeSchedule, nextScheduleOccurrence } from '~/lib/schedule.server'
 import { Card, CardHeader, CardTitle, CardContent } from '~/components/ui/card'
 import { PageHeader } from '~/components/ui/page-header'
 import { Badge } from '~/components/ui/badge'
-import { Button } from '~/components/ui/button'
 import {
   Table,
   TableHeader,
@@ -20,35 +18,43 @@ import {
   TableCell,
   SortableHeader,
 } from '~/components/ui/table'
-import { Pagination } from '~/components/ui/pagination'
+import { TablePagination } from '~/components/table-pagination'
 import { ErrorCard } from '~/components/error-card'
-import { dbContext } from '~/lib/db-context'
-import type { ScheduleKind } from '~/lib/types'
+import { schemaContext } from '~/lib/schema-context'
 import {
   parsePaging,
-  pagingSearchParams,
   formatDate,
   formatTimeUntil,
 } from '~/lib/utils'
+import type { TitleHandle } from '~/lib/page-title'
+import { PAGE_SIZE } from '~/lib/pagination'
+
+/** The browser tab's name for this page. */
+export const handle: TitleHandle = { title: 'Schedules' }
+
 
 export async function loader ({ request, context }: Route.LoaderArgs) {
-  const { DB_URL, SCHEMA } = context.get(dbContext)
+  const { connection } = context.get(schemaContext)
   const url = new URL(request.url)
   const { page, cursor } = parsePaging(url.searchParams)
-  const limit = 20
+  const limit = PAGE_SIZE
   const sort = url.searchParams.get('sort')
   const dir = url.searchParams.get('dir')
 
   const [schedules, totalCount] = await Promise.all([
-    getSchedules(DB_URL, SCHEMA, { limit, cursor, sort, dir }),
-    getScheduleCount(DB_URL, SCHEMA),
+    getSchedules(connection.url, connection.schema, { limit, cursor, sort, dir }),
+    getScheduleCount(connection.url, connection.schema),
   ])
 
   // Derive each schedule's next fire time from its expression + timezone (null when the expression
   // parses as neither kind, or when a finite rule has nothing left to send).
   const schedulesWithNext = schedules.rows.map((schedule) => {
     const next = nextScheduleOccurrence(schedule.cron, schedule.timezone)
-    return { ...schedule, nextOccurrence: next ? next.toISOString() : null }
+    return {
+      ...schedule,
+      nextOccurrence: next ? next.toISOString() : null,
+      description: describeSchedule(schedule.cron, schedule.kind, schedule.timezone) ?? (schedule.kind === 'rrule' ? 'Recurrence rule' : 'Custom schedule'),
+    }
   })
 
   const totalPages = Math.ceil(totalCount / limit)
@@ -66,76 +72,17 @@ export async function loader ({ request, context }: Route.LoaderArgs) {
 }
 
 export function ErrorBoundary ({ error }: Route.ErrorBoundaryProps) {
-  return <ErrorCard title="Failed to load schedules" error={error} />
-}
-
-function ordinal (n: number): string {
-  const v = n % 100
-  if (v >= 11 && v <= 13) return `${n}th`
-  return `${n}${['th', 'st', 'nd', 'rd'][n % 10] ?? 'th'}`
-}
-
-const WEEKDAYS = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday']
-
-// Readable description for the common cron patterns; falls back to
-// 'Custom schedule' for anything bespoke. A pattern is only described when
-// every field it ignores is a wildcard — '0 4 * * 0' is weekly on Sunday,
-// never 'Every day at 04:00'.
-export function cronHuman (cron: string): string {
-  const fields = cron.trim().split(/\s+/)
-  if (fields.length !== 5) return 'Custom schedule'
-  const [m, h, dom, mon, dow] = fields as [string, string, string, string, string]
-  const anyDom = dom === '*'
-  const anyMon = mon === '*'
-  const anyDow = dow === '*'
-
-  if (/^\*\/\d+$/.test(m) && h === '*' && anyDom && anyMon && anyDow) {
-    const step = Number(m.slice(2))
-    return step === 1 ? 'Every minute' : `Every ${step} minutes`
-  }
-  if (h === '*' && anyDom && anyMon && anyDow && /^\d+$/.test(m)) {
-    return m === '0' ? 'Every hour on the hour' : `Every hour at :${m.padStart(2, '0')}`
-  }
-
-  if (!/^\d+$/.test(m) || !/^\d+$/.test(h)) return 'Custom schedule'
-  const time = `${h.padStart(2, '0')}:${m.padStart(2, '0')}`
-  if (anyDom && anyMon && anyDow) {
-    return time === '00:00' ? 'Every day at midnight' : `Every day at ${time}`
-  }
-  if (anyDom && anyMon && /^[0-7]$/.test(dow)) {
-    return `Weekly on ${WEEKDAYS[Number(dow) % 7]} at ${time}`
-  }
-  if (anyMon && anyDow && /^\d+$/.test(dom)) {
-    return `Monthly on the ${ordinal(Number(dom))} at ${time}`
-  }
-  return 'Custom schedule'
-}
-
-// What the Frequency column says for a row. Cron expressions get a described pattern; a recurrence
-// rule is only labelled, since the parts a rule can carry (several BYHOUR values, an UNTIL, an
-// interval) turn any short phrase into an understatement of when it actually fires. The expression
-// itself is in the column beside it either way.
-export function scheduleHuman (expression: string, kind?: ScheduleKind): string {
-  return kind === 'rrule' ? 'Recurrence rule' : cronHuman(expression)
+  return <ErrorCard title="Error loading schedules" error={error} />
 }
 
 export default function Schedules ({ loaderData }: Route.ComponentProps) {
-  const mayAct = useCan('schedule:create')
   const { schedules, totalCount, page, totalPages, hasNextPage, hasPrevPage } = loaderData
-  const [searchParams, setSearchParams] = useSearchParams()
-
-  const handlePageChange = (newPage: number) => {
-    setSearchParams(pagingSearchParams(searchParams, newPage, loaderData))
-  }
 
   return (
     <div className="space-y-4">
       <PageHeader
         title="Schedules"
-        subtitle="Jobs queued automatically by pg-boss, on a cron expression or a recurrence rule"
-        action={!mayAct ? undefined : (
-          <Button variant="primary" size="md" className='cursor-pointer' render={<DbLink to="/schedules/new" />}>Schedule Job</Button>
-        )}
+        action={<SchedulesPageActions />}
       />
 
       <Card>
@@ -177,24 +124,24 @@ export default function Schedules ({ loaderData }: Route.ComponentProps) {
                       to={schedulePath}
                     >
                       <TableCell>
-                        <DbLink
+                        <SchemaLink
                           to={schedulePath}
                           className="font-medium text-primary-600 hover:text-primary-700 dark:text-primary-400 dark:hover:text-primary-300"
                         >
                           {schedule.name}
-                        </DbLink>
+                        </SchemaLink>
                       </TableCell>
                       <TableCell className="font-mono text-xs text-[var(--text-secondary)]">
                         {schedule.key}
                       </TableCell>
-                      <TableCell className="pgb-num text-[var(--text-primary)]">
-                        <span className="flex items-center gap-2">
-                          <span className="truncate max-w-[22rem]" title={schedule.cron}>{schedule.cron}</span>
-                          {schedule.kind === 'rrule' && <Badge variant="gray" size="sm">rrule</Badge>}
-                        </span>
+                      {/* A share of the width, the expression filling it and cut short only when the
+                          column is narrower than the text. On a phone, where the table scrolls
+                          sideways, the column keeps room for most of a rule. */}
+                      <TableCell className="pgb-num w-[30%] min-w-[24rem] max-w-0 text-[var(--text-primary)]">
+                        <span className="block truncate" title={schedule.cron}>{schedule.cron}</span>
                       </TableCell>
                       <TableCell className="text-[var(--text-secondary)]">
-                        {scheduleHuman(schedule.cron, schedule.kind)}
+                        {schedule.description}
                       </TableCell>
                       <TableCell className="text-[var(--text-secondary)]">
                         {schedule.nextOccurrence ? (
@@ -219,12 +166,15 @@ export default function Schedules ({ loaderData }: Route.ComponentProps) {
         </CardContent>
 
         {totalCount > 0 && (
-          <Pagination
+          <TablePagination
             page={page}
+            nextCursor={loaderData.nextCursor}
+            prevCursor={loaderData.prevCursor}
             totalPages={totalPages}
             hasNextPage={hasNextPage}
             hasPrevPage={hasPrevPage}
-            onPageChange={handlePageChange}
+            totalCount={totalCount}
+            pageSize={PAGE_SIZE}
           />
         )}
       </Card>

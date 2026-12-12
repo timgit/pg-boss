@@ -3,7 +3,7 @@ import { fileURLToPath } from 'node:url'
 import { serve } from '@hono/node-server'
 import type { ServerBuild } from 'react-router'
 import { createHonoApp } from './server'
-import { serverOverlay } from '~pro-server'
+import { applySettingAliases, serverOverlayOf } from './lib/server-overlay'
 import { resolveBasePath } from './lib/base-path'
 
 /**
@@ -12,7 +12,7 @@ import { resolveBasePath } from './lib/base-path'
  * Not `import pkg from '../package.json'`: that is resolved when the bundle is
  * *built*, which bakes in the name it was built under. @pg-boss/pro ships this
  * exact server under its own name, so the import made a Pro install announce
- * itself as the free dashboard — the one thing this line exists to avoid.
+ * itself as @pg-boss/dashboard, the one thing this line exists to avoid.
  *
  * Unreadable is not fatal. A missing manifest says nothing about whether the
  * dashboard can serve requests, and refusing to start over a log line would be
@@ -35,6 +35,13 @@ const pkg = manifest()
 const buildModulePath = './server/index.js'
 const build = (await import(buildModulePath)) as unknown as ServerBuild
 
+// The overlay comes from the build, so it shares the routes' modules. It is the
+// empty stub in every build but a Pro one. There it leaves the dashboard
+// unchanged, as an object with no hooks on it. Its setting names apply before any
+// setting below is read.
+const overlay = serverOverlayOf(build)
+applySettingAliases(overlay)
+
 const port = Number(process.env.PORT) || 3000
 const hostname = process.env.HOST || '0.0.0.0'
 
@@ -44,15 +51,13 @@ const basePath = process.env.PGBOSS_DASHBOARD_BASE_PATH || undefined
 // Relative to this file, not the working directory, so the server can be started from anywhere.
 const clientRoot = fileURLToPath(new URL('./client', import.meta.url))
 
-// `~pro-server` is the empty stub in every build but a Pro one, so this is the
-// free dashboard unchanged: an object with no hooks on it.
 const app = createHonoApp({
   build,
   mode: 'production',
   serveStaticAssets: true,
   clientRoot,
   basePath,
-  overlay: serverOverlay,
+  overlay,
 })
 
 serve({ fetch: app.fetch, port, hostname }, (info) => {

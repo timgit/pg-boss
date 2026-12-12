@@ -1,10 +1,10 @@
 # Testing
 
-pg-boss includes built-in spy support to help write fast, deterministic tests without polling or arbitrary delays.
+pg-boss has built-in spies for writing fast, deterministic tests without polling or arbitrary delays.
 
-## Enabling Spies
+## Enabling spies
 
-Spies must be explicitly enabled via the `__test__enableSpies` constructor option. This ensures zero overhead in production.
+Spies stay off until you set the `__test__enableSpies` constructor option. They add no overhead in production.
 
 ```js
 const boss = new PgBoss({
@@ -17,7 +17,7 @@ const boss = new PgBoss({
 
 ## `getSpy(name)`
 
-Returns a spy instance for the specified queue. The spy tracks all job state transitions (created, active, completed, failed) for that queue.
+Returns a spy for the given queue. The spy tracks every job state transition (created, active, completed, failed) on that queue.
 
 **Arguments**
 - `name`: string, queue name
@@ -46,7 +46,7 @@ interface SpyJob<T = object> {
 
 ### `spy.waitForJob(selector, state)`
 
-Waits for a job matching the selector function to reach the specified state. If a job matching the selector criteria was already processed before this method was called, the promise will resolve immediately.
+Waits for a job that matches the selector function to reach the given state. If a matching job already reached that state before the call, the promise resolves immediately.
 
 **Arguments**
 - `selector`: function(data) => boolean, filters jobs by their data payload
@@ -69,7 +69,7 @@ console.log(job.output) // handler result
 
 ### `spy.waitForJobWithId(id, state)`
 
-Waits for a specific job by id to reach the specified state. Like `waitForJob()`, if the job already reached the specified state before this method was called, the promise will resolve immediately.
+Waits for the job with this id to reach the given state. As with `waitForJob()`, if the job already reached that state before the call, the promise resolves immediately.
 
 **Arguments**
 - `id`: string, job id
@@ -86,7 +86,7 @@ const job = await spy.waitForJobWithId(jobId, 'completed')
 
 ### `spy.clear()`
 
-Clears all tracked job data from the spy. Useful for resetting state between tests.
+Clears all tracked job data from the spy. Use it to reset state between tests.
 
 ```js
 afterEach(() => {
@@ -106,7 +106,7 @@ afterEach(() => {
 
 ## Controlling time
 
-Anything that waits in pg-boss waits on a clock: a worker's next poll, a job's `startAfter`, a retry delay, a handler's expiration, a cron schedule's next minute. `TestClock` puts that clock in the test's hands, on both sides of the connection. Pass one as the `clock` constructor option and time moves only when the test says so.
+Anything that waits in pg-boss waits on a clock: a worker's next poll, a job's `startAfter`, a retry delay, a handler's expiration, a cron schedule's next minute. With a `TestClock`, the test controls that clock in both JavaScript and Postgres. Pass a `TestClock` as the `clock` constructor option. Time then moves only when the test moves it.
 
 ```js
 import { PgBoss, TestClock } from 'pg-boss'
@@ -114,6 +114,7 @@ import { PgBoss, TestClock } from 'pg-boss'
 const clock = new TestClock('2026-01-01T00:00:00Z')
 const boss = new PgBoss({ connectionString, clock, __test__enableSpies: true })
 await boss.start()
+await boss.createQueue('q')
 
 await boss.work('q', async () => {})
 const id = await boss.send('q', {}, { startAfter: 60 })
@@ -124,51 +125,55 @@ await boss.getSpy('q').waitForJobWithId(id, 'completed')
 
 ### `new TestClock(start?)`
 
-`start` is a `Date`, epoch milliseconds, or a date string; it defaults to the real time at construction. Once created, the clock does not move on its own.
+Creates a clock that doesn't move on its own. `start` is a `Date`, epoch milliseconds, or a date string, and defaults to the real time at construction.
 
 ### `clock.now()`
 
-The current fake time in epoch milliseconds.
+Returns the current fake time in epoch milliseconds.
 
 ### `clock.tick(ms)`
 
-Advances the clock by `ms`, firing every timer that falls due along the way in due order. Before each timer fires, the clock is set to that timer's due time and pushed to the database, so a poll that fires at second 30 runs its SQL against second 30. Intervals reschedule themselves after each firing. When the last due timer has fired, the clock lands on `now + ms`.
+Advances the clock by `ms` and fires every timer that falls due along the way, in due order. Before each timer fires, `tick` sets the clock to that timer's due time and pushes it to the database. A poll that fires at second 30 then runs its SQL against second 30. Intervals reschedule themselves after each firing. When the last due timer has fired, the clock lands on `now + ms`.
 
-`tick` waits for pg-boss to settle: before it starts, after each timer it fires, and after it reaches the target, it waits until no pg-boss statement is in flight. A worker poll fired by `tick` has finished its fetch by the time `tick` resolves, and if that fetch came back empty and re-armed the poll before the target, the same `tick` fires it again. `tick` does not wait for your handlers, including statements a transactional handler runs through its `tx`; observe their outcomes with a spy or by querying, as above. Queries your code runs through `boss.getDb()` are the exception: that is pg-boss's own connection, so they are counted, and a handler waiting on one holds up `tick` until it returns. Don't tick while your test holds a transaction open: a pg-boss statement waiting on its lock keeps `tick` waiting too. Only one `tick` or `setTime` may be in progress at a time; another call to either while one is running rejects. An interval fires once per period crossed, so ticking an hour past a worker polling every two seconds runs 1800 polls; to jump, use `setTime`.
+`tick` waits for pg-boss to settle, which means no pg-boss statement is in flight. It waits before it starts, after each timer it fires, and after it reaches the target. A worker poll that `tick` fires has finished its fetch by the time `tick` resolves. If that fetch came back empty and re-armed the poll before the target, the same `tick` fires it again.
+
+`tick` doesn't wait for your handlers or for statements a transactional handler runs through its `tx`. Observe their outcomes with a spy or by querying, as above. `tick` does count queries your code runs through `boss.getDb()`, because they use pg-boss's own connection. A handler waiting on such a query holds up `tick` until the query returns. Don't tick while your test holds a transaction open, because a pg-boss statement waiting on its lock keeps `tick` waiting too.
+
+A call to `tick` or `setTime` rejects while another call to either is in progress. Because an interval fires once per period crossed, ticking an hour past a worker polling every two seconds runs 1800 polls. To jump, use `setTime`.
 
 ### `clock.setTime(t)`
 
-Jumps to `t`, forwards or backwards, without firing anything. A forward jump counts as elapsed time, as it does in Postgres: every timer the jump passed fires once on the next `tick`, and an interval then keeps its period from `t`. After a jump a month ahead, a worker polling every second polls once, not once for every second skipped, and a handler past its expiration is failed. A backward jump leaves timers where they are, so they fire when the clock gets back to their due time. `setTime` rejects while a `tick` is in progress. Postgres will happily evaluate `start_after <= now()` against an earlier time; a test that moves backwards owns the consequences.
+Jumps to `t`, forwards or backwards, without firing anything. A forward jump counts as elapsed time, as it does in Postgres. Every timer the jump passed fires once on the next `tick`. An interval then keeps its period from `t`. After a jump a month ahead, a worker polling every second polls once. pg-boss also fails a handler that's past its expiration. After a backward jump, timers stay where they are and fire when the clock gets back to their due time. `setTime` rejects while a `tick` is in progress. A test that moves backwards has to handle the consequences, because Postgres evaluates `start_after <= now()` against an earlier time without complaint.
 
-`setTime` settles first, like `tick`, then jumps. It takes whole milliseconds. Postgres timestamps carry microseconds, and pg-boss jitters retry backoff, so a job's `start_after` can fall a fraction of a millisecond after the millisecond you read; round up before jumping to it, or the job is not due yet.
+Like `tick`, `setTime` settles first and then jumps. It takes whole milliseconds, but Postgres timestamps carry microseconds and pg-boss jitters retry backoff. So a job's `start_after` can fall a fraction of a millisecond after the millisecond you read. Round up before jumping to it, or the job won't be due yet.
 
-### The Postgres side
+### Database clock
 
-While a `TestClock` is attached, `${schema}.job_now()`, the function every pg-boss statement reads the clock through, returns the fake time. That covers job creation and `start_after`, singleton slots, retry delays, expiration, maintenance and cron gating. It does not change `pg_catalog.now()` or your own SQL, and the `created_on` of rows your application inserts directly are unaffected.
+While a `TestClock` is attached, `${schema}.job_now()` returns the fake time. Every pg-boss statement reads the clock through that function. The fake time reaches job creation and `start_after`, singleton slots, retry delays, expiration, maintenance and cron gating. It doesn't change `pg_catalog.now()` or your own SQL, and it leaves the `created_on` of rows your application inserts directly unaffected.
 
-Only sessions that set `pgboss.test_clock = 'on'` see the fake time. An instance without a `TestClock` on the same schema keeps real time, and so does anything started after a killed run left the override behind.
+Only sessions that set `pgboss.test_clock = 'on'` see the fake time. An instance without a `TestClock` on the same schema keeps real time. So does anything started after a killed run left the override behind.
 
 `start()` declares that `SET` through the adapter's `setSessionStatements()`, before it opens a connection or runs a statement.
 
-An adapter that does not implement `setSessionStatements()` is refused a `TestClock`. A pooled adapter that skipped the setup would read fake time on some connections and real time on others. It would do so silently, and differently on every checkout.
+pg-boss refuses a `TestClock` on an adapter that doesn't implement `setSessionStatements()`. A pooled adapter that skipped the setup would silently read fake time on some connections and real time on others. The mix would change on every checkout.
 
 pg-boss's own pool applies the statements in its `connect` handler. The bundled PGlite adapter runs them once, which is all a single-session driver needs.
 
 Releasing the clock restores the plain function body, drops the clock table, and issues `disableClockOverride()`.
 
-One caveat for `PGliteWorker`: a single leader instance serves every tab, so the session setting is shared by all of them. A `TestClock` attached through one tab puts every tab on fake time. pg-boss reapplies the setting when leadership moves to a new tab, which would otherwise silently drop the schema back to real time, but it cannot scope the setting to one instance.
+With `PGliteWorker`, every tab shares the session setting, because a single leader instance serves every tab. A `TestClock` attached through one tab puts every tab on fake time. pg-boss reapplies the setting when leadership moves to a new tab, because the move would otherwise silently drop the schema back to real time. pg-boss can't scope the setting to one instance, though.
 
-`start()` attaches the clock after the schema is installed, and `stop()` releases it, restoring the real clock for that schema. One `TestClock` may be shared by several instances; the schema stays on fake time until the last of them stops.
+`start()` attaches the clock after the schema is installed. `stop()` releases the clock, which restores the real clock for that schema. When several instances share one `TestClock`, the schema stays on fake time until the last instance stops.
 
 Anything pg-boss waits on that is not a clock, such as a database round trip or a handler's own promise, still takes real time.
 
-The graceful `stop()` deadline stays on real time. It bounds shutdown I/O rather than queue time, so a test that stops while a handler is still running returns after `timeout` without ticking.
+The graceful `stop()` deadline stays on real time. The deadline bounds shutdown I/O rather than queue time. A test that stops while a handler is still running returns after `timeout` without ticking.
 
-## Example Test
+## Example test
 
 ```js
-const { PgBoss } = require('pg-boss')
-const assert = require('assert')
+import assert from 'node:assert'
+import { PgBoss } from 'pg-boss'
 
 describe('email notifications', () => {
   let boss
@@ -179,6 +184,7 @@ describe('email notifications', () => {
       __test__enableSpies: true
     })
     await boss.start()
+    await boss.createQueue('email-welcome')
   })
 
   after(async () => {
@@ -217,7 +223,8 @@ describe('email notifications', () => {
       throw new Error('SMTP connection failed')
     })
 
-    const jobId = await boss.send('email-welcome', { email: 'test@example.com' })
+    // No retries, so the first failure is the last one
+    const jobId = await boss.send('email-welcome', { email: 'test@example.com' }, { retryLimit: 0 })
 
     const job = await spy.waitForJobWithId(jobId, 'failed')
 
@@ -226,11 +233,12 @@ describe('email notifications', () => {
 })
 ```
 
-## Race Condition Safety
+## Race condition safety
 
-The spy is designed to handle race conditions gracefully. You can call `waitForJob()` or `waitForJobWithId()` before or after the job reaches the desired state:
+The spy handles race conditions. You can call `waitForJob()` or `waitForJobWithId()` before or after the job reaches the state you want:
 
 ```js
+await boss.createQueue('my-queue')
 const spy = boss.getSpy('my-queue')
 
 // This works even if job completes before waitForJob is called
@@ -242,11 +250,11 @@ await boss.work('my-queue', async () => {})
 const job = await waitPromise // Resolves correctly
 ```
 
-## Tracked States
+## Tracked states
 
-| State | When Tracked |
+| State | When tracked |
 | - | - |
 | `created` | Job inserted via `send()` or `insert()` |
 | `active` | Job fetched by a worker and handler started |
 | `completed` | Handler finished successfully |
-| `failed` | Handler threw an error or job expired |
+| `failed` | The job failed for good, with no retries left |

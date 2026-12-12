@@ -17,7 +17,7 @@ export function QueryTimeoutBanner ({ timeoutMs }: QueryTimeoutBannerProps) {
         {seconds > 0
           ? `This search exceeded the ${seconds}s query limit and was cancelled.`
           : 'This search exceeded the database\'s query limit and was cancelled.'}
-        {' '}Try narrowing your filters to one queue or state, then retry.
+        {' '}Try narrowing your filters, such as to a specific queue or state, then retry.
       </p>
     </div>
   )
