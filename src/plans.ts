@@ -2715,12 +2715,12 @@ export function fetchNextJob (options: FetchJobOptions, noSkipLocked = false): S
   //
   // The two conditionals this replaces existed only to serve the `priority` and `orderByCreatedOn`
   // fetch options, which were requested as performance escapes from this sort. job_i11 now satisfies
-  // the ordering directly, so the escapes have nothing to escape. See the deprecation in
+  // the ordering directly, and the escapes have nothing left to escape. See the deprecation in
   // manager.fetch(). Dropping them also deletes two branches from the hottest SQL builder here.
   //
-  // `id` goes too. It is a random uuid, so it never provided creation order: a batch insert shares
-  // one ${schema}.job_now() and therefore ties on created_on, and those ties resolve today in random uuid order,
-  // not insertion order. Without it the index satisfies the ordering outright rather than through
+  // `id` goes too. A random uuid never provided creation order. A batch insert shares one
+  // ${schema}.job_now() and therefore ties on created_on, and those ties resolve today in random uuid
+  // order, not insertion order. Without it the index satisfies the ordering outright rather than through
   // an Incremental Sort (0.097 -> 0.031 ms and 50 -> 5 buffers at limit=1) and ties fall back to
   // index order, which tracks insertion order better than a uuid does.
   //
@@ -2975,7 +2975,7 @@ export function fetchGroupHop (options: FetchJobOptions, noSkipLocked: boolean, 
             AND j.group_id = h.group_id
             ${parts.singletonProbe ? `AND ${parts.singletonProbe}` : ''}
           ORDER BY j.priority desc, j.created_on
-          LIMIT h.cap
+          LIMIT COALESCE(h.cap, 0)
         ) c
         WHERE h.cap > 0
         ORDER BY c.priority desc, c.created_on
@@ -3137,7 +3137,7 @@ function fetchParts (options: FetchJobOptions, noSkipLocked: boolean): FetchPart
   // `<=` (not `<`) so a job inserted with start_after = ${schema}.job_now() is immediately
   // fetchable in the next statement. `${schema}.job_now()` is transaction-scoped; on backends with coarse
   // clock resolution (notably PGlite) consecutive autocommit statements often share the same
-  // timestamp, so `<` would leave freshly-inserted jobs invisible until the clock ticks.
+  // timestamp. With `<`, freshly inserted jobs would stay invisible until the clock ticks.
   // NOTIFY gating already uses `start_after <= ${schema}.job_now()` for the same reason.
   const startAfterCondition = !ignoreStartAfter ? `j.start_after <= ${schema}.job_now()` : ''
   const minPriorityCondition = hasMinPriority ? `j.priority >= ${params.minPriorityParam}` : ''

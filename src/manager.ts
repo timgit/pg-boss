@@ -281,6 +281,13 @@ const GROUP_FETCH_MAX_VISITS = 500
 // A full scan that claims an ungrouped job runs again on the next short fetch.
 const GROUP_FETCH_FULL_SCAN_MS = 60_000
 
+// The full-scan timer is kept per queue and per option set that changes which jobs a scan can reach.
+// A worker with its own priority range then runs its own scans, and another worker's scan on the
+// same queue doesn't reset its timer.
+function fullScanKey ({ name, minPriority, maxPriority, ignoreStartAfter }: plans.FetchJobOptions): string {
+  return [name, minPriority ?? '', maxPriority ?? '', ignoreStartAfter ? 1 : 0].join('|')
+}
+
 class Manager extends EventEmitter implements types.EventsMixin {
   events = events
   // Warn once per option per instance, not once per fetch.
@@ -2704,11 +2711,11 @@ class Manager extends EventEmitter implements types.EventsMixin {
       const result = await db.executeSql(query.text, query.values)
       return result?.rows || []
     } catch (err: any) {
-      // The only fetch error we tolerate is a unique-constraint violation (SQLSTATE 23505) from a
-      // policy/singleton index when a concurrent fetch won the same slot, treat that as an empty
-      // fetch. Anything else (a DB outage, a malformed query) must surface: swallowing it turned
-      // every failed fetch into a silent [] with no error event, indistinguishable from an empty
-      // queue. Rethrowing routes it to the worker's onError (emits `error`) or to a direct caller.
+      // The only fetch error tolerated is a unique-constraint violation (SQLSTATE 23505) from a
+      // policy or singleton index when a concurrent fetch won the same slot. Such a violation counts
+      // as an empty fetch. Any other error (a DB outage, a malformed query) is rethrown. Swallowing
+      // it turned every failed fetch into a silent [] with no error event, indistinguishable from an
+      // empty queue. Rethrowing routes it to the worker's onError (emits `error`) or to a direct caller.
       if (err?.code !== '23505') throw err
       return []
     }
@@ -2718,7 +2725,7 @@ class Manager extends EventEmitter implements types.EventsMixin {
    * A fetch with a group option, on pg-boss's own pool. Step one claims from a bounded window of the
    * waiting jobs. When the group filters left that window short, the group hop fetches the rest of the
    * batch. The hop passes over a skipped group's backlog in one index seek. Once per
-   * GROUP_FETCH_FULL_SCAN_MS per queue, today's full scan runs in place of the hop. That claims an
+   * GROUP_FETCH_FULL_SCAN_MS per queue and priority range (see fullScanKey), today's full scan runs in place of the hop. That claims an
    * ungrouped job that sits past the window. A full scan that claims an ungrouped job runs again on
    * the next short fetch. It also runs whenever the window fell short for another reason, or
    * job_i18 is not valid yet on this table.
@@ -2742,7 +2749,9 @@ class Manager extends EventEmitter implements types.EventsMixin {
     // Step one's claims are not in the worker's counts yet. Without them, the second step would
     // claim jobs past a group's local limit that the worker then restores.
     if (localGroups) {
-      const active = new Map(localGroups.active)
+      // Read again here. The map captured before step one is replaced when its last group drops to
+      // zero, and a claim or completion during step one lands in the new map.
+      const active = new Map(this.#localGroupActive.get(options.name))
 
       for (const job of jobs) {
         if (job.groupId) active.set(job.groupId, (active.get(job.groupId) ?? 0) + 1)
@@ -2774,16 +2783,17 @@ class Manager extends EventEmitter implements types.EventsMixin {
     const noSkipLocked = this.config.noSkipLocked === true
     const now = this.config.clock.now()
     const hop = status.__filtered > 0 && status.__index_ready === true
-    const fullScanDue = now - (this.#groupFullScanAt.get(name) ?? -Infinity) >= GROUP_FETCH_FULL_SCAN_MS
+    const scanKey = fullScanKey(rest)
+    const fullScanDue = now - (this.#groupFullScanAt.get(scanKey) ?? -Infinity) >= GROUP_FETCH_FULL_SCAN_MS
 
     if (!hop || fullScanDue) {
       // Set before the scan runs. Concurrent fetches in this process then take the hop, and a scan
       // that keeps failing runs at most once a minute.
-      this.#groupFullScanAt.set(name, now)
+      this.#groupFullScanAt.set(scanKey, now)
       const rows = await this.#runFetch(db, plans.fetchNextJob(rest, noSkipLocked))
 
       // More ungrouped jobs can wait behind the one claimed. The hop never reads them.
-      if (rows.some(row => row.groupId == null)) this.#groupFullScanAt.delete(name)
+      if (rows.some(row => row.groupId == null)) this.#groupFullScanAt.delete(scanKey)
 
       return rows
     }

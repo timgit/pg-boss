@@ -108,6 +108,8 @@ describe('group fetch behind a skipped group backlog', function () {
     ctx.boss = await helper.start({ ...ctx.bossConfig, clock })
 
     await seedBusyGroup(ctx.boss, ctx.schema, clock)
+    // A fetch with a priority range keeps its own full-scan timer. This one runs its first scan.
+    expect(await ctx.boss.fetch(ctx.schema, { batchSize: 5, groupConcurrency: 1, maxPriority: 0 })).toHaveLength(0)
 
     // maxPriority 0 keeps the high jobs out of the window, and the rest sit behind the backlog. Group
     // a's first job by order is the high one, then the deferred one. Only the hop's own conditions
@@ -313,6 +315,71 @@ describe('group fetch behind a skipped group backlog', function () {
     expect(idsOf(await ctx.boss.fetch(ctx.schema, { batchSize: 5, groupConcurrency: 1 }))).toEqual(['a1'])
     expect(ran).toEqual(['window', 'hop'])
     expect(errors.map(err => err.message)).toEqual(['hop refused'])
+  })
+
+  it('rethrows a hop failure when step one claimed nothing', async function () {
+    const clock = new TestClock()
+    ctx.boss = await helper.start({ ...ctx.bossConfig, clock })
+
+    await seedBusyGroup(ctx.boss, ctx.schema, clock)
+    await insertGroups(ctx.boss, ctx.schema, clock, ['b'])
+
+    const ran = watchFetches(ctx.boss, 'hop')
+
+    await expect(ctx.boss.fetch(ctx.schema, { batchSize: 5, groupConcurrency: 1 })).rejects.toThrow('hop refused')
+    expect(ran).toEqual(['window', 'hop'])
+  })
+
+  it('ends after step one when the window fills the batch', async function () {
+    ctx.boss = await helper.start({ ...ctx.bossConfig })
+
+    await ctx.boss.insert(ctx.schema, Array.from({ length: 20 }, (_, i) => ({ data: { id: `g${i}` }, group: { id: `g${i}` } })))
+
+    const ran = watchFetches(ctx.boss)
+
+    expect(await ctx.boss.fetch(ctx.schema, { batchSize: 5, groupConcurrency: 1 })).toHaveLength(5)
+    expect(ran).toEqual(['window'])
+  })
+
+  it('claims through the hop for a fetch with ignoreGroups and no group limit', async function () {
+    const clock = new TestClock()
+    ctx.boss = await helper.start({ ...ctx.bossConfig, clock })
+
+    await ctx.boss.insert(ctx.schema, Array.from({ length: BACKLOG }, (_, i) => ({ data: { id: 'busy' }, singletonKey: `busy-${i}`, group: { id: 'busy' } })))
+    await clock.tick(1000)
+
+    const ran = watchFetches(ctx.boss)
+
+    // The first short fetch runs the full scan, which sets this queue's timer.
+    expect(await ctx.boss.fetch(ctx.schema, { batchSize: 5, ignoreGroups: ['busy'] })).toHaveLength(0)
+
+    // With no group limit, each group can take the rest of the batch.
+    await ctx.boss.insert(ctx.schema, ['a1', 'a2', 'a3', 'b1'].map(id => ({ data: { id }, group: { id: id[0] } })))
+    await clock.tick(1000)
+
+    expect(idsOf(await ctx.boss.fetch(ctx.schema, { batchSize: 5, ignoreGroups: ['busy'] }))).toEqual(['a1', 'a2', 'a3', 'b1'])
+    expect(ran).toEqual(['window', 'scan', 'window', 'hop'])
+  })
+
+  it('keeps a separate full-scan timer for a fetch with its own priority range', async function () {
+    const clock = new TestClock()
+    ctx.boss = await helper.start({ ...ctx.bossConfig, clock })
+
+    // seedBusyGroup's last fetch ran the full scan for a fetch with no priority range.
+    await seedBusyGroup(ctx.boss, ctx.schema, clock)
+    await ctx.boss.insert(ctx.schema, [{ data: { id: 'ungrouped' } }, { data: { id: 'a' }, group: { id: 'a' } }])
+    await clock.tick(1000)
+
+    const ran = watchFetches(ctx.boss)
+
+    // A fetch with maxPriority runs its own first full scan, which reaches the ungrouped job.
+    expect(idsOf(await ctx.boss.fetch(ctx.schema, { batchSize: 5, groupConcurrency: 1, maxPriority: 0 }))).toEqual(['a', 'ungrouped'])
+    expect(ran).toEqual(['window', 'scan'])
+
+    // The fetch with no priority range still has its timer and takes the hop.
+    await insertGroups(ctx.boss, ctx.schema, clock, ['b'])
+    expect(idsOf(await ctx.boss.fetch(ctx.schema, { batchSize: 5, groupConcurrency: 1 }))).toEqual(['b'])
+    expect(ran.slice(2)).toEqual(['window', 'hop'])
   })
 
   it('keeps today\'s fetch on a key_strict_fifo queue', async function () {
