@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto'
 import { expect } from 'vitest'
 import * as helper from './testHelper.ts'
 import { assertTruthy } from './testHelper.ts'
+import { delay } from '../src/tools.ts'
 import { ctx } from './hooks.ts'
 import { PgBoss, states } from '../src/index.ts'
 
@@ -101,6 +102,30 @@ describe('flows', function () {
 
     expect(await helper.countJobs(ctx.schema, 'job_dependency', 'true')).toBe(1)
     expect(await ctx.boss.getDependencies(ctx.schema, kept.c)).toEqual([{ name: ctx.schema, id: kept.p }])
+  })
+
+  // A completed parent waits for the resolver to release its dependents. Retention must not delete
+  // it first, or nothing ever releases them.
+  it('should keep a completed parent past deleteAfterSeconds until its dependents are released', async function () {
+    ctx.boss = await helper.start({ ...ctx.bossConfig, maintenanceIntervalSeconds: 1 })
+
+    const flow = await ctx.boss.flow([
+      { ref: 'parent', name: ctx.schema, options: { deleteAfterSeconds: 1 } },
+      { ref: 'child', name: ctx.schema, dependsOn: ['parent'] }
+    ])
+
+    await ctx.boss.fetch(ctx.schema)
+    await ctx.boss.complete(ctx.schema, flow.parent)
+
+    await delay(1000)
+    await ctx.boss.supervise(ctx.schema)
+    await ctx.boss.resolveFlow()
+    const [child] = await ctx.boss.fetch(ctx.schema)
+    expect(child?.id).toBe(flow.child)
+
+    await delay(1000)
+    await ctx.boss.supervise(ctx.schema)
+    expect(await ctx.boss.getJobById(ctx.schema, flow.parent)).toBeFalsy()
   })
 
   it('should allow getDependencies and getDependents', async function () {

@@ -4296,9 +4296,13 @@ const MAX_UUID = 'ffffffff-ffff-ffff-ffff-ffffffffffff'
 // One batch of the retention sweep for one queue, under the table's deletion lock. See
 // deleteJobsBatch for the walk. `retainedBefore` is the epoch milliseconds the sweep counts the
 // completed and cancelled jobs it keeps up to (see createTableQueue).
+//
+// A completed job still marked `blocking` is kept until the flow resolver releases its dependents
+// and clears the flag (see resolveFlowJobs). Deleted before that, it leaves them blocked for good.
 export function deletion (schema: string, table: string, name: string, options: WalkBatchOptions & { noAdvisoryLocks?: boolean, retainedBefore?: number } = {}): string {
   const expired = `(
-          (deletion_seconds > 0 AND completed_on + deletion_seconds * interval '1s' < ${schema}.job_now())
+          (deletion_seconds > 0 AND completed_on + deletion_seconds * interval '1s' < ${schema}.job_now()
+            AND NOT (blocking AND state = '${JOB_STATES.completed}'))
           OR
           (state < '${JOB_STATES.active}' AND keep_until < ${schema}.job_now())
         )`
