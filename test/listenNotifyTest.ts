@@ -4,6 +4,13 @@ import * as helper from './testHelper.ts'
 import { ctx } from './hooks.ts'
 import { delay } from '../src/tools.ts'
 import { PgBoss, TestClock } from '../src/index.ts'
+import * as plans from '../src/plans.ts'
+
+// Ends this schema's LISTEN backend only. A LIKE 'LISTEN %' match would end the listeners of every
+// test file running in parallel.
+async function terminateListener (db: { executeSql: (sql: string) => Promise<unknown> }, schema: string) {
+  await db.executeSql(`SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE query = 'LISTEN "' || ${plans.notifyChannelSql(schema)} || '"'`)
+}
 
 helper.describeListenNotify('listen/notify', function () {
   helper.itPglite('emits a NOTIFY carrying the queue name for an immediate job on a notify-enabled queue', async function () {
@@ -49,14 +56,14 @@ helper.describeListenNotify('listen/notify', function () {
     const listener = await helper.rawListener(ctx.schema)
 
     try {
-      await ctx.boss.send(queue, {}, { startAfter: 60 })
+      await ctx.boss.send(queue, {}, { startAfter: 20 })
       await delay(500)
       expect(listener.received).toHaveLength(1)
       expect(listener.received[0]).not.toBe(queue)
       const [name, delayMs] = listener.received[0].split('|')
       expect(name).toBe(queue)
-      expect(Number(delayMs)).toBeGreaterThan(50_000)
-      expect(Number(delayMs)).toBeLessThanOrEqual(61_000)
+      expect(Number(delayMs)).toBeGreaterThan(15_000)
+      expect(Number(delayMs)).toBeLessThanOrEqual(21_000)
     } finally {
       await listener.close()
     }
@@ -263,7 +270,7 @@ helper.describeListenNotify('listen/notify', function () {
     // notifications missed during the outage.
     const killer = await helper.getDb()
     try {
-      await killer.executeSql("SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE query LIKE 'LISTEN %'")
+      await terminateListener(killer, ctx.schema)
     } finally {
       await killer.close()
     }
@@ -413,6 +420,29 @@ helper.describeListenNotify('listen/notify update', function () {
       expect(name).toBe(queue)
       expect(Number(delayMs)).toBeGreaterThan(0)
       expect(Number(delayMs)).toBeLessThanOrEqual(6000)
+    } finally {
+      await listener.close()
+    }
+  })
+
+  helper.itPglite('sends no NOTIFY for a job due past the 30 second cutoff', async function () {
+    ctx.boss = await helper.start({ ...ctx.bossConfig, noDefault: true })
+    const queue = ctx.schema
+    await ctx.boss.createQueue(queue, { notify: true })
+
+    const listener = await helper.rawListener(ctx.schema)
+
+    try {
+      const id = await ctx.boss.send(queue, {}, { startAfter: 60 })
+      await ctx.boss.insert(queue, [{ data: {}, startAfter: 120 }, { data: {}, startAfter: 90 }])
+      await ctx.boss.update(queue, { v: 2 }, { id: id!, startAfter: 45 })
+      await ctx.boss.send(queue, {}, { startAfter: 20 })
+      await delay(500)
+
+      expect(listener.received).toHaveLength(1)
+      const [name, delayMs] = listener.received[0].split('|')
+      expect(name).toBe(queue)
+      expect(Number(delayMs)).toBeLessThanOrEqual(20_000)
     } finally {
       await listener.close()
     }
@@ -631,7 +661,7 @@ helper.describeListenNotify('listen/notify deferred wake-up', function () {
     // gap-recovery fetch whose next-deferred lookup arms the wake-up timer for ~3s instead of 30s.
     const killer = await helper.getDb()
     try {
-      await killer.executeSql("SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE query LIKE 'LISTEN %'")
+      await terminateListener(killer, ctx.schema)
       await killer.executeSql(
         `INSERT INTO ${ctx.schema}.job (name, state, start_after) VALUES ($1, 'created', ${ctx.schema}.job_now() + interval '3 seconds')`,
         [queue]

@@ -1,6 +1,9 @@
 import { type AbortablePromise, clockDelay } from './tools.ts'
 import type * as types from './types.ts'
 
+// A worker sleeps only when more than this is left of its interval. A shorter wait re-fetches at once.
+const MIN_SLEEP_MS = 100
+
 const WORKER_STATES = {
   created: 'created',
   active: 'active',
@@ -95,6 +98,7 @@ class Worker<T = unknown> {
       // off to normal polling instead of hot-looping in burst mode.
       let fetchedCount = 0
       let nextDueDelay: number | null = null
+      let fetched = false
 
       try {
         this.beenNotified = false
@@ -116,16 +120,17 @@ class Worker<T = unknown> {
           this.jobs = []
         }
 
-        if (!this.stopping && !this.beenNotified && this.getNextDeferredDelay && (this.resolveInterval(fetchedCount) - (Date.now() - started)) > 100) {
-          nextDueDelay = await this.getNextDeferredDelay()
-        }
+        fetched = true
       } catch (err: any) {
-        this.lastErrorOn = this.clock.now()
-        this.lastError = err
+        this.reportError(err, `Queue: ${this.name}, Worker: ${this.id}`)
+      }
 
-        err.message = `${err.message} (Queue: ${this.name}, Worker: ${this.id})`
-
-        this.onError(err)
+      if (fetched && !this.stopping && !this.beenNotified && this.getNextDeferredDelay && (this.resolveInterval(fetchedCount) - (Date.now() - started)) > MIN_SLEEP_MS) {
+        try {
+          nextDueDelay = await this.getNextDeferredDelay()
+        } catch (err: any) {
+          this.reportError(err, `Queue: ${this.name}, Worker: ${this.id}, next deferred job lookup`)
+        }
       }
 
       const duration = Date.now() - started
@@ -135,11 +140,11 @@ class Worker<T = unknown> {
       // Resolve the effective delay each iteration: burst (continuous), NOTIFY backstop, or
       // the base poll (see Manager.work). fetchedCount lets the resolver keep going only while
       // fetches come back full. A short fetch resumes normal polling. A returned interval
-      // <= duration + 100 (0 in burst mode) skips the delay and re-fetches immediately.
+      // <= duration + MIN_SLEEP_MS (0 in burst mode) skips the delay and re-fetches immediately.
       const interval = this.resolveInterval(fetchedCount)
       const remaining = interval - duration
 
-      if (!this.stopping && !this.beenNotified && remaining > 100) {
+      if (!this.stopping && !this.beenNotified && remaining > MIN_SLEEP_MS) {
         if (nextDueDelay !== null && nextDueDelay < remaining) {
           this.scheduleDeferredWakeup(nextDueDelay)
         }
@@ -153,6 +158,13 @@ class Worker<T = unknown> {
     this.stopping = false
     this.stopped = true
     this.state = WORKER_STATES.stopped
+  }
+
+  private reportError (err: any, context: string) {
+    this.lastErrorOn = this.clock.now()
+    this.lastError = err
+    err.message = `${err.message} (${context})`
+    this.onError(err)
   }
 
   private clearDeferredTimer () {

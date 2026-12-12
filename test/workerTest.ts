@@ -203,6 +203,62 @@ describe('worker', function () {
     await worker.stop()
   })
 
+  it('reports a failed next deferred job lookup apart from a failed fetch', async function () {
+    const failed = latch()
+    const errors: string[] = []
+
+    const worker = new Worker<unknown>({
+      id: 'worker-id',
+      workId: 'work-id',
+      name: 'queue',
+      options: {},
+      resolveInterval: () => 60_000,
+      getNextDeferredDelay: async () => { throw new Error('lookup refused') },
+      fetch: async () => [],
+      onFetch: async () => {},
+      onError: (err: any) => {
+        errors.push(err.message)
+        failed.open()
+      },
+      clock: systemClock
+    })
+
+    worker.start()
+    await failed.opened
+    await worker.stop()
+
+    expect(errors).toEqual(['lookup refused (Queue: queue, Worker: worker-id, next deferred job lookup)'])
+  })
+
+  it('skips the next deferred job lookup after a failed fetch', async function () {
+    const failed = latch()
+    const errors: string[] = []
+    let lookups = 0
+
+    const worker = new Worker<unknown>({
+      id: 'worker-id',
+      workId: 'work-id',
+      name: 'queue',
+      options: {},
+      resolveInterval: () => 60_000,
+      getNextDeferredDelay: async () => { lookups++; return null },
+      fetch: async () => { throw new Error('fetch refused') },
+      onFetch: async () => {},
+      onError: (err: any) => {
+        errors.push(err.message)
+        failed.open()
+      },
+      clock: systemClock
+    })
+
+    worker.start()
+    await failed.opened
+    await worker.stop()
+
+    expect(errors).toEqual(['fetch refused (Queue: queue, Worker: worker-id)'])
+    expect(lookups).toBe(0)
+  })
+
   it('notifyDeferred keeps the earliest wake-up timer, ignores out-of-range delays, and clears on stop', async function () {
     const clock = new TestClock(Date.parse('2026-01-01T12:00:00Z'))
     let fetches = 0

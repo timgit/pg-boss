@@ -3681,6 +3681,27 @@ interface InsertJobsOptions {
 // a job for a queue deleted after the caller cached it still reaches q_fkey and fails there (23503),
 // rather than producing no row, which would read the same as a singleton or throttle refusal. The
 // fallbacks never apply to a queue that exists, since its own columns are NOT NULL.
+
+// A job wakes workers through NOTIFY when it can run now or is due within this cutoff. A worker drops
+// a hint past its backstop poll, which is 30 seconds by default, and finds a later job through its
+// lookup before it sleeps. Postgres commits a transaction that sent a NOTIFY on its own, without
+// group commit, which makes a NOTIFY for a job no worker acts on pure cost.
+const NOTIFY_DEFERRED_CUTOFF = "interval '30 seconds'"
+
+// The NOTIFY payload for a set of rows: the bare queue name when one can run now, or
+// `name|<delayMs>` for the earliest start_after.
+function notifyPayload (schema: string, name: string, startAfter: string): string {
+  return `CASE
+          WHEN bool_or(${startAfter} <= ${schema}.job_now()) THEN ${name}
+          ELSE ${name} || '|' || CAST(CEIL(EXTRACT(EPOCH FROM (MIN(${startAfter}) - ${schema}.job_now())) * 1000) AS bigint)
+        END`
+}
+
+// True for a set of rows when one of them can run now or is due within the cutoff. Over no rows
+// bool_or() is null, which sends nothing.
+function notifyDue (schema: string, startAfter: string): string {
+  return `bool_or(${startAfter} <= ${schema}.job_now() + ${NOTIFY_DEFERRED_CUTOFF})`
+}
 export function insertJobs (schema: string, { table, name, returnId = true, notify = false, slots = false, upsertByKey = false }: InsertJobsOptions) {
   // When notify is enabled we always RETURN start_after so the wrapper below can gate
   // the NOTIFY on immediate availability, regardless of whether the caller wants ids.
@@ -3717,12 +3738,10 @@ export function insertJobs (schema: string, { table, name, returnId = true, noti
     return insert
   }
 
-  // Fire a single transactional NOTIFY (committed atomically with the insert): bare queue name when
-  // at least one inserted row is immediately runnable, or `name|<delayMs>` (earliest future
-  // start_after relative to job_now()) when all inserted rows are deferred. Nothing fires when
-  // ON CONFLICT skipped every row. The `notified` CTE is referenced from the final WHERE so
-  // Postgres actually evaluates it; HAVING count(*) > 0 emits at most one row. The comparator
-  // shapes the output rows to honor returnId without changing notify behavior.
+  // Sends one NOTIFY, committed with the insert, when an inserted row can run now or is due within
+  // NOTIFY_DEFERRED_CUTOFF. Nothing is sent when ON CONFLICT skipped every row. The final WHERE
+  // references the `notified` CTE, which makes Postgres evaluate it. The aggregate emits at most one
+  // row. The comparator shapes the output rows to honor returnId without changing the NOTIFY.
   const comparator = returnId ? '>= 0' : '< 0'
 
   return `
@@ -3730,15 +3749,9 @@ export function insertJobs (schema: string, { table, name, returnId = true, noti
       ${insert}
     ),
     notified AS (
-      SELECT pg_notify(
-        ${notifyChannelSql(schema)},
-        CASE
-          WHEN bool_or(start_after <= ${schema}.job_now()) THEN '${name}'
-          ELSE '${name}|' || CAST(CEIL(EXTRACT(EPOCH FROM (MIN(start_after) - ${schema}.job_now())) * 1000) AS bigint)
-        END
-      )
+      SELECT pg_notify(${notifyChannelSql(schema)}, ${notifyPayload(schema, `'${name}'`, 'start_after')})
       FROM ins
-      HAVING count(*) > 0
+      HAVING ${notifyDue(schema, 'start_after')}
     )
     SELECT id FROM ins WHERE (SELECT count(*) FROM notified) ${comparator}
   `
@@ -3810,16 +3823,11 @@ export function sendScheduledJobs (schema: string, notify: string[] = [], { next
 
   const notified = notify.length > 0
     ? `, notified AS (
-      SELECT pg_notify(
-        ${notifyChannelSql(schema)},
-        CASE
-          WHEN bool_or(start_after <= ${schema}.job_now()) THEN name
-          ELSE name || '|' || CAST(CEIL(EXTRACT(EPOCH FROM (MIN(start_after) - ${schema}.job_now())) * 1000) AS bigint)
-        END
-      )
+      SELECT pg_notify(${notifyChannelSql(schema)}, ${notifyPayload(schema, 'name', 'start_after')})
       FROM ins
       WHERE name = ANY(${serializeArrayParam(notify)})
       GROUP BY name
+      HAVING ${notifyDue(schema, 'start_after')}
     )`
     : ''
 
@@ -4879,9 +4887,9 @@ export function retryJobs (schema: string, table: string) {
 // function does not exist on CockroachDB), so an update that carries just
 // `data` never clobbers an existing start_after/priority/etc. Targeting is by id or
 // singleton_key; when by key, `match` picks which of several pre-active matches to edit
-// (newest/oldest = one row via ORDER BY + LIMIT; all = every match). When `notify` is set the
-// edit emits a single pg_notify iff a touched row ends up runnable (start_after <= ${schema}.job_now()),
-// closing the wake-up gap for jobs pulled forward. Callers needing insert-on-miss compose this
+// (newest/oldest = one row via ORDER BY + LIMIT; all = every match). When `notify` is set, the edit
+// sends one NOTIFY when a touched row can run now, or when the update set startAfter and the row is
+// due within NOTIFY_DEFERRED_CUTOFF. Callers needing insert-on-miss compose this
 // with insertJobs (see Manager.upsert).
 //
 // Two guards inside are easy to read as incidental. When only startAfter moves, keep_until slides by
@@ -4910,16 +4918,10 @@ export function updateJob (schema: string, table: string, name: string, by: 'id'
 
   const tail = notify
     ? `, notified AS (
-      SELECT pg_notify(
-        ${notifyChannelSql(schema)},
-        CASE
-          WHEN bool_or(upd.start_after <= ${schema}.job_now()) THEN '${name}'
-          ELSE '${name}|' || CAST(CEIL(EXTRACT(EPOCH FROM (MIN(upd.start_after) - ${schema}.job_now())) * 1000) AS bigint)
-        END
-      )
+      SELECT pg_notify(${notifyChannelSql(schema)}, ${notifyPayload(schema, `'${name}'`, 'upd.start_after')})
       FROM upd, o
       WHERE upd.start_after <= ${schema}.job_now() OR (o.data -> 'startAfter') IS NOT NULL
-      HAVING count(*) > 0
+      HAVING ${notifyDue(schema, 'upd.start_after')}
     )
     SELECT id FROM upd WHERE (SELECT count(*) FROM notified) >= 0`
     : `
