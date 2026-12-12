@@ -354,6 +354,51 @@ describe('failure', function () {
     expect(nextCopy.data.key).toBe(ctx.schema)
   })
 
+  it('dead letter copy of a keyless job into a key_strict_fifo queue keeps a null policy', async function () {
+    ctx.boss = await helper.start({ ...ctx.bossConfig, noDefault: true })
+
+    const deadLetter = `${ctx.schema}_dlq`
+
+    await ctx.boss.createQueue(deadLetter, { policy: 'key_strict_fifo' })
+    await ctx.boss.createQueue(ctx.schema, { deadLetter, retryLimit: 0 })
+
+    const jobId = await ctx.boss.send(ctx.schema)
+    assertTruthy(jobId)
+
+    await ctx.boss.fetch(ctx.schema)
+    const result = await ctx.boss.fail(ctx.schema, jobId)
+    expect(result.affected).toBe(1)
+
+    const dlq = await helper.findJobs(ctx.schema, 'name = $1 and source_id = $2', [deadLetter, jobId])
+    expect(dlq.rows.length).toBe(1)
+    expect(dlq.rows[0].policy).toBeNull()
+  })
+
+  it('dead letter copy that collides under the dead letter queue policy is not inserted', async function () {
+    ctx.boss = await helper.start({ ...ctx.bossConfig, noDefault: true })
+
+    const deadLetter = `${ctx.schema}_dlq`
+
+    await ctx.boss.createQueue(deadLetter, { policy: 'exclusive' })
+    await ctx.boss.createQueue(ctx.schema, { deadLetter, retryLimit: 0 })
+
+    await ctx.boss.send(ctx.schema)
+    await ctx.boss.send(ctx.schema)
+
+    const jobs = await ctx.boss.fetch(ctx.schema, { batchSize: 2 })
+    expect(jobs.length).toBe(2)
+
+    for (const job of jobs) {
+      expect((await ctx.boss.fail(ctx.schema, job.id)).affected).toBe(1)
+    }
+
+    const failed = await helper.findJobs(ctx.schema, 'name = $1 and state = $2', [ctx.schema, 'failed'])
+    expect(failed.rows.length).toBe(2)
+
+    const copies = await helper.findJobs(ctx.schema, 'name = $1', [deadLetter])
+    expect(copies.rows.length).toBe(1)
+  })
+
   it('redrive tolerates destination policy collisions instead of aborting the batch', async function () {
     ctx.boss = await helper.start({ ...ctx.bossConfig, noDefault: true })
 

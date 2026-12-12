@@ -88,7 +88,9 @@ Each policy except `standard` has a unique index on the queue name and `singleto
 
 * **deadLetter**, string
 
-  When a job fails after all its retries, pg-boss copies its payload into the queue named here. The copy is a job on the dead letter queue and runs under *that* queue's configuration. Its retry, retention, expiration, and heartbeat settings come from the dead letter queue. Ordering weight and group concurrency limits still apply, because the copy keeps the original job's `priority`, `singletonKey`, and `group`. The dead-lettered job also records its source in the `sourceName`, `sourceId`, `sourceCreatedOn`, `sourceRetryCount`, and `sourceOutput` fields. Its `sourceRootId` field names the first job in the chain and survives any number of redrives. See [`redrive()`](jobs#redrive-name-options).
+  When a job fails after all its retries, pg-boss copies its payload into the queue named here. The copy is a job on the dead letter queue and runs under *that* queue's configuration. Its policy, its own `deadLetter`, and its retry, retention, expiration, and heartbeat settings come from the dead letter queue. Ordering weight and group concurrency limits still apply, because the copy keeps the original job's `priority`, `singletonKey`, and `group`. The dead-lettered job also records its source in the `sourceName`, `sourceId`, `sourceCreatedOn`, `sourceRetryCount`, and `sourceOutput` fields. Its `sourceRootId` field names the first job in the chain and survives any number of redrives. See [`redrive()`](jobs#redrive-name-options).
+
+  A dead letter queue whose policy limits queued jobs, such as `exclusive`, doesn't create a copy that collides with a job it already holds, as `send()` wouldn't. The failed job then stays in its own queue until its `deleteAfterSeconds` passes. A `key_strict_fifo` dead letter queue fetches only copies of jobs that have a `singletonKey`. A copy without a key stays queued.
 
 * **warningQueueSize**, int
 

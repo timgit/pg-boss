@@ -3935,6 +3935,10 @@ function retentionWindow (keepUntil: string, startAfter: string): string {
 // A retry moves keep_until by the same amount as start_after, as updateJob does, so the deletion
 // sweep never removes a job that is waiting for its retry. The new start_after is computed once in
 // the lateral join because the backoff calls random().
+//
+// The dead letter copy takes the dead letter queue's policy (see deadLetterPolicy). Under a policy
+// that limits queued jobs, a copy that collides with one already there is not inserted, as send()
+// into that queue would not insert it.
 function failJobsBody (schema: string, table: string, where: string, output: string, forceTerminal = false) {
   const state = forceTerminal
     ? `'${JOB_STATES.failed}'::${schema}.job_state`
@@ -4147,7 +4151,7 @@ function failJobsBody (schema: string, table: string, where: string, output: str
         r.group_id,
         r.group_tier,
         q.heartbeat_seconds,
-        q.policy,
+        ${deadLetterPolicy('r.singleton_key')},
         q.dead_letter,
         q.retry_delay_max,
         r.name,
@@ -4388,13 +4392,20 @@ export function insertRetryJob (schema: string, table: string): string {
   `
 }
 
+// A key_strict_fifo job needs a singleton key (job_key_strict_fifo_singleton_key_check), and a job
+// sent to another policy often has none. A keyless copy keeps a null policy instead, which a
+// key_strict_fifo fetch doesn't return. `singletonKey` is the copy's singleton key expression.
+function deadLetterPolicy (singletonKey: string): string {
+  return `CASE WHEN q.policy = '${QUEUE_POLICIES.key_strict_fifo}' AND ${singletonKey} IS NULL THEN NULL ELSE q.policy END`
+}
+
 export function insertDeadLetterJob (schema: string): string {
   return `
     INSERT INTO ${schema}.job (name, data, priority, retry_limit, retry_backoff, retry_delay, start_after, created_on, keep_until, deletion_seconds,
       expire_seconds, singleton_key, group_id, group_tier, heartbeat_seconds, policy, dead_letter, retry_delay_max,
       source_name, source_id, source_created_on, source_retry_count, source_output, source_root_id, trace_context)
     SELECT $1, $2::text::jsonb, $9, q.retry_limit, q.retry_backoff, q.retry_delay, ${schema}.job_now(), ${schema}.job_now(), ${schema}.job_now() + q.retention_seconds * interval '1s', q.deletion_seconds,
-      q.expire_seconds, $8, $10, $11, q.heartbeat_seconds, q.policy, q.dead_letter, q.retry_delay_max,
+      q.expire_seconds, $8, $10, $11, q.heartbeat_seconds, ${deadLetterPolicy('$8::text')}, q.dead_letter, q.retry_delay_max,
       $4, $5, $6, $7, $3::text::jsonb, COALESCE($12::uuid, $5::uuid), $13::text::jsonb
     FROM ${schema}.queue q WHERE q.name = $1
     ON CONFLICT DO NOTHING
