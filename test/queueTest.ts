@@ -13,6 +13,21 @@ describe('queues', function () {
     await expect(ctx.boss.deleteQueue(`${ctx.schema}_missing`)).resolves.toBeUndefined()
   })
 
+  it('createQueue() and updateQueue() treat options set to undefined as not set', async function () {
+    ctx.boss = await helper.start({ ...ctx.bossConfig, noDefault: true })
+
+    await ctx.boss.createQueue(ctx.schema, { retryLimit: undefined, deadLetter: undefined, policy: undefined })
+    const created = await ctx.boss.getQueue(ctx.schema)
+    assertTruthy(created)
+    expect(created.policy).toBe('standard')
+
+    await ctx.boss.updateQueue(ctx.schema, { retryLimit: 5, deadLetter: undefined, retryDelay: undefined })
+    const updated = await ctx.boss.getQueue(ctx.schema)
+    expect(updated?.retryLimit).toBe(5)
+
+    await expect(ctx.boss.updateQueue(ctx.schema, { retryLimit: undefined })).rejects.toThrow('no properties found to update')
+  })
+
   it('loads a queue another instance created on its first use', async function () {
     ctx.boss = await helper.start({ ...ctx.bossConfig, noDefault: true })
     const other = await helper.start({ ...ctx.bossConfig, noDefault: true })

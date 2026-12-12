@@ -5,6 +5,7 @@ import { serve } from '@hono/node-server'
 import type { ServerBuild } from 'react-router'
 import { createHonoApp } from '~/server'
 import { createDashboardHandler } from '~/handler'
+import type { ProSite } from '~/lib/pro-contract'
 
 // A real build with one action, so the request goes through React Router's origin check.
 const build = {
@@ -16,7 +17,7 @@ const build = {
   future: {},
   routeDiscovery: { mode: 'initial' },
   assets: { url: '/assets/manifest-1.js', version: '1', entry: { module: '/assets/entry.client-1.js', imports: [], css: [] }, routes: {} },
-  entry: { module: { default: async (_request: Request, status: number) => new Response('rendered', { status }) } },
+  entry: { module: { default: async (_request: Request, status: number) => new Response('rendered', { status }), serverOverlay: {} } },
   // The action reads its form, so a body the origin rewrite loses fails here rather than in production.
   routes: { root: { id: 'root', path: '', module: { default: () => null, action: async ({ request }: { request: Request }) => ({ ok: (await request.formData()).get('intent') === 'retry' }) } } },
 } as unknown as ServerBuild
@@ -85,6 +86,37 @@ describe('PGBOSS_DASHBOARD_SITE_URL', () => {
     expect(res.status).toBe(400)
   })
 
+  it('tells the overlay the site URL with the base path, for links built without a request', () => {
+    const told = (options: { basePath?: string } = {}) => {
+      let site: ProSite | undefined
+      createHonoApp({ build, mode: 'production', ...options, overlay: { server: (_app, given) => { site = given } } })
+      return site!.url
+    }
+
+    expect(told()).toBeNull()
+    vi.stubEnv('PGBOSS_DASHBOARD_SITE_URL', 'https://pgboss.example.com')
+    expect(told()).toBe('https://pgboss.example.com')
+    expect(told({ basePath: '/queues' })).toBe('https://pgboss.example.com/queues')
+  })
+
+  it('tells the overlay the mount path and the schemas the pages read, not the environment', () => {
+    vi.stubEnv('DATABASE_URL', 'postgres://localhost/host_app')
+    const orders = { id: 'orders', name: 'Orders', url: 'postgres://localhost/orders', schema: 'pgboss' }
+    let site: ProSite | undefined
+    const server = (_app: unknown, given: ProSite) => { site = given }
+
+    createHonoApp({ build, mode: 'production', basePath: '/admin/queues', schemas: [orders], overlay: { server } })
+    expect(site!.basePath).toBe('/admin/queues')
+    expect(site!.schemas()).toEqual([orders])
+
+    createHonoApp({ build, mode: 'production', overlay: { server } })
+    expect(site!.basePath).toBe('')
+
+    // Loaded per request, the build's basename is not known yet.
+    createHonoApp({ build: () => build, mode: 'development', overlay: { server } })
+    expect(site!.basePath).toBeNull()
+  })
+
   it('applies to a build loaded per request, as the dev server passes it', async () => {
     vi.stubEnv('PGBOSS_DASHBOARD_SITE_URL', 'https://pgboss.example.com')
 
@@ -145,7 +177,7 @@ describe('createDashboardHandler siteUrl', () => {
   }))
 
   it('runs an action from the site origin the option names', async () => {
-    const handler = createDashboardHandler({ databases: [{ url: 'postgres://host/app' }], siteUrl: 'https://pgboss.example.com' })
+    const handler = createDashboardHandler({ schemas: [{ url: 'postgres://host/app' }], siteUrl: 'https://pgboss.example.com' })
 
     expect((await post(handler)).status).toBe(200)
     await handler.close()
@@ -154,7 +186,7 @@ describe('createDashboardHandler siteUrl', () => {
   it('ignores PGBOSS_DASHBOARD_SITE_URL: only the option applies', async () => {
     vi.stubEnv('PGBOSS_DASHBOARD_SITE_URL', 'https://pgboss.example.com')
     vi.spyOn(console, 'log').mockImplementation(() => {})
-    const handler = createDashboardHandler({ databases: [{ url: 'postgres://host/app' }] })
+    const handler = createDashboardHandler({ schemas: [{ url: 'postgres://host/app' }] })
 
     expect((await post(handler)).status).toBe(400)
     await handler.close()

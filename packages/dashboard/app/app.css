@@ -9,8 +9,8 @@
  * `.gitignore`, which is why it has to be written out.
  *
  * Carried here rather than appended by the Pro build, which meant editing a
- * tracked file on every mount: naming a path that does not exist is inert, so
- * free builds are unaffected.
+ * tracked file on every mount. Naming a path that does not exist is inert, and
+ * a build without Pro is unaffected.
  */
 @source "./pro";
 
@@ -67,8 +67,8 @@
   --color-gray-900: #181b21;
   --color-gray-950: #0e1014;
 
-  --font-sans: "Geist", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
-  --font-mono: "Geist Mono", ui-monospace, "SF Mono", "JetBrains Mono", Menlo, Consolas, monospace;
+  --font-sans: "Geist Variable", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+  --font-mono: "Geist Mono Variable", ui-monospace, "SF Mono", "JetBrains Mono", Menlo, Consolas, monospace;
 
   /* Indeterminate loading bar. Declared as a theme animation (with its
      keyframes inside @theme) so Tailwind generates `animate-loading-bar`
@@ -174,6 +174,23 @@
   /* ---- Chart / track ---- */
   --chart-track: var(--neutral-100);
   --chart-muted: var(--neutral-200);
+
+  /* ---- Throughput series (/stats). Arrived and finishing are the pair
+     read against each other: amber and blue stay apart for protan and
+     deutan viewers, where amber and green do not. Fixed, not themed by
+     the color-theme picker, so a chart reads the same in every theme. ---- */
+  --stats-arrived: #b86d00;
+  --stats-finishing: #1f6fb2;
+  --stats-failed: #c5302b;
+  --stats-ready: #6a4bc9;
+  /* Blocked by a flow parent, between Ready and Deferred on a queue's counts over time. */
+  --stats-blocked: #c2417a;
+  --stats-previous-band: rgba(24, 27, 33, 0.035);
+  --stats-gap-ahead: rgba(223, 138, 5, 0.20);
+  --stats-gap-behind: rgba(31, 111, 178, 0.10);
+
+  /* ---- The server's connections on /instances: pg-boss's against every other app's. ---- */
+  --conn-used: #1f6fb2;
 
   /* ---- Job lifecycle (the core product motif) ---- */
   --state-created-fg: var(--neutral-600);
@@ -281,6 +298,15 @@
 
   --chart-track: rgba(255, 255, 255, 0.07);
   --chart-muted: #2c3340;
+  --stats-arrived: #c2821f;
+  --stats-finishing: #5897e0;
+  --stats-failed: #f2918d;
+  --stats-ready: #a58ff0;
+  --stats-blocked: #f08bb4;
+  --stats-previous-band: rgba(255, 255, 255, 0.035);
+  --stats-gap-ahead: rgba(240, 179, 87, 0.18);
+  --stats-gap-behind: rgba(88, 151, 224, 0.10);
+  --conn-used: #5897e0;
 
   --state-created-fg: #c2c9d4;  --state-created-bg: rgba(154, 163, 178, 0.14);  --state-created-dot: var(--neutral-400);
   --state-active-fg: #9fb6ff;   --state-active-bg: rgba(59, 102, 245, 0.18);    --state-active-dot: var(--primary-400);
@@ -498,8 +524,8 @@
  *
  * Space Grotesk Bold is the face the `pgb` letterforms inside the mark's square
  * are drawn from, so the name and the logo are one set of letters rather than
- * two that happen to sit together. Loaded with Geist in `root.tsx`; the stack
- * falls through to the UI face while it arrives.
+ * two that happen to sit together. Its seven glyphs are inlined above. The
+ * stack falls back to the UI face for any other letter.
  */
 .pgboss-wordmark {
   font-family: "Space Grotesk", var(--font-sans);
@@ -595,6 +621,12 @@
    --default-font-family at --font-sans.
    ============================================================ */
 @layer base {
+  /* The scrollbar's room is kept even when a page fits, so a page growing past
+     the window does not narrow the layout and reflow everything on it. */
+  html {
+    scrollbar-gutter: stable;
+  }
+
   body {
     background-color: var(--surface-app);
     color: var(--text-primary);
@@ -620,6 +652,11 @@
   font-family: var(--font-mono);
   font-variant-numeric: tabular-nums;
   font-feature-settings: "tnum" 1, "zero" 1, "ss01" 1;
+}
+
+/* A bar whose share is of the host, not of a container limit. */
+@utility pgb-host-bar {
+  background: repeating-linear-gradient(135deg, var(--text-tertiary) 0 2px, transparent 2px 4px);
 }
 
 /* Uppercase eyebrow micro-label. */

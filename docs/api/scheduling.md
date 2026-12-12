@@ -1,26 +1,26 @@
 # Scheduling
 
-Jobs may be created automatically based on a cron expression or an [RRULE](#rrule-expressions). As with other cron-based systems, at least one instance needs to be running for scheduling to work. In order to reduce the amount of evaluations, schedules are checked every 30 seconds and a job is filed under the minute its occurrence falls in. A schedule therefore sends at most one job a minute, and a job can be created up to one check interval after its occurrence. The exception is a schedule set to `precision: 'second'` whose cron expression names a second other than 0, which sends a job for every occurrence. See [Schedules with second precision](#schedules-with-second-precision).
+pg-boss can create jobs on a schedule from a cron expression or an [RRULE](#rrule-expressions). As with other cron-based systems, at least one instance must be running for scheduling to work. To keep evaluations down, pg-boss checks schedules every 30 seconds and files each job under the minute its occurrence falls in. A schedule sends at most one job a minute. A job can be created up to one check interval after its occurrence. The exception is a schedule set to `precision: 'second'` whose cron expression names a second other than 0, which sends a job for every occurrence. See [Schedules with second precision](#schedules-with-second-precision).
 
-The 5-placeholder cron format runs on the minute, so this runs at 3:30 am every day
+The 5-placeholder cron format runs on the minute. This expression runs at 3:30 am every day:
 
 ```
 30 3 * * *
 ```
 
-and the 6-placeholder format adds a seconds field in front, so this runs at 3:30:30 am every day
+The 6-placeholder format adds a seconds field in front. This expression runs at 3:30:30 am every day:
 
 ```
 30 30 3 * * *
 ```
 
-To change how often schedules are checked, you can set `cronMonitorIntervalSeconds`. `cronWorkerIntervalSeconds` is deprecated and has no effect.
+Set `cronMonitorIntervalSeconds` to change how often schedules are checked. `cronWorkerIntervalSeconds` is deprecated and has no effect.
 
 A schedule sends jobs only for occurrences after it was stored, or after its expression, time zone or precision last changed. A `* * * * *` schedule stored at 12:00:30 sends its first job for 12:01. Storing the same definition again, as a deployment does on every boot, changes nothing.
 
-In order mitigate clock skew and drift, every 10 minutes the clocks of each instance are compared to the database server's clock. The skew, if any, is stored and used as an offset during cron evaluation to ensure all instances are synchronized. Each schedule records the latest occurrence it has sent, and the statement that sends a job moves that record in the same step. Two instances therefore cannot send the same occurrence.
+To limit clock skew and drift, every 10 minutes each instance compares its clock to the database server's clock. pg-boss stores any skew and uses it as an offset during cron evaluation to keep all instances synchronized. Each schedule records the latest occurrence it has sent, and the statement that sends a job moves that record in the same step. Two instances therefore can't send the same occurrence.
 
-If needed, the default clock monitoring interval can be adjusted using `clockMonitorIntervalSeconds`. Cron evaluation reads the time from the instance's [`clock`](./constructor.md#clock) option, so a [`TestClock`](./testing.md#controlling-time) can move a schedule to its next occurrence without waiting for it. Additionally, to disable scheduling on an instance completely, use the following in the constructor options.
+Set `clockMonitorIntervalSeconds` to change the clock monitoring interval. Because cron evaluation reads the time from the instance's [`clock`](./constructor.md#clock) option, a [`TestClock`](./testing.md#controlling-time) can move a schedule to its next occurrence without waiting for it. To turn scheduling off on an instance, pass this in the constructor options.
 
 ```js
 {
@@ -28,7 +28,7 @@ If needed, the default clock monitoring interval can be adjusted using `clockMon
 }
 ```
 
-For more cron documentation and examples see the docs for the [cron-parser package](https://www.npmjs.com/package/cron-parser).
+For more cron documentation and examples, see the docs for the [cron-parser package](https://www.npmjs.com/package/cron-parser).
 
 ## Schedules with second precision
 
@@ -56,16 +56,16 @@ Worth knowing before using one:
 
 ## RRULE expressions
 
-An expression carrying a `FREQ=` part, or a line that opens with an iCalendar property such as `DTSTART` or `RRULE`, is read as a recurrence rule as defined in [RFC 5545](https://datatracker.ietf.org/doc/html/rfc5545#section-3.3.10) and evaluated by [rrule-temporal](https://www.npmjs.com/package/rrule-temporal). Everything else is a cron expression, which cannot be mistaken for a rule since no cron field contains `=`, `:` or `;`.
+pg-boss reads an expression as a recurrence rule, as defined in [RFC 5545](https://datatracker.ietf.org/doc/html/rfc5545#section-3.3.10), when it has a `FREQ=` part or a line that opens with an iCalendar property such as `DTSTART` or `RRULE`. [rrule-temporal](https://www.npmjs.com/package/rrule-temporal) evaluates it. Everything else is a cron expression. A cron expression can't be mistaken for a rule, because no cron field contains `=`, `:` or `;`.
 
-Rules cover the schedules cron cannot express: the last Friday of the month, every second Monday, a schedule that stops on a date or after a number of runs.
+Rules cover the schedules cron can't express: the last Friday of the month, every second Monday, a schedule that stops on a date or after a number of runs.
 
 ```js
 // 5pm on the last Friday of the month, Chicago time
 await boss.schedule('report', 'FREQ=MONTHLY;BYDAY=-1FR;BYHOUR=17', null, { tz: 'America/Chicago' })
 ```
 
-The expression is either the rule on its own, as above, or the recurrence lines of a calendar entry: a `DTSTART` line, the `RRULE` line, and optional `RDATE` and `EXDATE` lines. Paste those lines rather than a whole export, since a `UID`, a `SUMMARY` or the `BEGIN` and `END` lines around them say nothing about when a job should run and are rejected:
+The expression is either the rule on its own, as above, or the recurrence lines of a calendar entry: a `DTSTART` line, the `RRULE` line, and optional `RDATE` and `EXDATE` lines. Paste only those lines. `schedule()` rejects the rest of an export, such as a `UID`, a `SUMMARY` or the `BEGIN` and `END` lines around them, because they say nothing about when a job should run.
 
 ```js
 await boss.schedule('standup', [
@@ -77,48 +77,48 @@ await boss.schedule('standup', [
 
 * **Time zone**
 
-  `DTSTART` decides it when it names one, as `DTSTART;TZID=Europe/Berlin:20260901T090000` does. Otherwise the `tz` option does, so `FREQ=DAILY;BYHOUR=9` with `tz: 'America/Chicago'` runs at nine in Chicago, across daylight saving transitions.
+  When `DTSTART` names a time zone, as `DTSTART;TZID=Europe/Berlin:20260901T090000` does, the rule uses it. Otherwise the `tz` option sets the zone. With `tz: 'America/Chicago'`, `FREQ=DAILY;BYHOUR=9` runs at nine in Chicago through every daylight saving transition.
 
 * **DTSTART**
 
-  A rule that carries no `DTSTART` is anchored on 1970-01-01T00:00:00 in the schedule's time zone, the same anchor in every instance and every release. That anchor is what an `INTERVAL` counts from, so `FREQ=HOURLY;INTERVAL=6` runs every six hours from midnight on the epoch. Supply a `DTSTART` to choose the phase yourself. `COUNT` is rejected without one, since counting from the epoch leaves a rule with nothing left to send.
+  A rule with no `DTSTART` is anchored on 1970-01-01T00:00:00 in the schedule's time zone. The anchor is the same in every instance and every release. `FREQ=HOURLY;INTERVAL=6` runs every six hours from midnight on the epoch, because an `INTERVAL` counts from that anchor. Supply a `DTSTART` to choose the phase yourself. pg-boss rejects `COUNT` without a `DTSTART`, since counting from the epoch leaves a rule with nothing left to send.
 
-  An `HOURLY`, `MINUTELY` or `SECONDLY` `INTERVAL` counts elapsed time rather than clock time, and the epoch anchor falls in standard time, so in a zone that observes daylight saving the local time of those occurrences moves with the offset: `FREQ=HOURLY;INTERVAL=6` with `tz: 'America/Chicago'` lands on 00:00, 06:00, 12:00 and 18:00 in January and on 01:00, 07:00, 13:00 and 19:00 in July. Name the hours to pin them to the clock instead. `FREQ=DAILY;BYHOUR=0,6,12,18` holds across a transition, as `0 */6 * * *` does.
+  An `HOURLY`, `MINUTELY` or `SECONDLY` `INTERVAL` counts elapsed time instead of clock time. Because the epoch anchor falls in standard time, the local time of those occurrences moves with the offset in a zone that observes daylight saving. `FREQ=HOURLY;INTERVAL=6` with `tz: 'America/Chicago'` lands on 00:00, 06:00, 12:00 and 18:00 in January and on 01:00, 07:00, 13:00 and 19:00 in July. To pin the hours to the clock, name them. `FREQ=DAILY;BYHOUR=0,6,12,18` holds across a transition, as `0 */6 * * *` does.
 
 * **Finite rules**
 
-  `UNTIL` and `COUNT` are honored. Once the last occurrence has passed, the schedule stays in the table and sends nothing further. A rule that has nothing left to send when `schedule()` is called is rejected instead of stored, since a schedule that quietly does nothing is a failure nobody sees.
+  pg-boss honors `UNTIL` and `COUNT`. Once the last occurrence has passed, the schedule stays in the table and sends nothing more. `schedule()` rejects a rule that has nothing left to send instead of storing it, since a schedule that quietly does nothing is a failure nobody sees.
 
 * **Resolution**
 
-  Schedules are checked every 30 seconds, and a job is filed under the minute its occurrence falls in, so a rule finer than a minute, such as `FREQ=SECONDLY` or a `BYSECOND` list, sends one job for each minute that holds an occurrence. Only a cron expression with a seconds field, on a schedule set to `precision: 'second'`, is [evaluated every second](#schedules-with-second-precision). Two occurrences in separate minutes both send, however close together they are: an `RDATE` seconds before one of an hourly rule's own occurrences produces two jobs, not one.
+  pg-boss checks schedules every 30 seconds and files a job under the minute its occurrence falls in. A rule finer than a minute, such as `FREQ=SECONDLY` or a `BYSECOND` list, sends one job for each minute that holds an occurrence. Only a cron expression with a seconds field, on a schedule set to `precision: 'second'`, is [evaluated every second](#schedules-with-second-precision). Two occurrences in separate minutes both send, no matter how close together they are. For example, an `RDATE` seconds before one of an hourly rule's own occurrences produces two jobs.
 
 * **Stored format**
 
-  `schedule()` decides which format an expression is in, once, and stores the answer in the schedule table's `kind` column (`cron` or `rrule`); `getSchedules()` returns it. Every pass reads the expression the way that column says, so the format cannot be settled one way at validation and another way later. A row written straight into the table with SQL has to name its own kind, since the column defaults to `cron`, which is what every schedule stored before rules existed is.
+  `schedule()` works out which format an expression is in once and stores the answer in the schedule table's `kind` column (`cron` or `rrule`). `getSchedules()` returns that column. Validation and later passes can't read the format differently, because every pass reads the expression the way the column says. A row written straight into the table with SQL has to name its own kind, because the column defaults to `cron` (the format of every schedule stored before rules existed).
 
-  The column is a hint rather than a verdict. When an expression cannot be read the way the column says, and is written the other way, the pass reads it the way it is written and corrects the column. So a row that has lost its label, to a schema rollback and re-upgrade or to an upsert from an instance too old to know the column, keeps firing instead of sitting there looking valid.
+  The column is only a hint. When an expression can't be read the way the column says but is written in the other format, the pass reads it as written and corrects the column. So a row that lost its label keeps firing. The label can be lost to a schema rollback and re-upgrade, or to an upsert from an instance whose release predates the column.
 
-A rule is understood by any instance running a release that supports one. During a rolling upgrade an instance still on an older release reads the expression as cron, cannot parse it, and reports an [`invalid_schedule`](./events.md#warning) warning until it is replaced, so rule schedules are best added once the deployment is upgraded.
+Any instance on a release that supports rules can read a rule. During a rolling upgrade, an instance still on an older release reads the expression as cron, can't parse it, and reports an [`invalid_schedule`](./events.md#warning) warning until the instance is replaced. Add rule schedules once the deployment is upgraded.
 
-`schedule()` validates the expression, so a rule that would be read differently than it was meant is rejected before it reaches the table:
+`schedule()` validates the expression. A rule that would be read differently than it was meant is rejected before it reaches the table:
 
 * an unknown part such as `BYHOURS=9`, or an unknown property such as `DTSRAT`, which a parser drops before evaluating the rest
-* a value out of range, such as `BYHOUR=25` or the `25` in `BYHOUR=9,25`, which a parser drops just as quietly
+* a value out of range, such as `BYHOUR=25` or the `25` in `BYHOUR=9,25`, which a parser also drops quietly
 * a part named twice, such as `BYHOUR=9;BYHOUR=17`, where the second replaces the first rather than widening it
 * an expression with no `RRULE` to recur on, such as `DTSTART` and `RDATE` lines on their own
 * a second `DTSTART` or `RRULE`
 * an `RDATE` or `EXDATE` given as a date where `DTSTART` is a date time, which excludes or adds midnight rather than the occurrence it names
 * the combinations RFC 5545 forbids outright, such as `BYMONTHDAY` with a weekly frequency
-* a time zone no evaluation can use, reported in the same words a cron schedule reports it in
+* a time zone no evaluation can use, which `schedule()` reports in the same words as for a cron schedule
 
 ## Catch-up after an outage
 
-A pass sends the occurrences of the preceding 60 seconds, so an occurrence that came due while no instance was running a pass is not sent at all: a deployment that was down, or between deploys, for an hour never sends what that hour held. The `missed` option decides what a schedule does about that.
+A pass sends the occurrences of the preceding 60 seconds. An occurrence that came due while no instance was running a pass isn't sent. A deployment that was down or between deploys for an hour doesn't send what that hour held. The `missed` option sets what a schedule does about missed occurrences.
 
 | `missed` | What a schedule sends for a gap |
 | --- | --- |
-| `skip` | Nothing. The default, and what every earlier release did |
+| `skip` | Nothing. The default |
 | `once` | One job, for the most recent occurrence since the gap opened, however many were missed |
 
 ```js
@@ -126,21 +126,21 @@ A pass sends the occurrences of the preceding 60 seconds, so an occurrence that 
 await boss.schedule('report', '0 3 * * *', null, { missed: 'once' })
 ```
 
-The gap runs from the last time any instance ran a cron pass, which pg-boss records on its version row, to the moment the due window opens. Passes run every `cronMonitorIntervalSeconds` (30 by default, 45 at the ceiling) against a 60-second window, so a deployment that keeps running has no gap and the option costs it nothing. A gap opens when the passes stop: the deployment is down, in the middle of a deploy, or running with `schedule: false`.
+The gap runs from the last time any instance ran a cron pass to the moment the due window opens. pg-boss records the time of that last pass on its version row. Passes run every `cronMonitorIntervalSeconds` (30 by default, 45 at the ceiling) against a 60-second window. A deployment that keeps running has no gap, which means the option costs it nothing. A gap opens when the passes stop: the deployment is down, in the middle of a deploy, or running with `schedule: false`.
 
-A schedule never reaches back past its own row. `created_on` bounds the range, so a schedule written while nothing was running starts from when it was written rather than from the start of the outage. Re-running `schedule()` for an existing `(name, key)` leaves that bound where it is, which is what lets a deployment that registers its schedules on every boot still catch up on the outage it just ended.
+A schedule doesn't catch up on time before its own row was written. A schedule written while nothing was running catches up only from when it was written, because `created_on` bounds the range. Re-running `schedule()` for an existing `(name, key)` leaves that bound where it is. A deployment that registers its schedules on every boot still catches up on the outage it just ended.
 
-The option applies to both formats, and a rule is read backwards over the gap the same way a cron expression is.
+The option applies to both formats. A rule is read backwards over the gap the same way a cron expression is.
 
 A [schedule with second precision](#schedules-with-second-precision) treats the 60-second window as part of the gap. Under `skip` it sends nothing for the gap. Under `once` it sends one job, for its latest occurrence. Either way it carries on with the next occurrence. When no pass ran for 60 seconds or less, every occurrence in between is sent.
 
-Worth knowing before choosing `once`:
+Consider these before choosing `once`:
 
-* **One job for the whole gap, and it looks like any other.** It carries the schedule's `data` unchanged, so a handler cannot tell it is late or which occurrence it stands for. Three days down sends one job for last night's occurrence and nothing for the two nights before it.
+* **One job for the whole gap, which looks like any other scheduled job.** The job carries the schedule's `data` unchanged. A handler can't tell that the job is late or which occurrence the job stands for. Three days of downtime sends one job for last night's occurrence and nothing for the two nights before it.
 
-* **It includes the occurrence that is due now.** When an occurrence is due as the gap closes, the one job is for that occurrence rather than for an older one.
+* **It includes the occurrence that is due now.** When an occurrence is due as the gap closes, the one job is for that occurrence.
 
-* **A gap is closed by the pass that reads it.** An occurrence lost to a pass that claimed and then failed is not caught up by the next one, and an instance on a release without catch-up closes gaps without catching up on them.
+* **The pass that reads a gap closes it.** If a pass claims a gap and then fails, the next pass doesn't catch up on the occurrences it lost. An instance on a release without catch-up also closes gaps without catching up on them.
 
 ## Rolling upgrades
 
@@ -150,7 +150,7 @@ Releases before 12.40 send a schedule's jobs through an internal queue, `__pgbos
 
 ### `schedule(name, cron, data, options)`
 
-Schedules a job to be sent to the specified queue based on a cron expression or an [RRULE](#rrule-expressions). If the schedule already exists, it's updated to the new expression.
+Creates a schedule that sends jobs to the queue on a cron expression or an [RRULE](#rrule-expressions). If the schedule already exists, `schedule()` updates it to the new expression.
 
 **Arguments**
 
@@ -159,14 +159,14 @@ Schedules a job to be sent to the specified queue based on a cron expression or 
 - `data`: object
 - `options`: object
 
-`options` supports all properties in `send()` as well as the following additional options.
+`options` takes every `send()` option, plus the following.
 
 * **tz**
 
-  An optional time zone name. If not specified, the default is UTC, and so is a `null` or empty
-  one: those say no zone was chosen, which is what a value threaded out of a config object or read
-  back off a schedule row written before zones were validated looks like. An unrecognized zone is
-  rejected by `schedule()`, so a typo cannot be stored and then fail on the cron pass.
+  An optional time zone name, UTC by default. pg-boss reads a `null` or empty zone as no zone
+  chosen, which means UTC. A value threaded out of a config object can be `null` or empty,
+  as can a value read back off a schedule row written before zones were validated. `schedule()` rejects an
+  unrecognized zone so that a typo can't be stored and then fail on the cron pass.
 
   When the clocks go back, a cron expression sends a repeated local time once, at its first
   instant, unless it names every hour or multiple minutes across multiple hours. So `30 1 * * *`
@@ -179,13 +179,13 @@ Schedules a job to be sent to the specified queue based on a cron expression or 
 
 * **key**
   
-  An optional unique key if more than schedule is needed for this queue.
+  An optional unique key, for when the queue needs more than one schedule.
 
 * **missed**
 
   What the schedule sends for occurrences that came due while no cron pass ran: `skip` (the
   default) or `once`. See [Catch-up after an outage](#catch-up-after-an-outage). A `null` policy
-  reads as none given, like a `null` zone; any other value is rejected.
+  counts as no policy given, as a `null` zone counts as no zone. `schedule()` rejects any other value.
 
 * **precision**
 
@@ -195,10 +195,10 @@ Schedules a job to be sent to the specified queue based on a cron expression or 
 
 * **db**
 
-  An optional [database adapter](./adapters.md) to run the write on, such as one wrapping a transaction. It is used for this call only and is not stored with the schedule.
+  An optional [database adapter](./adapters.md) to run the write on, such as an adapter wrapping a transaction. pg-boss uses it for this call only and doesn't store it with the schedule.
 
 
-For example, the following code will send a job at 3:00am in the US central time zone into the queue `notification-abc`.
+For example, the following call sends a job to the queue `notification-abc` at 3:00am in the US Central time zone.
 
 ```js
 await boss.schedule('notification-abc', `0 3 * * *`, null, { tz: 'America/Chicago' })
@@ -206,7 +206,7 @@ await boss.schedule('notification-abc', `0 3 * * *`, null, { tz: 'America/Chicag
 
 ### `unschedule(name)`
 
-Removes all scheduled jobs for the specified queue name.
+Removes the queue's schedule that has no key and leaves keyed schedules in place. To remove a keyed schedule, pass its `key`.
 
 ```js
 await boss.unschedule('notification-abc')
@@ -228,9 +228,9 @@ An optional third argument takes a `db` to run the removal on, as `schedule()` d
 
 ### `getSchedules(name?, key?, options)`
 
-Returns scheduled jobs, sorted by queue name and key. Pass a queue name to read only that queue's schedules, and a key as well to read the one schedule with that key, as an array of at most one. `options.limit` sets the most it returns, from 1 to 100,000, and defaults to 1000. Pass the last schedule as `options.after` to read the next page. Pass the options as the third argument, after the name and key, as `getSchedules(undefined, undefined, { limit: 50 })`.
+Returns schedules, sorted by queue name and key. Pass a queue name to read only that queue's schedules. Pass a key as well to read the one schedule with that key, in an array of at most one schedule. `options.limit` sets the most it returns, from 1 to 100,000, and defaults to 1000. Pass the last schedule as `options.after` to read the next page. Pass the options as the third argument, after the name and key, as `getSchedules(undefined, undefined, { limit: 50 })`.
 
-Each schedule carries the expression in `cron`, the format it is in as `kind` (`cron` or `rrule`), the time zone it is evaluated in, and the `data` and `options` its jobs are sent with.
+Each schedule has the expression in `cron`, the format it is in as `kind` (`cron` or `rrule`), the time zone it is evaluated in, and the `data` and `options` its jobs are sent with.
 
 ```js
 const schedules = await boss.getSchedules()
@@ -240,7 +240,7 @@ for (const schedule of schedules) {
 }
 ```
 
-Each schedule carries the following properties.
+Each schedule has the following properties.
 
 | Property | Description |
 | --- | --- |
@@ -248,14 +248,14 @@ Each schedule carries the following properties.
 | `key` | Unique key within the queue, `''` when none was supplied |
 | `kind` | Which format `cron` holds, `cron` or `rrule` |
 | `cron` | Cron expression or recurrence rule |
-| `timezone` | Time zone the expression is evaluated in, `UTC` when the row never named one |
+| `timezone` | Time zone the expression is evaluated in, `UTC` when the row doesn't name one |
 | `data` | Payload sent with each job |
-| `options` | The options `schedule()` was given: the `send()` options each job is created with, and `tz`, `key`, `missed` and `precision` beside them |
+| `options` | The options `schedule()` was given, which are the `send()` options each job is created with plus `tz`, `key`, `missed` and `precision` |
 | `createdOn` | When the schedule was first stored |
 | `updatedOn` | When the definition was last changed |
 | `lastJobId` | Id of the job the schedule most recently created |
 
-`lastJobId` connects a schedule to its last run, so a queue's history can be inspected from the
+`lastJobId` connects a schedule to its last run. Use it to inspect a queue's history from the
 schedule that produced it.
 
 ```js
@@ -269,22 +269,22 @@ if (schedule.lastJobId) {
 }
 ```
 
-`lastJobId` is not a foreign key: the job it names is subject to the queue's retention policy and is
-eventually deleted, so it may no longer exist. Re-running `schedule()` for the same `(name, key)`
-updates the definition and leaves `lastJobId` alone; `unschedule()` removes the row entirely.
+`lastJobId` isn't a foreign key. The job it names may no longer exist, because the queue's retention policy
+eventually deletes it. Re-running `schedule()` for the same `(name, key)`
+updates the definition and leaves `lastJobId` alone. `unschedule()` removes the row entirely.
 
-It is recorded on a best-effort basis, in a separate statement once the job has been created, so
-`null` does not prove a schedule never fired. A schedule that last fired before the upgrade adding
-the column reads `null` until its next run, and so does one whose annotating statement failed after
-its job was already created. Treat it as a pointer to the last run pg-boss observed, not as a
-complete firing record: the queue's job history is the authority on what actually ran.
+pg-boss records `lastJobId` on a best-effort basis in a separate statement after it creates the
+job. A `null` value doesn't prove a schedule hasn't fired. A schedule reads `null` until its next run when
+it last fired before the upgrade that added the column, or when its annotating statement failed
+after its job was already created. Treat `lastJobId` as a pointer to the last run pg-boss observed. The queue's
+job history is the complete record of what actually ran.
 
 ### `getSchedule(name, key)`
 
 Returns the schedule for a queue name and unique key, or `null` if there is none. `key` defaults to
-the empty string, the key `schedule()` uses when none is supplied.
+the empty string, which is the key `schedule()` uses when no key is supplied.
 
-Unlike `getSchedules(name, key)`, which always returns an array, this reads the one row a
+Unlike `getSchedules(name, key)`, which always returns an array, `getSchedule()` reads the one row a
 `(name, key)` pair can have.
 
 ```js
@@ -297,13 +297,13 @@ if (schedule) {
 
 ### `previewSchedule(cron, options)`
 
-Returns the next occurrences an expression produces, as an array of `Date`. A cron expression or an
-[RRULE](#rrule-expressions), told apart the same way `schedule()` tells them apart, so a stored
-schedule can be previewed from its `cron` column without consulting its `kind`. The expression and
-time zone are validated exactly as `schedule()` validates them, so anything this previews can also
-be stored.
+Returns the next occurrences an expression produces, as an array of `Date`. The expression is a
+cron expression or an [RRULE](#rrule-expressions). `previewSchedule()` tells them apart the same
+way `schedule()` does. You can preview a stored schedule from its `cron` column without
+consulting its `kind`. It validates the expression and time zone exactly as `schedule()` does, which means
+anything it previews can also be stored.
 
-This is pure computation: it does not query the database and does not require a started instance.
+`previewSchedule()` doesn't query the database or need a started instance.
 
 **Arguments**
 
@@ -314,29 +314,29 @@ This is pure computation: it does not query the database and does not require a 
 
 * **tz**, string, *default: `UTC`*
 
-  Time zone the expression is evaluated in. A `null` or empty zone is read as none given, so
+  Time zone the expression is evaluated in. Because a `null` or empty zone is read as no zone given,
   previewing a stored schedule from its `timezone` column works whatever release wrote the row.
 
 * **from**, Date, *default: database time*
 
-  Reference point the walk starts from. Occurrences are strictly after it, so passing the last
-  occurrence of one page back in yields the next page.
+  The point the walk starts from. Every occurrence returned is strictly after it. Passing back
+  the last occurrence of one page returns the next page.
 
-  The default is this instance's clock plus the skew cached against the database, the same reading
-  the cron pass evaluates against. Skew is only cached by an instance started with `schedule`
-  enabled; on any other instance, including a proxy running with its default of `schedule: false`,
-  it is zero and the default reduces to the local clock of the calling process. Pass `from`
+  The default is this instance's clock plus the skew cached against the database, which is the same
+  reading the cron pass evaluates against. Only an instance started with `schedule` enabled caches the
+  skew. On any other instance, including a proxy running with its default of `schedule: false`, the
+  skew is zero and the default is the local clock of the calling process. Pass `from`
   explicitly when the reference point has to be exact.
 
 * **count**, number, *default: 5*
 
-  How many occurrences to return. Must be an integer between 1 and 1000. A finite rule answers with
-  fewer, and a rule whose last occurrence has passed answers with none: `schedule()` refuses to
-  store one of those, and previewing a stored one is how a caller finds out it has finished.
+  How many occurrences to return. Must be an integer between 1 and 1000. A finite rule can return
+  fewer and returns none once its last occurrence has passed. Because `schedule()` refuses to store a rule
+  like that, previewing a stored rule is how you find out it has finished.
 
-  Occurrences of a sparse expression are expensive to find, and the walk is synchronous, so it also
-  gives up after a second rather than hold the event loop for as long as the count would take. Ask
-  for fewer and page with `from` if that happens.
+  Occurrences of a sparse expression are expensive to find. The walk is synchronous and gives
+  up after a second to avoid holding the event loop for as long as the count would take. If
+  the walk gives up, ask for fewer occurrences and page with `from`.
 
 ```js
 boss.previewSchedule('0 3 * * *', { tz: 'America/Chicago', count: 3 })
@@ -344,9 +344,8 @@ boss.previewSchedule('0 3 * * *', { tz: 'America/Chicago', count: 3 })
 boss.previewSchedule('FREQ=MONTHLY;BYDAY=-1FR;BYHOUR=17', { tz: 'America/Chicago', count: 3 })
 ```
 
-The result describes the expression, not the delivery. Schedules are checked every
-`cronMonitorIntervalSeconds` and an occurrence within the preceding 60 seconds is sent, so a job
-lands at or shortly after each listed time.
+The result lists the expression's occurrences. A job lands at or shortly after each listed time, because a pass runs
+every `cronMonitorIntervalSeconds` and sends any occurrence from the preceding 60 seconds.
 
 To preview a stored schedule, read it first:
 

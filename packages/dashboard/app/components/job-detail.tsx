@@ -1,6 +1,6 @@
 import { useEffect, useId, useState, type ReactNode } from 'react'
 import { ArrowRight, Check, ChevronDown, CircleAlert, Copy, LoaderCircle, X } from 'lucide-react'
-import { DbLink } from '~/components/db-link'
+import { SchemaLink } from '~/components/schema-link'
 import { Badge } from '~/components/ui/badge'
 import { Card } from '~/components/ui/card'
 import type { LinkedJob } from '~/lib/queries.server'
@@ -78,7 +78,7 @@ export function CopyButton ({ value, label, children }: { value: string, label: 
         children ? 'px-1.5 py-1 text-[13px]' : 'h-[30px] w-[30px] justify-center border border-[var(--border-default)]'
       )}
     >
-      {copied ? <Check className="h-3.5 w-3.5 text-[var(--success-600)]" /> : <Copy className="h-3.5 w-3.5" />}
+      {copied ? <Check className="h-3.5 w-3.5 text-[var(--state-completed-fg)]" /> : <Copy className="h-3.5 w-3.5" />}
       {children && (copied ? 'Copied' : children)}
     </button>
   )
@@ -187,7 +187,7 @@ export function FailurePanel ({ output, attempt, maxAttempts, deadLetter }: {
       <div className="text-sm text-[var(--text-secondary)]">
         Attempt {attempt} of {maxAttempts}.{' '}
         {deadLetter
-          ? <>A copy was sent to the dead letter queue <DbLink to={`/queues/${encodeURIComponent(deadLetter)}`} className="font-mono text-primary-600 dark:text-primary-400">{deadLetter}</DbLink>.</>
+          ? <>A copy was sent to the dead letter queue <SchemaLink to={`/queues/${encodeURIComponent(deadLetter)}`} className="font-mono text-primary-600 dark:text-primary-400">{deadLetter}</SchemaLink>.</>
           : exhausted
             ? 'No retries left, so it stays failed until someone retries it.'
             : 'It stays failed until someone retries it.'}
@@ -208,20 +208,20 @@ export function DeadLetterPanel ({ sourceName, sourceId, sourceRetryCount, sourc
   const tries = (sourceRetryCount ?? 0) + 1
   return (
     <ProblemPanel
-      eyebrow="Why it's here"
+      eyebrow="Dead letter reason"
       headline={headline}
       aside={sourceExists && (
-        <DbLink
+        <SchemaLink
           to={`/queues/${encodeURIComponent(sourceName)}/jobs/${sourceId}`}
           className="inline-flex shrink-0 items-start gap-1.5 whitespace-nowrap text-sm font-medium text-primary-600 hover:text-primary-700 dark:text-primary-400 dark:hover:text-primary-300"
         >
           Open source job <ArrowRight className="mt-0.5 h-3.5 w-3.5" aria-hidden="true" />
-        </DbLink>
+        </SchemaLink>
       )}
     >
       <div className="text-sm text-[var(--text-secondary)]">
         Failed in{' '}
-        <DbLink to={`/queues/${encodeURIComponent(sourceName)}`} className="font-mono text-primary-600 dark:text-primary-400">{sourceName}</DbLink>
+        <SchemaLink to={`/queues/${encodeURIComponent(sourceName)}`} className="font-mono text-primary-600 dark:text-primary-400">{sourceName}</SchemaLink>
         {tries === 1 ? ' on its first attempt' : ` after ${tries} attempts`}, then moved to this dead letter queue.
       </div>
       <OutputFacts output={sourceOutput} />
@@ -272,7 +272,7 @@ export function RunningPanel ({ job, now, heartbeatOn, heartbeatSeconds }: {
           : (
             <>
               <span className="text-lg font-medium text-[var(--text-primary)]">Off</span>
-              <span className="text-[13px] text-[var(--text-secondary)]">Only the time limit applies</span>
+              <span className="text-[13px] text-[var(--text-secondary)]">Only expiration applies</span>
             </>
             )}
       </div>
@@ -283,21 +283,21 @@ export function RunningPanel ({ job, now, heartbeatOn, heartbeatSeconds }: {
               <Eyebrow>Expires in</Eyebrow>
               <span className="font-mono text-[22px] font-medium leading-tight tabular-nums text-[var(--text-primary)]">{formatDuration(remaining, { live: true })}</span>
               <span className="text-[13px] text-[var(--text-secondary)]">
-                At {formatDateWithSeconds(expiry)} if not finished, a {formatSeconds(job.expireInSeconds ?? 0)} limit
+                At {formatDateWithSeconds(expiry)} if not finished, {formatSeconds(job.expireInSeconds ?? 0)} after it started
               </span>
             </>
             )
           : expiry
             ? (
               <>
-                <Eyebrow className="text-[var(--state-retry-fg)]">Past its time limit</Eyebrow>
+                <Eyebrow className="text-[var(--state-retry-fg)]">Past its expiration</Eyebrow>
                 <span className="font-mono text-[22px] font-medium leading-tight tabular-nums text-[var(--text-primary)]">{formatDuration(-(remaining ?? 0), { live: true })} over</span>
                 <span className="text-[13px] text-[var(--text-secondary)]">Maintenance fails it on its next pass</span>
               </>
               )
             : (
               <>
-                <Eyebrow>Time limit</Eyebrow>
+                <Eyebrow>Expiration</Eyebrow>
                 <span className="text-lg font-medium text-[var(--text-primary)]">None</span>
               </>
               )}
@@ -450,10 +450,10 @@ export interface ConfigRow {
 }
 
 // The settings this job has, followed by one line naming the optional ones it doesn't.
-export function ConfigCard ({ rows, unset }: { rows: ConfigRow[], unset: string[] }) {
+export function ConfigCard ({ rows, unset, title = 'Configuration' }: { rows: ConfigRow[], unset: string[], title?: string }) {
   return (
     <Card className="flex flex-col gap-3 px-5 py-[18px]">
-      <h2 className="text-[15px] font-semibold text-[var(--text-primary)]">Configuration</h2>
+      <h2 className="text-[15px] font-semibold text-[var(--text-primary)]">{title}</h2>
       <dl className="flex flex-col">
         {rows.map(({ label, value, mono }) => (
           <div key={label} className="flex justify-between gap-4 border-b border-[var(--border-subtle)] py-2 last:border-b-0">
@@ -616,12 +616,12 @@ function LinkedJobPanel ({ id, role, jobId, queue, linked, stored, onClose }: {
         </div>
         <div className="flex shrink-0 items-center gap-3">
           {linked && (
-            <DbLink
+            <SchemaLink
               to={`/queues/${encodeURIComponent(queue)}/jobs/${jobId}`}
               className="whitespace-nowrap text-[13px] font-medium text-primary-600 hover:text-primary-700 dark:text-primary-400 dark:hover:text-primary-300"
             >
               Open job →
-            </DbLink>
+            </SchemaLink>
           )}
           <button
             type="button"

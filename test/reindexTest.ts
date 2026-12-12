@@ -160,6 +160,10 @@ helper.describePostgresOnly('reindex', { timeout: blockTimeout }, function () {
 
     expect(after.job_common_i11).toBe(before.job_common_i11)
 
+    // A pass option set to undefined falls back to the constructor's reindex: false.
+    await boss.supervise(undefined, { reindex: undefined })
+    expect((await indexSizes(ctx.schema)).job_common_i11).toBe(before.job_common_i11)
+
     const bloatWarnings = warnings.filter(w => w.message.includes('is bloated'))
     expect(bloatWarnings.length).toBeGreaterThan(0)
     expect(bloatWarnings[0].message).toContain('automatic reindexing is disabled')

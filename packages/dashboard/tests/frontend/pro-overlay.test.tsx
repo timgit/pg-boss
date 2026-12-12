@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, afterEach } from 'vitest'
-import { render, screen } from '@testing-library/react'
+import { cleanup, fireEvent, render, screen } from '@testing-library/react'
 import { MemoryRouter } from 'react-router'
 
 // The `~pro` alias is decided once at config load and cannot vary per test, so
@@ -30,6 +30,14 @@ function DemoTrail () {
 
 function DemoAccount () {
   return <button type="button" data-testid="pro-account">overlay account</button>
+}
+
+function DemoQueueActions ({ queue }: { queue: { name: string, isDeadLetter: boolean } }) {
+  return <span data-testid="pro-queue-actions">{queue.name}{queue.isDeadLetter ? ' (dead letter)' : ''}</span>
+}
+
+function DemoJobActions ({ job }: { job: { id: string, name: string, state: string } }) {
+  return <span data-testid="pro-job-actions">{job.name}/{job.id} {job.state}</span>
 }
 
 async function renderSidebar () {
@@ -68,7 +76,17 @@ describe('pro overlay', () => {
       expect(container).toBeEmptyDOMElement()
     })
 
-    it('leaves the free navigation untouched', async () => {
+    it('fills no slot, leaving the dashboard to draw its own write controls', async () => {
+      mockOverlay(NO_OVERLAY)
+
+      const { hasProSlot } = await import('~/components/pro-slot')
+
+      for (const name of ['pageActions', 'queueActions', 'jobActions', 'jobRowActions', 'scheduleActions', 'subscriptionActions', 'subscriptionRowActions'] as const) {
+        expect(hasProSlot(name)).toBe(false)
+      }
+    })
+
+    it('leaves the dashboard\'s navigation untouched', async () => {
       mockOverlay(NO_OVERLAY)
 
       await renderSidebar()
@@ -77,6 +95,18 @@ describe('pro overlay', () => {
       expect(screen.getByText('Warnings')).toBeInTheDocument()
       expect(screen.queryByText('Demo')).not.toBeInTheDocument()
       expect(screen.queryByTestId('pro-footer')).not.toBeInTheDocument()
+    })
+  })
+
+  describe('navigation', () => {
+    it('sets the overlay pages apart, under its heading', async () => {
+      mockOverlay({ nav: [{ name: 'Demo', href: '/pro-demo', icon: () => null }], navLabel: 'Pro', slots: {} })
+
+      await renderSidebar()
+
+      const group = screen.getByRole('group', { name: 'Pro' })
+      expect(group).toHaveTextContent(/^ProDemo$/)
+      expect(screen.getByRole('link', { name: 'Warnings' }).closest('[role="group"]')).toBeNull()
     })
   })
 
@@ -120,6 +150,15 @@ describe('pro overlay', () => {
       expect(screen.getByTestId('pro-account')).toBeInTheDocument()
     })
 
+    it('renders the schema menu slot the overlay fills', async () => {
+      mockOverlay({ nav: [], slots: { schemaMenuEnd: DemoTrail } })
+
+      const { ProSlot } = await import('~/components/pro-slot')
+      render(<ProSlot name="schemaMenuEnd" />)
+
+      expect(screen.getByTestId('pro-trail')).toBeInTheDocument()
+    })
+
     it('renders nothing for the topbar end slot when only the start is filled', async () => {
       mockOverlay({ nav: [], slots: { topbarStart: DemoTrail } })
 
@@ -127,6 +166,45 @@ describe('pro overlay', () => {
       const { container } = render(<ProSlot name="topbarEnd" />)
 
       expect(container).toBeEmptyDOMElement()
+    })
+
+    // The one slot with props: the queue page says which queue it is showing,
+    // so the overlay can decide what to offer without asking the server.
+    it('hands the queue actions slot the queue on screen', async () => {
+      mockOverlay({ nav: [], slots: { queueActions: DemoQueueActions } })
+
+      const { ProSlot } = await import('~/components/pro-slot')
+      render(<ProSlot name="queueActions" queue={{ name: 'email-dlq', isDeadLetter: true }} />)
+
+      expect(screen.getByTestId('pro-queue-actions')).toHaveTextContent('email-dlq (dead letter)')
+    })
+
+    it('renders nothing for the queue actions slot when the overlay does not fill it', async () => {
+      mockOverlay({ nav: [], slots: { topbarEnd: DemoAccount } })
+
+      const { ProSlot } = await import('~/components/pro-slot')
+      const { container } = render(<ProSlot name="queueActions" queue={{ name: 'email', isDeadLetter: false }} />)
+
+      expect(container).toBeEmptyDOMElement()
+    })
+
+    // Under Pro every write control arrives through a slot, in place of the dashboard's own.
+    it('hands the job action slots the job, its queue and its state', async () => {
+      mockOverlay({ nav: [], slots: { jobActions: DemoJobActions, jobRowActions: DemoJobActions } })
+
+      const { ProSlot } = await import('~/components/pro-slot')
+      render(<ProSlot name="jobRowActions" job={{ id: 'j1', name: 'emails', state: 'failed' }} />)
+
+      expect(screen.getByTestId('pro-job-actions')).toHaveTextContent('emails/j1 failed')
+    })
+
+    it('says which slots an overlay fills, so a page can leave out a column it would leave empty', async () => {
+      mockOverlay({ nav: [], slots: { jobActions: DemoJobActions } })
+
+      const { hasProSlot } = await import('~/components/pro-slot')
+
+      expect(hasProSlot('jobActions')).toBe(true)
+      expect(hasProSlot('jobRowActions')).toBe(false)
     })
 
     it('renders nothing for a slot the overlay leaves empty', async () => {
@@ -138,7 +216,7 @@ describe('pro overlay', () => {
       expect(container).toBeEmptyDOMElement()
     })
 
-    it('appends overlay entries after the free navigation', async () => {
+    it('appends overlay entries after the dashboard\'s navigation', async () => {
       mockOverlay({
         nav: [{ name: 'Demo', href: '/pro-demo', icon: DemoIcon }],
         slots: { sidebarFooter: DemoFooter },
@@ -154,4 +232,5 @@ describe('pro overlay', () => {
       expect(screen.getByTestId('pro-footer')).toBeInTheDocument()
     })
   })
+
 })

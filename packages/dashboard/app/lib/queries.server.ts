@@ -9,6 +9,7 @@ import {
   type KeyType,
   type KeysetPage,
 } from './keyset.server'
+import { LATENCY_SLOTS } from './stats'
 import { isFinishedStateFilter, type JobStateFilter } from './utils'
 import {
   isBuiltinJobColumnPath,
@@ -22,9 +23,14 @@ import type {
   QueueStats,
   QueueStatsPoint,
   QueueStatsAggregate,
+  QueueThroughputPoint,
+  QueueThroughputSeries,
   ScheduleResult,
+  SubscriptionResult,
   BamEntryResult,
   BamStatusSummary,
+  Instance,
+  JobWithMetadata,
 } from './types'
 
 export interface SortOptions {
@@ -78,6 +84,12 @@ const SCHEDULE_SORT_COLUMNS: Record<string, SortColumn> = {
   timezone: { expr: "COALESCE(timezone, 'UTC')", type: 'text' },
 }
 
+const SUBSCRIPTION_SORT_COLUMNS: Record<string, SortColumn> = {
+  event: { expr: 'event', type: 'text' },
+  queues: { expr: 'cardinality(queues)', type: 'int' },
+  updated: { expr: '"updatedOn"', type: 'timestamptz' },
+}
+
 const WARNING_SORT_COLUMNS: Record<string, SortColumn> = {
   type: { expr: 'type', type: 'text' },
   created: { expr: 'created_on', type: 'timestamptz' },
@@ -94,6 +106,7 @@ const BAM_SORT_COLUMNS: Record<string, SortColumn> = {
 }
 
 const QUEUE_KEYS: Key[] = [{ expr: 'name', type: 'text', desc: false }]
+const SUBSCRIPTION_KEYS: Key[] = [{ expr: 'event', type: 'text', desc: false }]
 const SCHEDULE_KEYS: Key[] = [{ expr: 'name', type: 'text', desc: false }, { expr: 'key', type: 'text', desc: false }]
 const WARNING_KEYS: Key[] = [{ expr: 'created_on', type: 'timestamptz', desc: true }, { expr: 'id', type: 'uuid', desc: true }]
 const BAM_TIEBREAK: Key[] = [{ expr: 'created_on', type: 'timestamptz', desc: true }, { expr: 'id', type: 'uuid', desc: true }]
@@ -147,7 +160,6 @@ const QUEUE_COLUMNS = `
   failed_count as "failedCount",
   total_count as "totalCount",
   warning_queued as "warningQueueSize",
-  singletons_active as "singletonsActive",
   table_name as "table",
   monitor_on as "monitorOn",
   maintain_on as "maintainOn",
@@ -210,10 +222,65 @@ function quoteSqlIdentifier (identifier: string): string {
   return `"${identifier.replace(/"/g, '""')}"`
 }
 
-// The E'' form doubles backslashes as well as quotes. The literal then reads the same whether
-// standard_conforming_strings is on or off.
+/**
+ * A string literal for a value a viewer typed, safe whatever `standard_conforming_strings` says.
+ * With it off, a backslash in a plain literal escapes the closing quote, so a value holding one is
+ * written as an escape string, where a backslash means the same thing in every setting.
+ */
 function quoteSqlString (value: string): string {
-  return `E'${value.replaceAll('\\', '\\\\').replaceAll("'", "''")}'`
+  return value.includes('\\')
+    ? `E'${value.replace(/\\/g, '\\\\').replace(/'/g, "''")}'`
+    : `'${value.replace(/'/g, "''")}'`
+}
+
+// Whether pg-boss is installed in (db, schema): its version table is there. Null when the database
+// can't be asked, so a failed connection keeps its own message. Read at most every 30 seconds per
+// (db, schema), because the application's pg-boss installs the schema when it first starts.
+const installedCache = new Map<string, { at: number, installed: Promise<boolean | null> }>()
+const INSTALLED_RECHECK_MS = 30_000
+
+export function isPgBossInstalled (dbUrl: string, schema: string, now = Date.now()): Promise<boolean | null> {
+  const key = `${dbUrl}::${schema}`
+  const hit = installedCache.get(key)
+  if (hit && now - hit.at < INSTALLED_RECHECK_MS) return hit.installed
+
+  // An unquoted name in the configuration is folded to lower case by Postgres.
+  const installed = queryOne<{ installed: boolean }>(dbUrl, `
+    SELECT EXISTS (
+      SELECT 1 FROM pg_tables WHERE schemaname IN ($1::text, lower($1::text)) AND tablename = 'version'
+    ) as "installed"
+  `, [schema]).then((row) => row?.installed ?? null, () => null)
+  installedCache.set(key, { at: now, installed })
+  return installed
+}
+
+// Whether queue_stats has the wait and run time columns (schema v44, pg-boss 12.36), cached per
+// (db, schema). Unlike the probes below, a missing answer is only kept for five minutes: a database
+// is upgraded under a running dashboard when its application deploys, and the stats pages should
+// pick the new columns up without a restart. Present stays present.
+const latencyColumnsCache = new Map<string, { exists: boolean, checkedAt: number }>()
+const LATENCY_RECHECK_MS = 5 * 60_000
+
+// Reset the latency column capability cache (used by tests).
+export function clearLatencyColumnsCache (): void {
+  latencyColumnsCache.clear()
+}
+
+export async function hasLatencyColumns (dbUrl: string, schema: string): Promise<boolean> {
+  const key = `${dbUrl}::${schema}`
+  const cached = latencyColumnsCache.get(key)
+  if (cached && (cached.exists || Date.now() - cached.checkedAt < LATENCY_RECHECK_MS)) return cached.exists
+
+  validateIdentifier(schema)
+  const row = await queryOne<{ exists: boolean }>(dbUrl, `
+    SELECT COUNT(*)::int = 3 as "exists"
+    FROM information_schema.columns
+    WHERE table_schema = $1 AND table_name = 'queue_stats'
+      AND column_name IN ('wait_bins', 'run_bins', 'ready_oldest_seconds')
+  `, [schema])
+  const exists = row?.exists ?? false
+  latencyColumnsCache.set(key, { exists, checkedAt: Date.now() })
+  return exists
 }
 
 // Get queues with cached stats, with optional pagination, filtering, and search
@@ -248,6 +315,58 @@ async function hasReadyHistoryColumn (dbUrl: string, schema: string): Promise<bo
 // Build the `, ready_history as "readyHistory"` SELECT fragment when the column exists, else ''.
 async function readyHistoryColumn (dbUrl: string, schema: string): Promise<string> {
   return (await hasReadyHistoryColumn(dbUrl, schema)) ? ', ready_history as "readyHistory"' : ''
+}
+
+// The `blockedCount` SELECT fragment: queue.blocked_count arrived in v44 with the latency columns, so
+// their probe covers it. Before v44 nothing counted blocked jobs apart, which reads as 0.
+async function blockedCountColumn (dbUrl: string, schema: string): Promise<string> {
+  return (await hasLatencyColumns(dbUrl, schema)) ? ', blocked_count as "blockedCount"' : ', 0 as "blockedCount"'
+}
+
+// Whether queue.paused_on (schema v48, pg-boss 12.40) exists, cached per (db, schema). A missing
+// answer is kept for five minutes, as the latency probe's is, which picks the column up after an
+// upgrade without a restart.
+const pausedColumnCache = new Map<string, { exists: boolean, checkedAt: number }>()
+
+// Reset the paused_on capability cache (used by tests).
+export function clearPausedColumnCache (): void {
+  pausedColumnCache.clear()
+}
+
+async function hasPausedColumn (dbUrl: string, schema: string): Promise<boolean> {
+  const key = `${dbUrl}::${schema}`
+  const cached = pausedColumnCache.get(key)
+  if (cached && (cached.exists || Date.now() - cached.checkedAt < LATENCY_RECHECK_MS)) return cached.exists
+
+  validateIdentifier(schema)
+  const row = await queryOne<{ exists: boolean }>(dbUrl, `
+    SELECT EXISTS (
+      SELECT 1 FROM information_schema.columns
+      WHERE table_schema = $1 AND table_name = 'queue' AND column_name = 'paused_on'
+    ) as "exists"
+  `, [schema])
+  const exists = row?.exists ?? false
+  pausedColumnCache.set(key, { exists, checkedAt: Date.now() })
+  return exists
+}
+
+// The `paused` and `pausedOn` SELECT fragment. Before v48 no queue could be paused.
+async function pausedColumns (dbUrl: string, schema: string): Promise<string> {
+  return (await hasPausedColumn(dbUrl, schema))
+    ? ', paused_on IS NOT NULL as paused, paused_on as "pausedOn"'
+    : ', false as paused, null::timestamptz as "pausedOn"'
+}
+
+// Every paused queue and when it was paused. Empty before v48. For Pro's health verdicts, which
+// read every queue with stats and not one page of the list.
+export async function getPausedQueues (dbUrl: string, schema: string): Promise<Map<string, Date>> {
+  const s = validateIdentifier(schema)
+  if (!(await hasPausedColumn(dbUrl, schema))) return new Map()
+  const rows = await query<{ name: string, pausedOn: Date }>(
+    dbUrl,
+    `SELECT name, paused_on as "pausedOn" FROM ${s}.queue WHERE paused_on IS NOT NULL`
+  )
+  return new Map(rows.map((row) => [row.name, row.pausedOn]))
 }
 
 // Whether schedule.kind and schedule.last_job_id (both schema v41+) exist, cached per (db, schema)
@@ -288,7 +407,8 @@ function queueListConditions (
   filter: 'all' | 'attention' | 'partitioned',
   search: string | undefined
 ): { conditions: string[]; params: unknown[] } {
-  const conditions: string[] = []
+  // pg-boss's own queues (the cron pass's `__pgboss__send-it`) are not the reader's.
+  const conditions: string[] = ["NOT starts_with(name, '__pgboss__')"]
   const params: unknown[] = []
 
   if (filter === 'attention') {
@@ -316,6 +436,8 @@ export async function getQueuePage (
 ): Promise<ListPage<QueueResult>> {
   const s = validateIdentifier(schema)
   const readyHistoryCol = await readyHistoryColumn(dbUrl, schema)
+  const blockedCol = await blockedCountColumn(dbUrl, schema)
+  const pausedCol = await pausedColumns(dbUrl, schema)
   const { limit, cursor = {}, filter = 'all', search, sort, dir } = options
   const keys = sortKeys({ sort, dir }, QUEUE_SORT_COLUMNS, QUEUE_KEYS, QUEUE_KEYS)
 
@@ -327,7 +449,7 @@ export async function getQueuePage (
     }
     params.push(limit + 1)
     const sql = `
-      SELECT ${QUEUE_COLUMNS}${readyHistoryCol}, ${cursorSelect(keys)}
+      SELECT ${QUEUE_COLUMNS}${readyHistoryCol}${blockedCol}${pausedCol}, ${cursorSelect(keys)}
       FROM ${s}.queue
       ${conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : ''}
       ${keysetOrderBy(keys, plan.backward)}
@@ -380,8 +502,10 @@ export async function getProblemQueues (
   limit: number = 10
 ): Promise<QueueResult[]> {
   const s = validateIdentifier(schema)
+  const blockedCol = await blockedCountColumn(dbUrl, schema)
+  const pausedCol = await pausedColumns(dbUrl, schema)
   const sql = `
-    SELECT ${QUEUE_COLUMNS}
+    SELECT ${QUEUE_COLUMNS}${blockedCol}${pausedCol}
     FROM ${s}.queue
     WHERE warning_queued > 0 AND queued_count > warning_queued
     ORDER BY (queued_count - warning_queued) DESC
@@ -398,8 +522,10 @@ export async function getTopQueues (
 ): Promise<QueueResult[]> {
   const s = validateIdentifier(schema)
   const readyHistoryCol = await readyHistoryColumn(dbUrl, schema)
+  const blockedCol = await blockedCountColumn(dbUrl, schema)
+  const pausedCol = await pausedColumns(dbUrl, schema)
   const sql = `
-    SELECT ${QUEUE_COLUMNS}${readyHistoryCol}
+    SELECT ${QUEUE_COLUMNS}${readyHistoryCol}${blockedCol}${pausedCol}
     FROM ${s}.queue
     ORDER BY total_count DESC
     LIMIT $1
@@ -415,8 +541,10 @@ export async function getQueue (
 ): Promise<QueueResult | null> {
   const s = validateIdentifier(schema)
   const readyHistoryCol = await readyHistoryColumn(dbUrl, schema)
+  const blockedCol = await blockedCountColumn(dbUrl, schema)
+  const pausedCol = await pausedColumns(dbUrl, schema)
   const sql = `
-    SELECT ${QUEUE_COLUMNS}${readyHistoryCol}
+    SELECT ${QUEUE_COLUMNS}${readyHistoryCol}${blockedCol}${pausedCol}
     FROM ${s}.queue
     WHERE name = $1
   `
@@ -449,6 +577,21 @@ export async function getJobPageContext (
   `
   const row = await queryOne<JobPageContext>(dbUrl, sql, [queueName])
   return row ?? { now: new Date(), isDeadLetterQueue: false }
+}
+
+// Whether at least one queue names this one as its dead letter queue, for the queue page's header.
+export async function isDeadLetterQueue (
+  dbUrl: string,
+  schema: string,
+  queueName: string
+): Promise<boolean> {
+  const s = validateIdentifier(schema)
+  const row = await queryOne<{ exists: boolean }>(
+    dbUrl,
+    `SELECT EXISTS (SELECT 1 FROM ${s}.queue WHERE dead_letter = $1) as "exists"`,
+    [queueName]
+  )
+  return row?.exists ?? false
 }
 
 export interface LinkedJob {
@@ -582,10 +725,23 @@ const FINISHED_JOB_PAGE_KEYS: Key[] = [
   { expr: 'j.name', type: 'text', desc: true },
 ]
 
+// The state filters job_i14's predicate covers.
+const LIVE_STATE_FILTERS = new Set(['pending', 'created', 'retry', 'active', 'failed'])
+
+// The most matching jobs a queue may hold and still be read whole through job_i14 and sorted.
+const FEW_LIVE_JOBS = 500
+
 // One page of recent jobs across queues. No index orders the job table by created_on alone, so each
-// queue reads its own next page through job_i15 (name, created_on), job_i14 for live states or
-// job_i16 for finished ones, and the pages are merged. That costs an index descent per queue, where a whole-table scan would cost a
-// read of every job on every page view.
+// queue reads its own next page through job_i15 (name, created_on), or job_i16 for finished ones,
+// and the pages are merged. That costs an index descent per queue, where a whole-table scan would
+// cost a read of every job on every page view.
+//
+// A live state filter decides per queue. The planner knows only the whole table's mix of states, so
+// left alone it walks job_i15 for a common state like created, and a queue with none reads its whole
+// history to find that out. So a capped count through job_i14 comes first: a queue under the cap is
+// read whole through job_i14 and sorted, and only a queue at it, where matches are dense, walks
+// job_i15. That read is ordered by job_i14's own columns: with only a LIMIT, the planner can guess
+// the cap is reached sooner by scanning the whole table, which costs a full read per queue.
 export async function getRecentJobs (
   dbUrl: string,
   schema: string,
@@ -616,17 +772,37 @@ export async function getRecentJobs (
       ? `WHERE q.name = ANY($${params.push(filters.queues)}::text[])`
       : ''
     const limitParam = `$${params.push(limit + 1)}`
+    const where = conditions.join(' AND ')
+
+    const perQueue = LIVE_STATE_FILTERS.has(filters.state ?? '')
+      ? `
+      CROSS JOIN LATERAL (
+        SELECT count(*) AS matching FROM (SELECT 1 FROM ${s}.job WHERE ${where} LIMIT ${FEW_LIVE_JOBS}) probe
+      ) c
+      CROSS JOIN LATERAL (
+        (SELECT * FROM (SELECT ${selectColumns} FROM ${s}.job WHERE ${where} ORDER BY state, blocked, start_after LIMIT ${FEW_LIVE_JOBS}) j
+          WHERE c.matching < ${FEW_LIVE_JOBS}
+          ${keysetOrderBy(pageKeys, plan.backward)}
+          LIMIT ${limitParam})
+        UNION ALL
+        (SELECT ${selectColumns} FROM ${s}.job
+          WHERE ${where} AND c.matching >= ${FEW_LIVE_JOBS}
+          ${keysetOrderBy(keys, plan.backward)}
+          LIMIT ${limitParam})
+      ) j`
+      : `
+      CROSS JOIN LATERAL (
+        SELECT ${selectColumns}
+        FROM ${s}.job
+        WHERE ${where}
+        ${keysetOrderBy(keys, plan.backward)}
+        LIMIT ${limitParam}
+      ) j`
 
     const sql = `
       SELECT j.*, ${cursorSelect(pageKeys)}
       FROM ${s}.queue q
-      CROSS JOIN LATERAL (
-        SELECT ${selectColumns}
-        FROM ${s}.job
-        WHERE ${conditions.join(' AND ')}
-        ${keysetOrderBy(keys, plan.backward)}
-        LIMIT ${limitParam}
-      ) j
+      ${perQueue}
       ${queueFilter}
       ${keysetOrderBy(pageKeys, plan.backward)}
       LIMIT ${limitParam}
@@ -635,7 +811,7 @@ export async function getRecentJobs (
   })
 }
 
-// Every queue name, for the queue pickers on the Jobs filter and the send, schedule and create forms.
+// Every queue name, for Pro's Status page. A picker searches with searchQueueNames instead.
 export async function getQueueNames (
   dbUrl: string,
   schema: string
@@ -644,6 +820,25 @@ export async function getQueueNames (
   const sql = `SELECT name FROM ${s}.queue ORDER BY name`
   const rows = await query<{ name: string }>(dbUrl, sql)
   return rows.map(r => r.name)
+}
+
+/** How many names a queue picker shows before it asks the reader to type more. */
+export const QUEUE_SEARCH_LIMIT = 20
+
+// The first names containing `search` in name order, for a picker that searches as the reader types.
+// One row more than the limit says whether there are more. The leading wildcard scans the queue
+// table, which holds one row per queue.
+export async function searchQueueNames (
+  dbUrl: string,
+  schema: string,
+  search: string,
+  limit = QUEUE_SEARCH_LIMIT
+): Promise<{ names: string[], more: boolean }> {
+  const s = validateIdentifier(schema)
+  const pattern = `%${search.replace(/[\\%_]/g, '\\$&')}%`
+  const sql = `SELECT name FROM ${s}.queue WHERE name ILIKE $1 ORDER BY name LIMIT $2`
+  const rows = await query<{ name: string }>(dbUrl, sql, [pattern, limit + 1])
+  return { names: rows.slice(0, limit).map(r => r.name), more: rows.length > limit }
 }
 
 // One page of a queue's jobs, newest first, through job_i15 (name, created_on), or newest finished
@@ -771,33 +966,29 @@ export async function getWarnings (
   }
 }
 
-// Most warnings getWarningCount counts before it stops and reports the count as capped. Nothing
-// deletes warnings unless warningRetentionDays is set, so the table can grow without bound.
-export const WARNING_COUNT_CAP = 10_000
-
-// Warning count for the page header, up to `cap`.
-// Returns 0 if warning table doesn't exist (persistWarnings not enabled)
-export async function getWarningCount (
+// One recorded warning by id, or null when there is none (or no warning table at all).
+export async function getWarning (
   dbUrl: string,
   schema: string,
-  type?: string | null,
-  cap: number = WARNING_COUNT_CAP
-): Promise<{ count: number; capped: boolean }> {
+  id: string
+): Promise<WarningResult | null> {
   const s = validateIdentifier(schema)
   const sql = `
-    SELECT COUNT(*)::int as count
-    FROM (SELECT 1 FROM ${s}.warning WHERE ($1::text IS NULL OR type = $1) LIMIT $2) t
+    SELECT id, type, message, data, created_on as "createdOn"
+    FROM ${s}.warning
+    WHERE id = $1
   `
   try {
-    const count = (await queryOne<{ count: number }>(dbUrl, sql, [type ?? null, cap + 1]))?.count ?? 0
-    return count > cap ? { count: cap, capped: true } : { count, capped: false }
+    return await queryOne<WarningResult>(dbUrl, sql, [id])
   } catch (err: unknown) {
-    if (isMissingTable(err)) return { count: 0, capped: false }
+    if (err && typeof err === 'object' && 'code' in err && err.code === '42P01') {
+      return null
+    }
     throw err
   }
 }
 
-// One page of background async migration (BAM) entries, newest schema version first.
+// Get background async migration (BAM) entries, newest schema version first.
 // Mirrors plans.getBamEntries in the pg-boss core (same column aliases).
 // Returns an empty page if the bam table doesn't exist (schema predates async migrations).
 export async function getBamEntries (
@@ -843,6 +1034,39 @@ export async function getBamEntries (
     })
   } catch (err: unknown) {
     if (isMissingTable(err)) return EMPTY_PAGE
+    throw err
+  }
+}
+
+// One background async migration by id, or null when there is none (or no bam table at all).
+export async function getBamEntry (
+  dbUrl: string,
+  schema: string,
+  id: string
+): Promise<BamEntryResult | null> {
+  const s = validateIdentifier(schema)
+  const sql = `
+    SELECT
+      id,
+      name,
+      version,
+      status,
+      queue,
+      table_name as "table",
+      command,
+      error,
+      created_on as "createdOn",
+      started_on as "startedOn",
+      completed_on as "completedOn"
+    FROM ${s}.bam
+    WHERE id = $1
+  `
+  try {
+    return await queryOne<BamEntryResult>(dbUrl, sql, [id])
+  } catch (err: unknown) {
+    if (err && typeof err === 'object' && 'code' in err && err.code === '42P01') {
+      return null
+    }
     throw err
   }
 }
@@ -1013,6 +1237,220 @@ export async function getQueueStatsHistory (
   }
 }
 
+export interface QueueThroughputOptions {
+  from: Date;
+  to: Date;
+  bucketSeconds: number;
+  /**
+   * False leaves each bucket's wait and run histograms out, for a caller that only needs them
+   * summed over a whole window: `getLatencyWindows` gives those for far less.
+   */
+  histograms?: boolean;
+}
+
+// Throughput over [from, to), in fixed epoch-aligned buckets of bucketSeconds, for one queue or,
+// with no name, for every queue at once. The counters are bucketed on delta_on, the end of the
+// window a pass counted, and the ready gauge on captured_on; core puts delta_on 10 seconds behind
+// captured_on, so the two are aggregated apart and joined on queue and bucket. Passes are unevenly
+// spaced, so a rate is sum(delta) / sum(delta_seconds), never delta / bucket width. The captured_on
+// bound on the counters keeps the index and partition pruning; its 15-minute margin covers the lag
+// with room to spare. Only buckets with data come back: the caller fills gaps.
+//
+// With the v44 columns, each bucket also carries the wait and run histograms of its passes, 48
+// slots each with null where no job landed, summed slot by slot here with those nulls as 0, so a
+// bucket comes back as one histogram however many passes it covers. A bucket whose passes counted
+// no finished jobs comes back all zeros; one they did not measure at all comes back null. The sums
+// are one aggregate per slot in the same pass as the counters, not an unnest: expanding every pass
+// into its 48 slots and sorting them back cost a second for two hours of 70 queues.
+function throughputSql (s: string, oneQueue: boolean, latency: boolean, histograms = true): string {
+  const byName = oneQueue ? 'AND name = $4' : ''
+  const counterBucket = '(floor(extract(epoch from delta_on) / $3) * $3)::float8'
+  const counterWhere = `captured_on >= $1 AND captured_on < $2::timestamptz + interval '15 minutes'
+        AND delta_on >= $1 AND delta_on < $2
+        AND delta_seconds > 0
+        ${byName}`
+  const bins = latency && histograms
+  const binAgg = bins
+    ? `,
+        ${slotSums('wait_bins')},
+        ${slotSums('run_bins')}`
+    : ''
+  const binCols = bins
+    ? `
+      d.wait_bins                   AS "waitBins",
+      d.run_bins                    AS "runBins",`
+    : ''
+  const latencyAgg = latency
+    ? `,
+        max(ready_oldest_seconds) AS ready_oldest_seconds${binAgg}`
+    : ''
+  const latencyCols = latency
+    ? `,${binCols}
+      d.ready_oldest_seconds        AS "readyOldestSeconds"`
+    : ''
+  return `
+    WITH d AS (
+      SELECT
+        name,
+        ${counterBucket} AS t,
+        sum(created_delta)::float8   AS created,
+        sum(completed_delta)::float8 AS completed,
+        sum(failed_delta)::float8    AS failed,
+        sum(delta_seconds)::float8   AS secs${latencyAgg}
+      FROM ${s}.queue_stats
+      WHERE ${counterWhere}
+      GROUP BY 1, 2
+    ),
+    g AS (
+      SELECT
+        name,
+        (floor(extract(epoch from captured_on) / $3) * $3)::float8 AS t,
+        max(ready_count)::int AS ready
+      FROM ${s}.queue_stats
+      WHERE captured_on >= $1 AND captured_on < $2
+        ${byName}
+      GROUP BY 1, 2
+    )
+    SELECT
+      coalesce(d.name, g.name)      AS name,
+      coalesce(d.t, g.t)            AS "bucketStart",
+      d.created / d.secs * 60       AS "arrivedPerMin",
+      d.completed / d.secs * 60     AS "completedPerMin",
+      d.failed / d.secs * 60        AS "failedPerMin",
+      g.ready                       AS "readyCount"${latencyCols}
+    FROM d FULL JOIN g ON g.name = d.name AND g.t = d.t
+    ORDER BY 1, 2
+  `
+}
+
+// One histogram column's 48 slots, each summed over the group with no job as 0, or null when no row
+// in the group measured at all. One aggregate per slot, never an unnest: see throughputSql.
+function slotSums (column: string): string {
+  return `CASE WHEN count(${column}) > 0 THEN ARRAY[${Array.from({ length: LATENCY_SLOTS }, (_, i) => `coalesce(sum(${column}[${i + 1}]), 0)`).join(', ')}]::int[] END AS ${column}`
+}
+
+type ThroughputRow = QueueThroughputPoint & { name: string }
+
+type LatencyRow = ThroughputRow & {
+  waitBins?: unknown
+  runBins?: unknown
+}
+
+// A bucket's summed counts, one per slot: zeros where its passes measured and no job finished, null
+// where they did not measure. CockroachDB hands integers over as strings.
+function toBins (bins: unknown): number[] | null {
+  return Array.isArray(bins) && bins.length === LATENCY_SLOTS ? bins.map(n => (n == null ? 0 : Number(n))) : null
+}
+
+async function queryThroughput (
+  dbUrl: string,
+  schema: string,
+  options: QueueThroughputOptions,
+  name?: string
+): Promise<ThroughputRow[]> {
+  const s = validateIdentifier(schema)
+  const bucketSeconds = Math.max(1, Math.floor(options.bucketSeconds))
+  const params: unknown[] = [options.from, options.to, bucketSeconds]
+  if (name !== undefined) params.push(name)
+  try {
+    const latency = await hasLatencyColumns(dbUrl, schema)
+    const rows = await query<LatencyRow>(dbUrl, throughputSql(s, name !== undefined, latency, options.histograms ?? true), params)
+    if (!latency) return rows
+    return rows.map(({ waitBins, runBins, ...row }) => ({
+      ...row,
+      waitBins: toBins(waitBins),
+      runBins: toBins(runBins),
+      readyOldestSeconds: row.readyOldestSeconds == null ? null : Number(row.readyOldestSeconds),
+    }))
+  } catch (err: unknown) {
+    // 42P01: no queue_stats (before v35). 42703: no delta columns (before v43).
+    if (err && typeof err === 'object' && 'code' in err && (err.code === '42P01' || err.code === '42703')) {
+      return []
+    }
+    throw err
+  }
+}
+
+// One queue's throughput, buckets ascending. [] before v43 or before v35.
+export async function getQueueThroughput (
+  dbUrl: string,
+  schema: string,
+  name: string,
+  options: QueueThroughputOptions
+): Promise<QueueThroughputPoint[]> {
+  const rows = await queryThroughput(dbUrl, schema, options, name)
+  return rows.map(({ name: _name, ...point }) => point)
+}
+
+// Every queue's throughput in one query, for the /stats overview: one entry per queue that has
+// stats in the window, by name, buckets ascending. A queue with no rows in the window is absent.
+export async function getThroughputOverview (
+  dbUrl: string,
+  schema: string,
+  options: QueueThroughputOptions
+): Promise<QueueThroughputSeries[]> {
+  const series: QueueThroughputSeries[] = []
+  for (const { name, ...point } of await queryThroughput(dbUrl, schema, options)) {
+    const last = series[series.length - 1]
+    if (last?.name === name) last.points.push(point)
+    else series.push({ name, points: [point] })
+  }
+  return series
+}
+
+export interface LatencyWindowRow {
+  name: string;
+  window: 'previous' | 'current';
+  waitBins: number[] | null;
+  runBins: number[] | null;
+}
+
+// Every queue's wait and run histograms summed over each of two windows, by when their passes
+// counted, as a list's tiles show them: two histograms a queue rather than one a bucket. With
+// `names`, only those queues, each read through queue_stats_i1. [] before the v44 columns.
+export async function getLatencyWindows (
+  dbUrl: string,
+  schema: string,
+  windows: { previous: { from: Date, to: Date }, current: { from: Date, to: Date } },
+  names?: string[]
+): Promise<LatencyWindowRow[]> {
+  const s = validateIdentifier(schema)
+  if (names?.length === 0) return []
+  if (!(await hasLatencyColumns(dbUrl, schema))) return []
+  const sql = `
+    SELECT * FROM (
+      SELECT
+        name,
+        CASE WHEN delta_on >= $3 AND delta_on < $4 THEN 'current'
+             WHEN delta_on >= $1 AND delta_on < $2 THEN 'previous' END AS "window",
+        ${slotSums('wait_bins')},
+        ${slotSums('run_bins')}
+      FROM ${s}.queue_stats
+      WHERE captured_on >= least($1::timestamptz, $3::timestamptz)
+        AND captured_on < greatest($2::timestamptz, $4::timestamptz) + interval '15 minutes'
+        AND delta_on >= least($1::timestamptz, $3::timestamptz)
+        AND delta_on < greatest($2::timestamptz, $4::timestamptz)
+        AND delta_seconds > 0
+        ${names ? 'AND name = ANY($5::text[])' : ''}
+      GROUP BY 1, 2
+    ) w
+    WHERE "window" IS NOT NULL
+  `
+  const params: unknown[] = [windows.previous.from, windows.previous.to, windows.current.from, windows.current.to]
+  if (names) params.push(names)
+  try {
+    const rows = await query<{ name: string, window: 'previous' | 'current', wait_bins: unknown, run_bins: unknown }>(
+      dbUrl, sql, params
+    )
+    return rows.map((row) => ({ name: row.name, window: row.window, waitBins: toBins(row.wait_bins), runBins: toBins(row.run_bins) }))
+  } catch (err: unknown) {
+    if (err && typeof err === 'object' && 'code' in err && (err.code === '42P01' || err.code === '42703')) {
+      return []
+    }
+    throw err
+  }
+}
+
 // Whether queue stats are being collected. The queue_stats table is always created at schema v35;
 // only the inserts are gated by persistQueueStats. So "collecting" means the table exists AND holds
 // at least one row — which also reads a just-enabled-but-no-snapshot-yet instance as not-yet-active.
@@ -1034,11 +1472,75 @@ export async function getQueueStatsCollectionStatus (
   }
 }
 
-const JOB_INTENTS = ['cancel', 'retry', 'resume', 'delete'] as const
-type JobActionIntent = (typeof JOB_INTENTS)[number]
-
-export function isValidIntent (intent: unknown): intent is JobActionIntent {
-  return typeof intent === 'string' && JOB_INTENTS.includes(intent as JobActionIntent)
+// The instance registry (schema v44+) as core's getInstances() reads it, with the database's clock
+// so the page judges ages against the same time the live column did. 42P01 is a schema that
+// predates the registry.
+export async function getInstanceRegistry (
+  dbUrl: string,
+  schema: string
+): Promise<{ available: boolean, instances: Instance[], checkedOn: Date }> {
+  const s = validateIdentifier(schema)
+  const sql = `
+    SELECT
+      id,
+      name,
+      host,
+      pid,
+      version,
+      node_version as "nodeVersion",
+      application_name as "applicationName",
+      heartbeat_seconds as "heartbeatSeconds",
+      supervise,
+      schedule,
+      migrate,
+      persist_queue_stats as "persistQueueStats",
+      persist_warnings as "persistWarnings",
+      pool_max as "poolMax",
+      pool_total as "poolTotal",
+      pool_idle as "poolIdle",
+      pool_waiting as "poolWaiting",
+      workers,
+      metrics,
+      config,
+      crash_restarts as "crashRestarts",
+      crash_restarts_since as "crashRestartsSince",
+      started_on as "startedOn",
+      heartbeat_on as "heartbeatOn",
+      stopped_on as "stoppedOn",
+      stopped_on IS NULL AND heartbeat_on >= ${s}.job_now() - heartbeat_seconds * 3 * interval '1 second' as live,
+      ${s}.job_now() as "checkedOn"
+    FROM ${s}.instance
+    ORDER BY started_on, id
+  `
+  try {
+    const rows = await query<Instance & { checkedOn: Date }>(dbUrl, sql)
+    // CockroachDB returns its INT8 columns as strings, and its jsonb as text through some drivers.
+    const num = (v: unknown) => (v === null || v === undefined ? null : Number(v))
+    const json = (v: unknown) => (typeof v === 'string' ? JSON.parse(v) : v)
+    const checkedOn = rows[0]?.checkedOn ?? (await queryOne<{ now: Date }>(dbUrl, `SELECT ${s}.job_now() as now`))!.now
+    return {
+      available: true,
+      checkedOn: new Date(checkedOn),
+      instances: rows.map(({ checkedOn: _c, ...row }) => ({
+        ...row,
+        pid: Number(row.pid),
+        heartbeatSeconds: Number(row.heartbeatSeconds),
+        poolMax: num(row.poolMax),
+        poolTotal: num(row.poolTotal),
+        poolIdle: num(row.poolIdle),
+        poolWaiting: num(row.poolWaiting),
+        workers: json(row.workers) ?? [],
+        metrics: json(row.metrics),
+        config: json(row.config) ?? {},
+        crashRestarts: Number(row.crashRestarts),
+      })),
+    }
+  } catch (err: unknown) {
+    if (err && typeof err === 'object' && 'code' in err && err.code === '42P01') {
+      return { available: false, instances: [], checkedOn: new Date() }
+    }
+    throw err
+  }
 }
 
 // One page of schedules, sorted.
@@ -1110,5 +1612,129 @@ export async function getSchedule (
   return await queryOne<ScheduleResult>(dbUrl, sql, [name, key])
 }
 
-// Re-export job action methods from boss.server
-export { getJobById, cancelJob, retryJob, resumeJob, deleteJob } from './boss.server'
+// One row per event. With `queue`, only the events that queue is subscribed to, each still listing
+// every queue subscribed to it.
+export async function getSubscriptions (
+  dbUrl: string,
+  schema: string,
+  options: PageOptions & { queue?: string | null } & SortOptions
+): Promise<ListPage<SubscriptionResult>> {
+  const s = validateIdentifier(schema)
+  const { queue, limit, cursor = {}, sort, dir } = options
+  const keys = sortKeys({ sort, dir }, SUBSCRIPTION_SORT_COLUMNS, SUBSCRIPTION_KEYS, SUBSCRIPTION_KEYS)
+
+  return keysetPage<SubscriptionResult>(keys, cursor, limit, (plan) => {
+    const params: unknown[] = []
+    const where = queue ? `WHERE event IN (SELECT event FROM ${s}.subscription WHERE name = $${params.push(queue)})` : ''
+    const past = plan.values ? `WHERE ${keysetCondition(keys, params.length + 1, plan.backward)}` : ''
+    if (plan.values) params.push(...plan.values)
+    params.push(limit + 1)
+
+    const sql = `
+      SELECT *, ${cursorSelect(keys)} FROM (
+        SELECT
+          event,
+          array_agg(name ORDER BY name) as queues,
+          max(updated_on) as "updatedOn"
+        FROM ${s}.subscription
+        ${where}
+        GROUP BY event
+      ) events
+      ${past}
+      ${keysetOrderBy(keys, plan.backward)}
+      LIMIT $${params.length}
+    `
+    return query(dbUrl, sql, params)
+  })
+}
+
+// The queues subscribed to one event, by name, each with when it subscribed. Empty for an event
+// nobody is subscribed to.
+export async function getSubscription (
+  dbUrl: string,
+  schema: string,
+  event: string
+): Promise<Array<{ name: string, createdOn: Date, updatedOn: Date }>> {
+  const s = validateIdentifier(schema)
+  const sql = `
+    SELECT name, created_on as "createdOn", updated_on as "updatedOn"
+    FROM ${s}.subscription
+    WHERE event = $1
+    ORDER BY name
+  `
+  return await query<{ name: string, createdOn: Date, updatedOn: Date }>(dbUrl, sql, [event])
+}
+
+export async function getSubscriptionEventCount (
+  dbUrl: string,
+  schema: string,
+  queue?: string | null
+): Promise<number> {
+  const s = validateIdentifier(schema)
+  const sql = queue
+    ? `SELECT COUNT(*)::int as count FROM ${s}.subscription WHERE name = $1`
+    : `SELECT COUNT(DISTINCT event)::int as count FROM ${s}.subscription`
+
+  const result = await queryOne<{ count: number }>(dbUrl, sql, queue ? [queue] : [])
+  return result?.count ?? 0
+}
+
+// A job row's columns by the name findJobs() gives each one, so the page reads the same shape core
+// returns. Columns a schema older than the dashboard's lacks are absent from the row and left out.
+const JOB_FIELDS: Record<string, string> = {
+  id: 'id',
+  name: 'name',
+  data: 'data',
+  retry_count: 'retryCount',
+  expire_seconds: 'expireInSeconds',
+  heartbeat_seconds: 'heartbeatSeconds',
+  group_id: 'groupId',
+  group_tier: 'groupTier',
+  policy: 'policy',
+  state: 'state',
+  priority: 'priority',
+  retry_limit: 'retryLimit',
+  retry_delay: 'retryDelay',
+  retry_backoff: 'retryBackoff',
+  retry_delay_max: 'retryDelayMax',
+  start_after: 'startAfter',
+  started_on: 'startedOn',
+  singleton_key: 'singletonKey',
+  singleton_on: 'singletonOn',
+  deletion_seconds: 'deleteAfterSeconds',
+  heartbeat_on: 'heartbeatOn',
+  created_on: 'createdOn',
+  completed_on: 'completedOn',
+  keep_until: 'keepUntil',
+  dead_letter: 'deadLetter',
+  blocked: 'blocked',
+  blocking: 'blocking',
+  pending_dependencies: 'pendingDependencies',
+  output: 'output',
+  source_name: 'sourceName',
+  source_id: 'sourceId',
+  source_created_on: 'sourceCreatedOn',
+  source_retry_count: 'sourceRetryCount',
+  source_output: 'sourceOutput',
+  source_root_id: 'sourceRootId',
+}
+
+// One job as findJobs() returns it, read with SQL like every other page rather than through a started
+// PgBoss, whose start() refuses any schema version but its own.
+export async function getJobById<T = object> (
+  dbUrl: string,
+  schema: string,
+  name: string,
+  id: string
+): Promise<JobWithMetadata<T> | null> {
+  if (!UUID_REGEX.test(id)) return null
+  const s = validateIdentifier(schema)
+  const row = await queryOne<Record<string, unknown>>(dbUrl, `SELECT * FROM ${s}.job WHERE name = $1 AND id = $2`, [name, id])
+  if (!row) return null
+
+  const job: Record<string, unknown> = {}
+  for (const [column, field] of Object.entries(JOB_FIELDS)) {
+    if (column in row) job[field] = row[column]
+  }
+  return job as unknown as JobWithMetadata<T>
+}

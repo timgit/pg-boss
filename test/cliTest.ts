@@ -238,6 +238,31 @@ describePglite('cli', function () {
         expectedOutput: 'Loaded config from'
       })
     })
+
+    it('should error when the specified config file does not exist', async function () {
+      const missingPath = resolve(import.meta.dirname, 'missing-pgboss-config.json')
+
+      await execCli(['plans', 'create', '--config', missingPath], {
+        expectedErrorMessage: `Config file not found: ${missingPath}`
+      })
+    })
+
+    it('should error when the specified config file is empty', async function () {
+      await execCli(['plans', 'create', '--config='], {
+        expectedErrorMessage: 'Config file not found'
+      })
+    })
+
+    it.each([
+      'postgres://user:secret@localhost/db',
+      ' postgres://user:secret@localhost/db'
+    ])('should error without printing it when --config is given a connection string (%j)', async function (value) {
+      const result = await execCli(['plans', 'create', '-c', value], {
+        expectedErrorMessage: 'Pass a connection string with --connection-string'
+      })
+
+      expect(result.stderr).not.toContain('secret')
+    })
   })
 
   // Every test gets its own schema from hooks.ts, hashed from the test's own name, so no two tests

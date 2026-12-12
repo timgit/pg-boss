@@ -1,7 +1,20 @@
 // Types based on or imported from pg-boss
-import type { JobWithMetadata, QueuePolicy, QueueResult as PgBossQueueResult, ScheduleKind } from 'pg-boss'
+import type { Instance, InstanceMetrics, InstanceWorker, JobWithMetadata, QueuePolicy, QueueResult as PgBossQueueResult, ScheduleKind } from 'pg-boss'
 import type { WarningTypeValue } from './utils'
-export type { JobWithMetadata, QueuePolicy, ScheduleKind }
+import type { SchemaColor } from './schema-colors'
+export type { Instance, InstanceMetrics, InstanceWorker, JobWithMetadata, QueuePolicy, ScheduleKind }
+
+/**
+ * The server's connections, from `pg_stat_activity`. Totals only: behind a pooler in transaction
+ * mode, Postgres sees a client's connection only while a statement runs on it, so counts by
+ * `application_name` would read low.
+ */
+export interface Connections {
+  /** The server's `max_connections`. */
+  max: number
+  /** Every client connection to the server, a pooler's included. */
+  used: number
+}
 
 // SendOptions type from pg-boss (defined locally for compatibility)
 // Represents options for sending jobs
@@ -34,14 +47,19 @@ export interface QueueResult extends PgBossQueueResult {
   maintainOn: Date | null;
   // Stats fields (declared locally so the dashboard typechecks against older
   // installed pg-boss versions whose published types predate these columns).
-  // readyCount = queue.ready_count, the count of jobs runnable now (start_after <= now),
-  // persisted by pg-boss as GREATEST(queued - deferred, 0) since schema v32 (alongside
-  // failed_count); failedCount = failed jobs still retained in the table.
+  // readyCount = queue.ready_count, the count of jobs runnable now (start_after <= now, and from
+  // v44 not blocked by a flow parent), persisted since schema v32 (alongside failed_count);
+  // failedCount = failed jobs still retained in the table; blockedCount = queue.blocked_count, jobs
+  // waiting on a flow parent, from v44 and 0 before it.
   readyCount: number;
   failedCount: number;
+  blockedCount: number;
   // Sliding window of recent ready counts (newest first) maintained by pg-boss on every monitor
   // cycle for the dashboard sparkline. Present only on schema v35+; undefined on older databases.
   readyHistory?: number[] | null;
+  // Whether pauseQueue() paused the queue, and when. A schema before v48 reads as running.
+  paused: boolean;
+  pausedOn: Date | null;
 }
 
 // JobState is a union type extracted from JobWithMetadata
@@ -65,7 +83,7 @@ export type JobResult =
 export type WarningType = WarningTypeValue
 
 export interface WarningResult {
-  id: number;
+  id: string;
   type: WarningType;
   message: string;
   data: unknown;
@@ -97,7 +115,32 @@ export interface QueueStatsPoint {
 
 export type QueueStatsAggregate = 'max' | 'min' | 'avg'
 
-// Background async migration (BAM) status. Mirrors src/types.ts in the pg-boss core.
+// One throughput bucket for a queue. bucketStart is epoch seconds. The three rates are jobs per
+// minute over the monitor passes whose counting window ended in the bucket, null where no pass
+// counted (persistQueueStats off, or history from before pg-boss 12.35). completedPerMin excludes
+// failures. readyCount is the bucket's highest ready gauge, null where no snapshot was captured.
+export interface QueueThroughputPoint {
+  bucketStart: number;
+  arrivedPerMin: number | null;
+  completedPerMin: number | null;
+  failedPerMin: number | null;
+  readyCount: number | null;
+  // Wait and run times of the jobs that finished in the bucket, as histograms (see LATENCY_SLOTS):
+  // all zeros where the monitor measured and none finished, null where it did not measure. Absent on
+  // a database before pg-boss 12.36 (schema v44).
+  waitBins?: number[] | null;
+  runBins?: number[] | null;
+  // The longest the oldest ready job had waited at any pass in the bucket.
+  readyOldestSeconds?: number | null;
+}
+
+// One queue's throughput buckets, as the /stats overview reads them for every queue at once.
+export interface QueueThroughputSeries {
+  name: string;
+  points: QueueThroughputPoint[];
+}
+
+// Boss async migration (BAM) status. Mirrors src/types.ts in the pg-boss core.
 export type BamStatus = 'pending' | 'in_progress' | 'completed' | 'failed' | 'rejected'
 
 export interface BamEntryResult {
@@ -126,14 +169,24 @@ export interface ScheduleResult extends Schedule {
   updatedOn: Date;
 }
 
-// The subset of a database configuration that is safe to send to the browser.
-// `DatabaseConfig` in config.server.ts also carries `url`, a connection string
+// One event from the subscription table, with every queue subscribed to it
+export interface SubscriptionResult {
+  event: string;
+  queues: string[];
+  updatedOn: Date;
+}
+
+// The subset of a schema's configuration that is safe to send to the browser.
+// `SchemaConfig` in config.server.ts also carries `connection.url`, a connection string
 // with a password in it, and that must never reach a loader payload — React
 // Router serializes those into the HTML for hydration, where anyone who can
 // load the page can read them. The schema name is not a credential and the
-// database selector displays it, so it stays.
-export interface PublicDatabase {
+// schema switcher displays it, so it stays.
+export interface PublicSchema {
   id: string;
   name: string;
-  schema: string;
+  /** The connection's Postgres schema alone: its URL holds a password. */
+  connection: { schema: string };
+  color?: SchemaColor;
+  badge?: string;
 }

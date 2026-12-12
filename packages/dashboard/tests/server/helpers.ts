@@ -3,7 +3,7 @@ import pg from 'pg'
 import crypto from 'node:crypto'
 import { PgBoss } from 'pg-boss'
 import { RouterContextProvider } from 'react-router'
-import { dbContext } from '~/lib/db-context'
+import { schemaContext } from '~/lib/schema-context'
 
 const { Pool } = pg
 
@@ -121,15 +121,14 @@ export const ctx: TestContext = {
 }
 
 // Seed a RouterContextProvider for invoking loaders/actions directly (v8_middleware
-// passes `context` as a provider, read via context.get(dbContext)). Loaders only read
-// DB_URL/SCHEMA, so databases/currentDb are stubbed.
+// passes `context` as a provider, read via context.get(schemaContext)). Loaders only read
+// `connection`, so `schemas` and `currentSchema` are stubbed.
 export function makeContext (testCtx: TestContext): RouterContextProvider {
   const provider = new RouterContextProvider()
-  provider.set(dbContext, {
-    databases: [],
-    currentDb: undefined as any,
-    DB_URL: testCtx.connectionString,
-    SCHEMA: testCtx.schema,
+  provider.set(schemaContext, {
+    schemas: [],
+    currentSchema: undefined as any,
+    connection: { url: testCtx.connectionString, schema: testCtx.schema },
   })
   return provider
 }
@@ -215,7 +214,7 @@ export async function insertTestWarning (
   type: string,
   message: string,
   data: object = {}
-): Promise<number> {
+): Promise<string> {
   const p = getPool()
   const result = await p.query(
     `
@@ -328,6 +327,13 @@ export async function insertQueueStatsHistory (
     activeCount?: number;
     failedCount?: number;
     totalCount?: number;
+    // Throughput counters (v43). Left out, they stay null, as on a pass that counted nothing.
+    // deltaOn defaults to 10 seconds before capturedOn, where core puts it.
+    createdDelta?: number;
+    completedDelta?: number;
+    failedDelta?: number;
+    deltaSeconds?: number;
+    deltaOn?: Date;
   }>
 ): Promise<void> {
   const p = getPool()
@@ -346,8 +352,9 @@ export async function insertQueueStatsHistory (
   for (const r of rows) {
     await p.query(
       `INSERT INTO ${schema}.queue_stats
-         (name, deferred_count, queued_count, ready_count, active_count, failed_count, total_count, captured_on)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
+         (name, deferred_count, queued_count, ready_count, active_count, failed_count, total_count, captured_on,
+          created_delta, completed_delta, failed_delta, delta_seconds, delta_on)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)`,
       [
         queueName,
         r.deferredCount ?? 0,
@@ -357,6 +364,11 @@ export async function insertQueueStatsHistory (
         r.failedCount ?? 0,
         r.totalCount ?? 0,
         r.capturedOn,
+        r.createdDelta ?? null,
+        r.completedDelta ?? null,
+        r.failedDelta ?? null,
+        r.deltaSeconds ?? null,
+        r.deltaSeconds == null ? null : (r.deltaOn ?? new Date(r.capturedOn.getTime() - 10_000)),
       ]
     )
   }

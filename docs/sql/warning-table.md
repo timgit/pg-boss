@@ -1,10 +1,10 @@
 # Warning table
 
-When `persistWarnings` is enabled in the constructor options, warnings are stored in this table. This enables historical tracking and can be used with the [pg-boss dashboard](https://www.npmjs.com/package/@pg-boss/dashboard) for monitoring.
+When you enable `persistWarnings` in the constructor options, pg-boss stores its warnings in this table. The table keeps a history you can query, which the [pg-boss dashboard](https://www.npmjs.com/package/@pg-boss/dashboard) shows.
 
 ```sql
 CREATE TABLE pgboss.warning (
-  id serial PRIMARY KEY,
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
   type text NOT NULL,
   message text NOT NULL,
   data jsonb,
@@ -14,7 +14,7 @@ CREATE TABLE pgboss.warning (
 
 | Column | Description |
 |--------|-------------|
-| `id` | Auto-incrementing primary key |
+| `id` | Primary key, a random uuid |
 | `type` | Warning type, as listed with the [`warning` event](../api/events.md#warning) |
 | `message` | Human-readable warning message |
 | `data` | JSON object with warning-specific details |
@@ -35,7 +35,7 @@ SELECT * FROM pgboss.warning WHERE created_on > now() - interval '1 hour';
 
 ## Cleanup
 
-Warnings older than 365 days are deleted automatically. To keep them for less time, set the `warningRetentionDays` option:
+pg-boss deletes warnings older than 365 days. To keep them for less time, set the `warningRetentionDays` option:
 
 ```js
 const boss = new PgBoss({
@@ -45,9 +45,9 @@ const boss = new PgBoss({
 });
 ```
 
-Warnings are pruned during the regular maintenance cycle (controlled by `maintenanceIntervalSeconds`).
+Maintenance prunes them on its regular cycle, which `maintenanceIntervalSeconds` sets.
 
-For manual cleanup:
+To delete warnings older than 30 days by hand, run:
 
 ```sql
 DELETE FROM pgboss.warning WHERE created_on < now() - interval '30 days';

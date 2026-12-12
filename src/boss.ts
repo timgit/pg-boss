@@ -1043,7 +1043,7 @@ class Boss extends EventEmitter implements types.EventsMixin {
   }
 
   #resolveReindexOptions (options?: types.SuperviseOptions): types.ReindexOptions | null {
-    const setting = options && 'reindex' in options ? options.reindex : this.#config.reindex
+    const setting = options?.reindex !== undefined ? options.reindex : this.#config.reindex
 
     if (setting === false) return null
     if (setting === true || setting === undefined) return {}

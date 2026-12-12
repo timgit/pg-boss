@@ -3,6 +3,8 @@ import pg from 'pg'
 import {
   ctx,
   getBoss,
+  getTestSchema,
+  getTestConnectionString,
   createTestQueue,
   sendTestJob,
   insertTestWarning,
@@ -15,17 +17,19 @@ import {
 import {
   getQueuePage,
   getQueue,
+  getPausedQueues,
   getQueueCount,
   getProblemQueues,
   getProblemQueuesCount,
   getTopQueues,
   getRecentJobs,
   getQueueNames,
+  searchQueueNames,
   getJobs,
   getJobCountFromQueue,
   getJobById,
+  getWarning,
   getWarnings,
-  getWarningCount,
   getBamEntries,
   getBamCount,
   getBamStatusSummary,
@@ -34,11 +38,8 @@ import {
   getScheduleCount,
   getSchedule,
   clearScheduleColumnsCache,
-  cancelJob,
-  retryJob,
-  resumeJob,
-  deleteJob,
-  isValidIntent,
+  clearPausedColumnCache,
+  isPgBossInstalled,
 } from '~/lib/queries.server'
 
 // A page wide enough to hold every row a test writes.
@@ -73,6 +74,16 @@ describe('Queue Queries', () => {
       expect(queues).toHaveLength(2)
       expect(queues[0].name).toBe('queue-a')
       expect(queues[1].name).toBe('queue-b')
+    })
+
+    it('leaves out pg-boss\'s own queues', async () => {
+      await createTestQueue('__pgboss__send-it')
+      await createTestQueue('queue-a')
+
+      const queues = (await getQueuePage(ctx.connectionString, ctx.schema, { limit: L })).rows
+
+      expect(queues.map(q => q.name)).toEqual(['queue-a'])
+      expect(await getQueueCount(ctx.connectionString, ctx.schema)).toBe(1)
     })
 
     it('pages after and before a cursor', async () => {
@@ -156,6 +167,56 @@ describe('Queue Queries', () => {
       expect(queue!.name).toBe('my-queue')
       expect(queue!.policy).toBe('singleton')
       expect(queue!.queuedCount).toBe(25)
+      expect(queue!.blockedCount).toBe(0)
+    })
+
+    it('returns the jobs blocked by a flow parent', async () => {
+      await createTestQueue('flow-queue')
+      const pool = new pg.Pool({ connectionString: ctx.connectionString })
+      await pool.query(`UPDATE ${ctx.schema}.queue SET blocked_count = 3 WHERE name = 'flow-queue'`)
+      await pool.end()
+
+      const queue = await getQueue(ctx.connectionString, ctx.schema, 'flow-queue')
+      expect(queue!.blockedCount).toBe(3)
+    })
+
+    // The installed pg-boss can be older or newer than v48, so each case sets the column up itself.
+    it('says when pauseQueue() paused a queue, on the page and in the list', async () => {
+      await createTestQueue('held')
+      await createTestQueue('running')
+      const pausedOn = new Date('2026-11-25T12:00:00Z')
+      const pool = new pg.Pool({ connectionString: ctx.connectionString })
+      await pool.query(`ALTER TABLE ${ctx.schema}.queue ADD COLUMN IF NOT EXISTS paused_on timestamptz`)
+      await pool.query(`UPDATE ${ctx.schema}.queue SET paused_on = $1 WHERE name = 'held'`, [pausedOn])
+      await pool.end()
+      clearPausedColumnCache()
+
+      const held = await getQueue(ctx.connectionString, ctx.schema, 'held')
+      const running = await getQueue(ctx.connectionString, ctx.schema, 'running')
+      const listed = (await getQueuePage(ctx.connectionString, ctx.schema, { limit: 10 })).rows
+
+      expect(held!.paused).toBe(true)
+      expect(held!.pausedOn).toEqual(pausedOn)
+      expect(running!.paused).toBe(false)
+      expect(running!.pausedOn).toBeNull()
+      expect(listed.find((q) => q.name === 'held')!.paused).toBe(true)
+      expect(listed.find((q) => q.name === 'running')!.paused).toBe(false)
+      expect(await getPausedQueues(ctx.connectionString, ctx.schema)).toEqual(new Map([['held', pausedOn]]))
+      clearPausedColumnCache()
+    })
+
+    it('reads every queue as running on a schema before v48', async () => {
+      await createTestQueue('old-queue')
+      const pool = new pg.Pool({ connectionString: ctx.connectionString })
+      await pool.query(`ALTER TABLE ${ctx.schema}.queue DROP COLUMN IF EXISTS paused_on`)
+      await pool.end()
+      clearPausedColumnCache()
+
+      const queue = await getQueue(ctx.connectionString, ctx.schema, 'old-queue')
+      expect(queue!.paused).toBe(false)
+      expect(queue!.pausedOn).toBeNull()
+      expect(await getPausedQueues(ctx.connectionString, ctx.schema)).toEqual(new Map())
+      clearPausedColumnCache()
     })
   })
 
@@ -579,6 +640,36 @@ describe('Job Queries', () => {
     })
   })
 
+  describe('searchQueueNames', () => {
+    it('returns the first names in name order, and whether there are more', async () => {
+      await createTestQueue('charlie')
+      await createTestQueue('alpha')
+      await createTestQueue('bravo')
+
+      expect(await searchQueueNames(ctx.connectionString, ctx.schema, '', 2))
+        .toEqual({ names: ['alpha', 'bravo'], more: true })
+      expect(await searchQueueNames(ctx.connectionString, ctx.schema, '', 3))
+        .toEqual({ names: ['alpha', 'bravo', 'charlie'], more: false })
+    })
+
+    it('matches anywhere in the name, ignoring case', async () => {
+      await createTestQueue('payments')
+      await createTestQueue('auto-pay')
+      await createTestQueue('emails')
+
+      expect(await searchQueueNames(ctx.connectionString, ctx.schema, 'PAY'))
+        .toEqual({ names: ['auto-pay', 'payments'], more: false })
+    })
+
+    it('treats LIKE wildcards in the search as plain characters', async () => {
+      await createTestQueue('a_b')
+      await createTestQueue('axb')
+
+      expect((await searchQueueNames(ctx.connectionString, ctx.schema, '_')).names).toEqual(['a_b'])
+      expect((await searchQueueNames(ctx.connectionString, ctx.schema, '%')).names).toEqual([])
+    })
+  })
+
   describe('getJobs', () => {
     it('returns empty array when no jobs exist', async () => {
       await createTestQueue('empty-queue')
@@ -765,6 +856,38 @@ describe('Job Queries', () => {
       expect(job!.data).toEqual({ foo: 'bar' })
     })
 
+    it('returns the job as findJobs() does', async () => {
+      await createTestQueue('test-queue')
+      const jobId = await sendTestJob('test-queue', { foo: 'bar' }, { priority: 5, singletonKey: 'k' })
+
+      const job = await getJobById(ctx.connectionString, ctx.schema, 'test-queue', jobId!)
+      const [expected] = await getBoss().findJobs('test-queue', { id: jobId! })
+
+      expect(job).toEqual(expected)
+    })
+
+    it('returns null for an id that is not a uuid', async () => {
+      await createTestQueue('test-queue')
+
+      expect(await getJobById(ctx.connectionString, ctx.schema, 'test-queue', 'not-a-uuid')).toBeNull()
+    })
+
+    it('reads a job when the schema version is not the one this pg-boss expects', async () => {
+      await createTestQueue('test-queue')
+      const jobId = await sendTestJob('test-queue', { foo: 'bar' })
+
+      const client = new pg.Client({ connectionString: ctx.connectionString })
+      await client.connect()
+      try {
+        await client.query(`UPDATE ${ctx.schema}.version SET version = version - 1`)
+        const job = await getJobById(ctx.connectionString, ctx.schema, 'test-queue', jobId!)
+        expect(job?.id).toBe(jobId)
+      } finally {
+        await client.query(`UPDATE ${ctx.schema}.version SET version = version + 1`)
+        await client.end()
+      }
+    })
+
     it('returns null source-tracking fields for a job that was not dead-lettered', async () => {
       await createTestQueue('test-queue')
       const jobId = await sendTestJob('test-queue', { foo: 'bar' })
@@ -799,202 +922,6 @@ describe('Job Queries', () => {
       // The reason it was dead-lettered travels as sourceOutput; the copy's own output starts empty.
       expect((dlqJob!.sourceOutput as { message: string }).message).toBe('card declined')
       expect(dlqJob!.output).toBeNull()
-    })
-  })
-})
-
-describe('Job Actions', () => {
-  describe('cancelJob', () => {
-    it('cancels a created job', async () => {
-      await createTestQueue('test-queue')
-      const jobId = await sendTestJob('test-queue', { task: 'test' })
-
-      const result = await cancelJob(ctx.connectionString, ctx.schema, 'test-queue', jobId!)
-
-      expect(result).toBe(1)
-
-      const job = await getJobById(ctx.connectionString, ctx.schema, 'test-queue', jobId!)
-      expect(job!.state).toBe('cancelled')
-    })
-
-    it('does not cancel a completed job', async () => {
-      await createTestQueue('test-queue')
-      const jobId = await sendTestJob('test-queue', { task: 'test' })
-
-      // Use pg-boss to complete the job
-      await fetchTestJob('test-queue')
-      await completeTestJob('test-queue', jobId!)
-
-      const result = await cancelJob(ctx.connectionString, ctx.schema, 'test-queue', jobId!)
-
-      expect(result).toBe(0)
-
-      const job = await getJobById(ctx.connectionString, ctx.schema, 'test-queue', jobId!)
-      expect(job!.state).toBe('completed')
-    })
-
-    it('returns 0 for non-existent job', async () => {
-      await createTestQueue('test-queue')
-
-      const result = await cancelJob(
-        ctx.connectionString,
-        ctx.schema,
-        'test-queue',
-        '00000000-0000-0000-0000-000000000000'
-      )
-
-      expect(result).toBe(0)
-    })
-  })
-
-  describe('retryJob', () => {
-    it('retries a failed job', async () => {
-      // Use retryLimit: 0 so job goes directly to 'failed' state when fail() is called
-      await createTestQueue('test-queue', { retryLimit: 0 })
-      const jobId = await sendTestJob('test-queue', { task: 'test' })
-
-      // Use pg-boss to fail the job
-      await fetchTestJob('test-queue')
-      await failTestJob('test-queue', jobId!, new Error('test failure'))
-
-      const result = await retryJob(ctx.connectionString, ctx.schema, 'test-queue', jobId!)
-
-      expect(result).toBe(1)
-
-      const job = await getJobById(ctx.connectionString, ctx.schema, 'test-queue', jobId!)
-      expect(job!.state).toBe('retry')
-    })
-
-    it('adds one attempt and keeps the start time, so the next run is counted', async () => {
-      await createTestQueue('test-queue', { retryLimit: 0 })
-      const jobId = await sendTestJob('test-queue', { task: 'test' })
-      await fetchTestJob('test-queue')
-      await failTestJob('test-queue', jobId!, new Error('test failure'))
-
-      await retryJob(ctx.connectionString, ctx.schema, 'test-queue', jobId!)
-      const retried = await getJobById(ctx.connectionString, ctx.schema, 'test-queue', jobId!)
-      expect(retried!.retryLimit).toBe(1)
-      expect(retried!.startedOn).not.toBeNull()
-
-      await fetchTestJob('test-queue')
-      const running = await getJobById(ctx.connectionString, ctx.schema, 'test-queue', jobId!)
-      expect(running!.retryCount).toBe(1)
-    })
-
-    it('does not retry a non-failed job', async () => {
-      await createTestQueue('test-queue')
-      const jobId = await sendTestJob('test-queue', { task: 'test' })
-
-      const result = await retryJob(ctx.connectionString, ctx.schema, 'test-queue', jobId!)
-
-      expect(result).toBe(0)
-
-      const job = await getJobById(ctx.connectionString, ctx.schema, 'test-queue', jobId!)
-      expect(job!.state).toBe('created')
-    })
-  })
-
-  describe('deleteJob', () => {
-    it('deletes a job', async () => {
-      await createTestQueue('test-queue')
-      const jobId = await sendTestJob('test-queue', { task: 'test' })
-
-      const result = await deleteJob(ctx.connectionString, ctx.schema, 'test-queue', jobId!)
-
-      expect(result).toBe(1)
-
-      const job = await getJobById(ctx.connectionString, ctx.schema, 'test-queue', jobId!)
-      expect(job).toBeNull()
-    })
-
-    it('does not delete active jobs', async () => {
-      await createTestQueue('test-queue')
-      const jobId = await sendTestJob('test-queue', { task: 'test' })
-
-      // Use pg-boss to make job active
-      await fetchTestJob('test-queue')
-
-      const result = await deleteJob(ctx.connectionString, ctx.schema, 'test-queue', jobId!)
-
-      expect(result).toBe(0)
-
-      const job = await getJobById(ctx.connectionString, ctx.schema, 'test-queue', jobId!)
-      expect(job).not.toBeNull()
-      expect(job!.state).toBe('active')
-    })
-
-    it('returns 0 for non-existent job', async () => {
-      await createTestQueue('test-queue')
-
-      const result = await deleteJob(
-        ctx.connectionString,
-        ctx.schema,
-        'test-queue',
-        '00000000-0000-0000-0000-000000000000'
-      )
-
-      expect(result).toBe(0)
-    })
-  })
-
-  describe('resumeJob', () => {
-    it('resumes a cancelled job', async () => {
-      await createTestQueue('test-queue')
-      const jobId = await sendTestJob('test-queue', { task: 'test' })
-
-      // Cancel the job first
-      await cancelJob(ctx.connectionString, ctx.schema, 'test-queue', jobId!)
-
-      const result = await resumeJob(ctx.connectionString, ctx.schema, 'test-queue', jobId!)
-
-      expect(result).toBe(1)
-
-      const job = await getJobById(ctx.connectionString, ctx.schema, 'test-queue', jobId!)
-      expect(job!.state).toBe('created')
-    })
-
-    it('does not resume a non-cancelled job', async () => {
-      await createTestQueue('test-queue')
-      const jobId = await sendTestJob('test-queue', { task: 'test' })
-
-      // Job is in 'created' state, not 'cancelled'
-      const result = await resumeJob(ctx.connectionString, ctx.schema, 'test-queue', jobId!)
-
-      expect(result).toBe(0)
-
-      const job = await getJobById(ctx.connectionString, ctx.schema, 'test-queue', jobId!)
-      expect(job!.state).toBe('created')
-    })
-
-    it('returns 0 for non-existent job', async () => {
-      await createTestQueue('test-queue')
-
-      const result = await resumeJob(
-        ctx.connectionString,
-        ctx.schema,
-        'test-queue',
-        '00000000-0000-0000-0000-000000000000'
-      )
-
-      expect(result).toBe(0)
-    })
-  })
-
-  describe('concurrent operations', () => {
-    it('handles concurrent cancellation attempts gracefully', async () => {
-      await createTestQueue('test-queue')
-      const jobId = await sendTestJob('test-queue', { task: 'test' })
-
-      const [result1, result2] = await Promise.all([
-        cancelJob(ctx.connectionString, ctx.schema, 'test-queue', jobId!),
-        cancelJob(ctx.connectionString, ctx.schema, 'test-queue', jobId!),
-      ])
-
-      // One should succeed, one should fail
-      expect(result1 + result2).toBe(1)
-
-      const job = await getJobById(ctx.connectionString, ctx.schema, 'test-queue', jobId!)
-      expect(job!.state).toBe('cancelled')
     })
   })
 })
@@ -1060,47 +987,22 @@ describe('Warning Queries', () => {
     })
   })
 
-  describe('getWarningCount', () => {
-    it('returns 0 when warning table does not exist', async () => {
-      // Create a minimal schema without the warning table
-      const testSchema = 'pgboss_no_warning_count'
+  describe('getWarning', () => {
+    it('reads one warning by id, and null for one that is not there', async () => {
+      const id = await insertTestWarning(ctx.schema, 'slow_query', 'Slow', { ms: 1200 })
+
+      expect(await getWarning(ctx.connectionString, ctx.schema, id)).toMatchObject({ id, type: 'slow_query', message: 'Slow', data: { ms: 1200 } })
+      expect(await getWarning(ctx.connectionString, ctx.schema, '00000000-0000-4000-8000-000000000000')).toBeNull()
+    })
+
+    it('returns null when the warning table does not exist', async () => {
+      const testSchema = 'pgboss_no_warning_one'
       const pool = new Pool({ connectionString: ctx.connectionString })
       await pool.query(`DROP SCHEMA IF EXISTS ${testSchema} CASCADE`)
       await pool.query(`CREATE SCHEMA ${testSchema}`)
       await pool.end()
 
-      const count = await getWarningCount(ctx.connectionString, testSchema)
-      expect(count).toEqual({ count: 0, capped: false })
-    })
-
-    it('returns 0 when no warnings exist', async () => {
-      const count = await getWarningCount(ctx.connectionString, ctx.schema)
-      expect(count).toEqual({ count: 0, capped: false })
-    })
-
-    it('returns total count', async () => {
-      await insertTestWarning(ctx.schema, 'slow_query', 'Warning 1')
-      await insertTestWarning(ctx.schema, 'queue_backlog', 'Warning 2')
-      await insertTestWarning(ctx.schema, 'clock_skew', 'Warning 3')
-
-      const count = await getWarningCount(ctx.connectionString, ctx.schema)
-      expect(count).toEqual({ count: 3, capped: false })
-    })
-
-    it('returns filtered count', async () => {
-      await insertTestWarning(ctx.schema, 'slow_query', 'Warning 1')
-      await insertTestWarning(ctx.schema, 'queue_backlog', 'Warning 2')
-      await insertTestWarning(ctx.schema, 'slow_query', 'Warning 3')
-
-      const count = await getWarningCount(ctx.connectionString, ctx.schema, 'slow_query')
-      expect(count).toEqual({ count: 2, capped: false })
-    })
-
-    it('stops at the cap', async () => {
-      for (let i = 0; i < 3; i++) await insertTestWarning(ctx.schema, 'slow_query', `m${i}`)
-
-      expect(await getWarningCount(ctx.connectionString, ctx.schema, null, 3)).toEqual({ count: 3, capped: false })
-      expect(await getWarningCount(ctx.connectionString, ctx.schema, null, 2)).toEqual({ count: 2, capped: true })
+      expect(await getWarning(ctx.connectionString, testSchema, '00000000-0000-4000-8000-000000000000')).toBeNull()
     })
   })
 
@@ -1239,23 +1141,6 @@ describe('Warning Queries', () => {
 })
 
 describe('Validation', () => {
-  describe('isValidIntent', () => {
-    it('returns true for valid intents', () => {
-      expect(isValidIntent('cancel')).toBe(true)
-      expect(isValidIntent('retry')).toBe(true)
-      expect(isValidIntent('delete')).toBe(true)
-      expect(isValidIntent('resume')).toBe(true)
-    })
-
-    it('returns false for invalid intents', () => {
-      expect(isValidIntent('invalid')).toBe(false)
-      expect(isValidIntent('')).toBe(false)
-      expect(isValidIntent(null)).toBe(false)
-      expect(isValidIntent(undefined)).toBe(false)
-      expect(isValidIntent(123)).toBe(false)
-    })
-  })
-
   describe('schema validation', () => {
     it('throws on invalid schema name', async () => {
       await expect(
@@ -1415,5 +1300,20 @@ describe('Schedule Queries', () => {
 
       clearScheduleColumnsCache()
     })
+  })
+})
+
+describe('isPgBossInstalled', () => {
+  it('finds the schema pg-boss installed, and says when one is missing', async () => {
+    expect(await isPgBossInstalled(getTestConnectionString(), getTestSchema())).toBe(true)
+    expect(await isPgBossInstalled(getTestConnectionString(), `${getTestSchema()}_missing`)).toBe(false)
+  })
+
+  it('reads a name the configuration capitalized as Postgres stores it', async () => {
+    expect(await isPgBossInstalled(getTestConnectionString(), getTestSchema().toUpperCase())).toBe(true)
+  })
+
+  it('says nothing when the database cannot be asked', async () => {
+    expect(await isPgBossInstalled('postgres://nobody:nothing@127.0.0.1:1/none', 'pgboss')).toBeNull()
   })
 })

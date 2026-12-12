@@ -1,7 +1,7 @@
 import { mkdtemp, mkdir, writeFile, rm } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
-import { performance } from 'node:perf_hooks'
+import { monitorEventLoopDelay, performance } from 'node:perf_hooks'
 import { it, vi } from 'vitest'
 import { expect } from './hooks.ts'
 import Nurse, { findCgroup, countCpuList } from '../src/nurse.ts'
@@ -397,11 +397,49 @@ describe('nurse', function () {
     }
   })
 
+  it('keeps its event loop delay histogram private from other nurses and monitorEventLoopDelay', async function () {
+    const first = new Nurse()
+    const second = new Nurse()
+    const external = monitorEventLoopDelay({ resolution: 20 })
+    external.enable()
+    first.start()
+    second.start()
+
+    try {
+      await first.check()
+      await second.check()
+
+      await new Promise(resolve => setTimeout(resolve, 50))
+      const until = performance.now() + 80
+      while (performance.now() < until);
+      await new Promise(resolve => setTimeout(resolve, 50))
+
+      // Resetting both an external monitorEventLoopDelay and a second Nurse must leave the
+      // first Nurse's samples intact, and Nurse.check() must not wipe the external monitor.
+      external.reset()
+      await second.check()
+      second.stop()
+
+      const sample = await first.check()
+      expect(sample.loopDelayMax).toBeGreaterThan(50)
+
+      await new Promise(resolve => setTimeout(resolve, 80))
+      const countBefore = external.count
+      expect(countBefore).toBeGreaterThan(0)
+      await first.check()
+      expect(external.count).toBeGreaterThanOrEqual(countBefore)
+    } finally {
+      first.stop()
+      second.stop()
+      external.disable()
+    }
+  })
+
   it('still samples when the event loop monitor and the cgroup probe both fail', async function () {
     vi.resetModules()
     vi.doMock('node:perf_hooks', async (importOriginal) => ({
       ...await importOriginal<typeof import('node:perf_hooks')>(),
-      monitorEventLoopDelay: () => { throw new Error('not implemented') }
+      createHistogram: () => { throw new Error('not implemented') }
     }))
     vi.doMock('node:fs/promises', async (importOriginal) => ({
       ...await importOriginal<typeof import('node:fs/promises')>(),

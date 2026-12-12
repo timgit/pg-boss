@@ -141,6 +141,11 @@ function pinZonelessDateTime (value: string) {
   return ISO_DATE.test(value) && ZONELESS_TIME.test(value.slice(10)) ? value + 'Z' : value
 }
 
+// An option set to undefined counts as not set.
+function withoutUndefined<T extends object> (options: T): T {
+  return Object.fromEntries(Object.entries(options).filter(([, value]) => value !== undefined)) as T
+}
+
 function checkSendArgs (args: any): types.Request {
   let name, data, options
 
@@ -168,7 +173,7 @@ function checkSendArgs (args: any): types.Request {
   assert(name, 'boss requires all jobs to have a queue name')
   assert(typeof options === 'object', 'options should be an object')
 
-  options = { ...options }
+  options = withoutUndefined(options)
 
   assert(!('priority' in options) || (Number.isInteger(options.priority)), 'priority must be an integer')
   options.priority = options.priority || 0
@@ -219,7 +224,7 @@ function checkUpdateArgs (args: any, { upsert = false } = {}): types.Request {
   assert(name, 'boss requires all jobs to have a queue name')
   assert(typeof data !== 'function', `${verb} cannot accept a function as the payload.  Did you intend to use work()?`)
 
-  const options = { ...(rawOptions || {}) }
+  const options = withoutUndefined(rawOptions || {})
   assert(typeof options === 'object', 'options should be an object')
 
   const { id, singletonKey, match } = options as types.UpdateOptions
@@ -265,7 +270,7 @@ function validateGroupConfig (config: any) {
   }
   assert(typeof config.group === 'object', 'group must be an object')
   assert(typeof config.group.id === 'string' && config.group.id.length > 0, 'group.id must be a non-empty string')
-  assert(!('tier' in config.group) || (typeof config.group.tier === 'string' && config.group.tier.length > 0), 'group.tier must be a non-empty string if provided')
+  assert(config.group.tier === undefined || (typeof config.group.tier === 'string' && config.group.tier.length > 0), 'group.tier must be a non-empty string if provided')
 }
 
 function validateFlowJobs (jobs: types.FlowJob[]) {
@@ -400,7 +405,7 @@ function validateGroupConcurrencyConfig (config: any) {
 
   assert(
     !(hasGlobal && hasLocal),
-    'cannot specify both groupConcurrency and localGroupConcurrency - choose one'
+    'cannot specify both groupConcurrency and localGroupConcurrency'
   )
 
   if (hasGlobal) validateGroupConcurrencyValue(config.groupConcurrency, 'groupConcurrency')
@@ -453,7 +458,7 @@ function checkWorkArgs (name: string, args: any[]): {
   assert(typeof callback === 'function', 'expected callback to be a function')
   assert(typeof options === 'object', 'expected config to be an object')
 
-  options = { ...options }
+  options = withoutUndefined(options)
 
   applyPollingInterval(options)
 
@@ -493,30 +498,34 @@ function validateTransactionalConfig (options: any) {
   assert(!options.perJobResults, 'transactional cannot be combined with perJobResults')
 }
 
-function checkFetchArgs (name: string, options: any) {
+function checkFetchArgs (name: string, rawOptions: any): types.FetchOptions {
   assert(name, 'missing queue name')
+
+  const options = withoutUndefined(rawOptions)
 
   assert(!('batchSize' in options) || (Number.isInteger(options.batchSize) && options.batchSize >= 1), 'batchSize must be an integer > 0')
   assert(!('includeMetadata' in options) || typeof options.includeMetadata === 'boolean', 'includeMetadata must be a boolean')
   assert(!('priority' in options) || typeof options.priority === 'boolean', 'priority must be a boolean')
   assert(!('ignoreStartAfter' in options) || typeof options.ignoreStartAfter === 'boolean', 'ignoreStartAfter must be a boolean')
   validatePriorityRangeConfig(options)
+
+  return options
 }
 
 function getConfig (value: string | types.ConstructorOptions): types.ResolvedConstructorOptions {
   assert(value && (typeof value === 'object' || typeof value === 'string'),
     'configuration assert: string or config object is required to connect to postgres')
 
-  const config = (typeof value === 'string')
+  const config: types.ConstructorOptions = (typeof value === 'string')
     ? { connectionString: value }
-    : { ...value }
+    : withoutUndefined(value)
 
-  config.schedule = ('schedule' in config) ? config.schedule : true
-  config.supervise = ('supervise' in config) ? config.supervise : true
-  config.migrate = ('migrate' in config) ? config.migrate : true
-  config.createSchema = ('createSchema' in config) ? config.createSchema : true
-  config.useListenNotify = ('useListenNotify' in config) ? config.useListenNotify : false
-  config.reindex = ('reindex' in config) ? config.reindex : true
+  config.schedule = config.schedule === undefined ? true : config.schedule
+  config.supervise = config.supervise === undefined ? true : config.supervise
+  config.migrate = config.migrate === undefined ? true : config.migrate
+  config.createSchema = config.createSchema === undefined ? true : config.createSchema
+  config.useListenNotify = config.useListenNotify === undefined ? false : config.useListenNotify
+  config.reindex = config.reindex === undefined ? true : config.reindex
 
   resolveBackend(config)
 
@@ -985,5 +994,6 @@ export {
   POLICY,
   validateFlowJobs,
   validateGroupConfig,
-  validateQueueArgs
+  validateQueueArgs,
+  withoutUndefined
 }

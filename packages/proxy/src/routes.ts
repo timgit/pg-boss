@@ -126,13 +126,13 @@ const post = <Schema extends z.ZodTypeAny>(
   response: z.ZodTypeAny,
   args: (body: z.infer<Schema>) => unknown[]
 ): RouteEntry => ({
-    method,
-    httpMethod: 'post',
-    tag,
-    request,
-    response,
-    args: (body: unknown) => args(body as z.infer<Schema>)
-  })
+  method,
+  httpMethod: 'post',
+  tag,
+  request,
+  response,
+  args: (body: unknown) => args(body as z.infer<Schema>)
+})
 
 const get = (
   tag: string,

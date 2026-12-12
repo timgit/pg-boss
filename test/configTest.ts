@@ -3,6 +3,7 @@ import Db, { TRANSACTION_ROLLBACK_TIMEOUT_MS } from '../src/db.ts'
 import { PgBoss, systemClock } from '../src/index.ts'
 import * as Attorney from '../src/attorney.ts'
 import * as helper from './testHelper.ts'
+import { assertTruthy } from './testHelper.ts'
 import packageJson from '../package.json' with { type: 'json' }
 import { ctx } from './hooks.ts'
 
@@ -101,6 +102,54 @@ describe('config', function () {
       expect(await deprecations({ cronWorkerIntervalSeconds: 5 })).toHaveLength(1)
       expect(await deprecations({ cronWorkerIntervalSeconds: 5 })).toHaveLength(0)
       expect(() => Attorney.getConfig({ connectionString: 'postgres://localhost/db', cronWorkerIntervalSeconds: 46 })).toThrow('cronWorkerIntervalSeconds must be between 1 and 45 seconds')
+    })
+  })
+
+  describe('options set to undefined', function () {
+    const options = {
+      priority: undefined,
+      retryLimit: undefined,
+      expireInSeconds: undefined,
+      retentionSeconds: undefined,
+      deleteAfterSeconds: undefined
+    }
+
+    it('send() treats them as not set', function () {
+      const { options: resolved } = Attorney.checkSendArgs(['queue', null, options])
+      assertTruthy(resolved)
+      expect(resolved.priority).toBe(0)
+      expect('retryLimit' in resolved).toBe(false)
+    })
+
+    it('update() treats them as not set', function () {
+      const { options: resolved } = Attorney.checkUpdateArgs(['queue', null, { id: 'a', ...options }])
+      assertTruthy(resolved)
+      expect(Object.keys(resolved)).toEqual(['id'])
+    })
+
+    it('send() treats a group tier set to undefined as not set', function () {
+      const { options: resolved } = Attorney.checkSendArgs(['queue', null, { group: { id: 'tenant', tier: undefined } }])
+      assertTruthy(resolved)
+      expect(resolved.group).toEqual({ id: 'tenant', tier: undefined })
+    })
+
+    it('work() treats them as not set', function () {
+      const { options: resolved } = Attorney.checkWorkArgs('queue', [{ batchSize: undefined, pollingIntervalSeconds: undefined, localConcurrency: undefined }, async () => {}])
+      expect('batchSize' in resolved).toBe(false)
+      expect('localConcurrency' in resolved).toBe(false)
+      expect(resolved.pollingInterval).toBe(Attorney.checkWorkArgs('queue', [async () => {}]).options.pollingInterval)
+    })
+
+    it('fetch() treats them as not set', function () {
+      expect(Attorney.checkFetchArgs('queue', { batchSize: undefined, ignoreStartAfter: undefined })).toEqual({})
+    })
+
+    it('the constructor treats them as not set', function () {
+      const connectionString = 'postgres://localhost/db'
+      const resolved = Attorney.getConfig({ connectionString, maintenanceIntervalSeconds: undefined, monitorIntervalSeconds: undefined })
+      const defaults = Attorney.getConfig({ connectionString })
+      expect(resolved.maintenanceIntervalSeconds).toBe(defaults.maintenanceIntervalSeconds)
+      expect(resolved.monitorIntervalSeconds).toBe(defaults.monitorIntervalSeconds)
     })
   })
 
@@ -214,6 +263,25 @@ describe('config', function () {
     expect(config.schema.length > 50).toBeTruthy()
 
     expect(() => new PgBoss(config)).toThrow()
+  })
+
+  it('treats options set to undefined as their defaults', function () {
+    const resolved = Attorney.getConfig({
+      connectionString: 'postgres://localhost/db',
+      schedule: undefined,
+      supervise: undefined,
+      migrate: undefined,
+      createSchema: undefined,
+      useListenNotify: undefined,
+      reindex: undefined
+    })
+
+    expect(resolved.schedule).toBe(true)
+    expect(resolved.supervise).toBe(true)
+    expect(resolved.migrate).toBe(true)
+    expect(resolved.createSchema).toBe(true)
+    expect(resolved.useListenNotify).toBe(false)
+    expect(resolved.reindex).toBe(true)
   })
 
   describe('clock', function () {

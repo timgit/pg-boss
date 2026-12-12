@@ -1,6 +1,6 @@
 # CLI
 
-pg-boss includes a command-line interface that can be used to manage some database operations without requiring writing custom code against the API. This is useful for CI/CD pipelines, database setup scripts, or manual schema management.
+pg-boss includes a command-line interface that runs some database operations without custom code against the API. Use it in CI/CD pipelines and database setup scripts, or to manage the schema by hand.
 
 ## Installation
 
@@ -11,7 +11,7 @@ npm install -g pg-boss
 pg-boss --help
 ```
 
-Or run directly with npx:
+To run the CLI without a global install, use npx:
 
 ```bash
 npx pg-boss --help
@@ -26,14 +26,14 @@ npx pg-boss --help
 | `version` | Show current schema version |
 | `doctor` | Check for schema drift (indexes, functions, enum) against the expected schema |
 | `reindex` | Rebuild bloated job indexes with `REINDEX INDEX CONCURRENTLY` |
-| `rollback` | Rollback the last migration |
-| `plans <subcommand>` | Output SQL without executing (subcommands: `create` (alias `construct`), `migrate`, `rollback`; defaults to `migrate`) |
+| `rollback` | Roll back the last migration |
+| `plans <subcommand>` | Output SQL without executing (subcommands: `create` (alias `construct`), `migrate`, `rollback`, `uninstall`; defaults to `migrate`) |
 
 Every command reads its connection from the same sources (see [Connection Configuration](#connection-configuration)). Commands that touch the database exit `1` on error. A failed connection or a missing permission is an error, and its message goes to stderr. A command reports pg-boss as not installed only when the schema or its `version` table does not exist.
 
 ### `migrate`
 
-Brings the schema up to the latest version, running any pending migrations in order. If pg-boss is not yet installed, it creates the schema first (equivalent to `create`). If the schema is already current, it reports that and does nothing. The commands a migration leaves for the background worker, such as `CREATE INDEX CONCURRENTLY` builds, are inlined and fanned out across every partitioned queue table. A migration run needs no live worker. They run after the migration commits. If one fails, `migrate` exits with an error that lists the commands left to run by hand. Pass `--dry-run` to print the SQL without executing it. It is rendered from the database's actual current version.
+Brings the schema up to the latest version by running any pending migrations in order. If pg-boss is not yet installed, `migrate` creates the schema first (equivalent to `create`). On a schema that's already current, it reports the schema as current and changes nothing. `migrate` inlines the commands a migration leaves for the background worker, such as `CREATE INDEX CONCURRENTLY` builds, and fans them out across every partitioned queue table. A migration run needs no live worker. The inlined commands run after the migration commits. If one fails, `migrate` exits with an error that lists the commands left to run by hand. Pass `--dry-run` to print the SQL without executing it. The SQL is rendered from the database's actual current version.
 
 ```bash
 pg-boss migrate --connection-string postgres://localhost/myapp
@@ -42,7 +42,7 @@ pg-boss migrate --connection-string postgres://localhost/myapp --dry-run
 
 ### `create`
 
-Installs the pg-boss schema from scratch at the latest version. If pg-boss is already installed in the target schema, it reports the existing version and makes no changes (use `migrate` to upgrade). Pass `--dry-run` to print the `CREATE` SQL without executing it.
+Installs the pg-boss schema from scratch at the latest version. If pg-boss is already installed in the target schema, `create` reports the existing version and makes no changes (use `migrate` to upgrade). Pass `--dry-run` to print the `CREATE` SQL without executing it.
 
 ```bash
 pg-boss create --connection-string postgres://localhost/myapp
@@ -58,15 +58,15 @@ pg-boss version --connection-string postgres://localhost/myapp
 
 ### `doctor`
 
-Reports anything in the live schema that no longer matches what pg-boss expects. The CLI wrapper around [`detectSchemaDrift()`](api/ops#detectschemadrift), which documents what is compared and what each backend skips.
+Reports anything in the live schema that no longer matches what pg-boss expects. `doctor` is the CLI wrapper around [`detectSchemaDrift()`](api/ops#detectschemadrift), whose docs cover the check's comparisons and the checks each backend skips.
 
-Exits `0` when the schema is clean and `1` when drift is found or pg-boss is not installed, so it can gate a deploy. Extra-index warnings never change the exit code.
+Exits `0` when the schema is clean and `1` when drift is found or pg-boss is not installed. A deploy can gate on that exit code, which extra-index warnings don't change.
 
 ```bash
 pg-boss doctor --connection-string postgres://localhost/myapp
 ```
 
-Every entry prints with the statement that repairs it. A `mismatched` index shows the expected statement beside the one in the catalog:
+Every entry prints with the statement that repairs it. A `mismatched` index shows the expected statement beside the catalog's statement:
 
 ```
 Schema "pgboss" version 37 (latest: 37)
@@ -79,7 +79,7 @@ MISMATCHED (definition differs) (1):
 ✗ Schema drift detected
 ```
 
-Every other category prints under a heading of its own: `MISSING TABLES`, `MISSING FUNCTIONS`, `MISMATCHED FUNCTIONS`, `COLUMN DRIFT`, `CONSTRAINT DRIFT`, `ENUM DRIFT`, and `⚠ EXTRA INDEXES` for indexes pg-boss does not expect, which are harmless and leave the exit code at `0`:
+Every other category prints under a heading of its own: `MISSING TABLES`, `MISSING FUNCTIONS`, `MISMATCHED FUNCTIONS`, `COLUMN DRIFT`, `CONSTRAINT DRIFT`, `ENUM DRIFT`, and `⚠ EXTRA INDEXES` for indexes pg-boss does not expect. Extra indexes are harmless and leave the exit code at `0`. A run that finds several kinds of drift prints:
 
 ```
 ⚠ EXTRA INDEXES (present on a managed table but not expected, harmless) (1):
@@ -99,23 +99,21 @@ CONSTRAINT DRIFT (missing or unexpected constraints) (1):
     missing:    CHECK ((dead_letter IS DISTINCT FROM name))
 ```
 
-`doctor` diagnoses; the only thing it repairs is a leftover clock override, and only when asked with `--fix` (below). The schema it checks is already at the latest version, so a restart or `migrate` will not repair what it finds. Run the printed statement yourself, inserting `CONCURRENTLY` on a live table. [Remediation](api/ops#detectschemadrift) covers every category.
+The only thing `doctor` repairs is a leftover clock override, and only when you pass `--fix` (below). A restart or `migrate` won't repair what `doctor` finds, because the schema it checks is already at the latest version. Run the printed statement yourself, and add `CONCURRENTLY` on a live table. [Remediation](api/ops#detectschemadrift) covers every category.
 
 #### `doctor --fix`
 
-Repairs exactly one thing: a `job_now()` left overridden by a [TestClock](api/testing) whose run was killed before it released the clock. The override keeps time correct, since the body falls through to real time for any session that never opted in. What it no longer does is inline, so every statement that reads the clock pays a per-row function call. `--fix` restores the canonical body and drops the clock table, then re-runs the scan so the summary and exit code describe the repaired schema.
+Repairs exactly one thing: a `job_now()` left overridden by a [TestClock](api/testing) whose run was killed before it released the clock. The override keeps time correct, since the body falls through to real time for any session that didn't opt in. The overridden function no longer inlines, though. Every statement that reads the clock pays a per-row function call. `--fix` restores the canonical body and drops the clock table, then re-runs the scan so the summary and exit code describe the repaired schema.
 
 ```bash
 pg-boss doctor --connection-string postgres://localhost/myapp --fix
 ```
 
-> **Warning:** a leftover override is indistinguishable from one a live instance is holding right now, which is why nothing repairs it automatically. Only run `--fix` when no instance holds a live TestClock against this schema.
-
-Nothing else `doctor` finds is ever repaired.
+> **Warning:** nothing repairs a leftover override automatically, because it looks the same as an override a live instance is holding right now. Only run `--fix` when no instance holds a live TestClock against this schema.
 
 ### `reindex`
 
-Rebuilds bloated job indexes with `REINDEX INDEX CONCURRENTLY`, one at a time, skipping any index the connected role does not own. Without flags it rebuilds only the indexes the bloat check flags; `--force` rebuilds every job index. `--dry-run` prints the SQL instead of running it. Unsupported on CockroachDB, which neither accepts `REINDEX` nor reports the catalog statistics the bloat check reads.
+Rebuilds bloated job indexes with `REINDEX INDEX CONCURRENTLY`, one at a time. It skips any index the connected role does not own. Without flags it rebuilds only the indexes the bloat check flags; `--force` rebuilds every job index. `--dry-run` prints the SQL instead of running it. `reindex` isn't supported on CockroachDB or YugabyteDB. Both reject `REINDEX`, and the catalog statistics the bloat check reads are missing or always zero there.
 
 ```bash
 pg-boss reindex --connection-string postgres://localhost/myapp
@@ -124,7 +122,7 @@ pg-boss reindex --connection-string postgres://localhost/myapp --force --dry-run
 
 ### `rollback`
 
-Reverts the last migration, moving the schema back one version. It refuses to go below the minimum version (prints `Cannot rollback: already at minimum version`) and reports if pg-boss is not installed. Pass `--dry-run` to print the rollback SQL without executing it.
+Moves the schema back one version by reverting the last migration. It refuses to go below the minimum version (prints `Cannot rollback: already at minimum version`) and reports if pg-boss is not installed. Pass `--dry-run` to print the rollback SQL without executing it.
 
 ```bash
 pg-boss rollback --connection-string postgres://localhost/myapp
@@ -133,7 +131,7 @@ pg-boss rollback --connection-string postgres://localhost/myapp --dry-run
 
 ### `plans <subcommand>`
 
-Prints SQL to stdout without touching the database, which is useful for review, manual execution, or checking into version control. Subcommands:
+Prints SQL to stdout without touching the database. Use the SQL for review, manual execution, or checking into version control. Subcommands:
 
 | Subcommand | Output |
 |------------|--------|
@@ -142,7 +140,7 @@ Prints SQL to stdout without touching the database, which is useful for review, 
 | `rollback` | SQL to roll back one version from the latest |
 | `uninstall` | SQL to remove every pg-boss object, for a schema pg-boss shares with other objects |
 
-A connection is **optional**. Given one, `plans migrate` enumerates the partitioned queue tables so per-partition index builds are included; without one, it emits a `job_common`-only script and prints a note. All other subcommands need no connection.
+A connection is **optional**. With a connection, `plans migrate` enumerates the partitioned queue tables so per-partition index builds are included. Without a connection, it emits a `job_common`-only script and prints a note. All other subcommands need no connection.
 
 ```bash
 # Output install SQL for a custom schema (no connection needed)
@@ -158,9 +156,9 @@ pg-boss plans rollback --schema myapp_jobs
 pg-boss plans uninstall --schema myapp
 ```
 
-## Connection Configuration
+## Connection configuration
 
-The CLI supports multiple ways to configure the database connection, in order of precedence:
+The CLI reads the database connection from these sources, in order of precedence:
 
 1. **Command-line arguments**
    ```bash
@@ -180,9 +178,9 @@ The CLI supports multiple ways to configure the database connection, in order of
 
    Supported: `PGBOSS_DATABASE_URL`, `PGBOSS_HOST`, `PGBOSS_PORT`, `PGBOSS_DATABASE`, `PGBOSS_USER`, `PGBOSS_PASSWORD`, `PGBOSS_SCHEMA`, `PGBOSS_BACKEND`.
 
-   This allows admin credentials for migrations to coexist with regular application database credentials (e.g., `DATABASE_URL` for the app, `PGBOSS_DATABASE_URL` for migrations).
+   With these variables, admin credentials for migrations sit beside the application's own database credentials (for example, `DATABASE_URL` for the app and `PGBOSS_DATABASE_URL` for migrations).
 
-3. **Config file** (pgboss.json or .pgbossrc in current directory, or specify with `--config`)
+3. **Config file** (pgboss.json, .pgbossrc or .pgbossrc.json in current directory, or specify with `--config`)
    ```bash
    pg-boss migrate --config ./config/pgboss.json
    ```
@@ -211,11 +209,11 @@ The CLI supports multiple ways to configure the database connection, in order of
 | `--user` | `-u` | Database user |
 | `--password` | `-p` | Database password |
 | `--schema` | `-s` | pg-boss schema name (default: pgboss) |
-| `--config` | `-c` | Path to config file (default: pgboss.json, .pgbossrc, .pgbossrc.json) |
+| `--config` | `-c` | Path to config file (default: pgboss.json, .pgbossrc, .pgbossrc.json). A file named here must exist. |
 | `--ssl` | | Enable SSL connection (`rejectUnauthorized: false`) |
 | `--backend` | | Database backend profile: `postgres` (default), `cockroachdb`, `citus` |
 | `--dry-run` | | Show SQL without executing (for `migrate`, `create`, `rollback`, `plans`, `reindex`) |
-| `--force` | | Rebuild every job index, not just the bloated ones (for `reindex`) |
+| `--force` | | Rebuild every job index, bloated or not (for `reindex`) |
 | `--fix` | | Restore a `job_now()` left overridden by a killed TestClock run (for `doctor`) |
 | `--help` | `-h` | Show help |
 
@@ -223,16 +221,16 @@ The CLI supports multiple ways to configure the database connection, in order of
 
 ## Backends
 
-A connection string does not say which engine is on the other end of it, and the engines do not accept the same schema. `--backend` (or `PGBOSS_BACKEND`, or `"backend"` in the config file) names the profile. Every command that writes or prints schema uses it to pick the statements that backend supports: `create`, `migrate`, `rollback`, `plans`, `doctor`, `reindex`. It is the same profile the library constructor takes, so the CLI and a running `PgBoss` produce the same schema.
+A connection string does not say which engine is on the other end of it. The engines also don't accept the same schema. `--backend` (or `PGBOSS_BACKEND`, or `"backend"` in the config file) names the profile. Every command that writes or prints schema uses it to pick the statements the backend supports: `create`, `migrate`, `rollback`, `plans`, `doctor`, `reindex`. The CLI and a running `PgBoss` produce the same schema, because `--backend` takes the same profile as the library constructor.
 
-Without it the CLI assumes stock PostgreSQL. On CockroachDB that means table partitioning, advisory locks, covering indexes and a column written in the transaction that added it, so the migration fails partway rather than up front.
+Without `--backend` the CLI assumes stock PostgreSQL. On CockroachDB, the migration then fails partway through instead of up front, because it uses table partitioning, advisory locks, covering indexes and a write to a column in the transaction that added it.
 
 ```bash
 # CockroachDB
 pg-boss migrate --backend cockroachdb --connection-string postgres://root@localhost:26257/mydb
 ```
 
-`pglite` is in-process and has no connection string, so it is library-only and rejected here.
+Because `pglite` is in-process and has no connection string, only the library can use it. The CLI rejects `pglite`.
 
 ## Examples
 
