@@ -135,6 +135,24 @@ describe('failure', function () {
     expect(failed.output).toEqual({ value: 'smtp outage' })
   })
 
+  it('fail() wraps a Date in value prop', async function () {
+    ctx.boss = await helper.start(ctx.bossConfig)
+
+    const jobId = await ctx.boss.send(ctx.schema)
+    assertTruthy(jobId)
+
+    const [job] = await ctx.boss.fetch(ctx.schema)
+    assertTruthy(job)
+
+    const failedAt = new Date()
+    const result = await ctx.boss.fail(ctx.schema, job, failedAt)
+    expect(result.affected).toBe(1)
+
+    const failed = await ctx.boss.getJobById(ctx.schema, jobId)
+    assertTruthy(failed)
+    expect(failed.output).toEqual({ value: failedAt.toISOString() })
+  })
+
   it('failure via Promise reject() should pass object payload', async function () {
     ctx.boss = await helper.start({ ...ctx.bossConfig, __test__enableSpies: true })
     const something = 'clever'

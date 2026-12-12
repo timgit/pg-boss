@@ -792,7 +792,7 @@ A plain id applies to whatever attempt currently holds the job, which is what an
 
 ### `complete(name, id, data, options)`
 
-Completes an active job. You'd usually call it only after `fetch()`. Accepts an optional `data` argument for job output and an optional `options` object.
+Completes an active job. You'd usually call it only after `fetch()`. Accepts an optional `data` argument for job output and an optional `options` object. `data` is stored by the same rules as for [`fail()`](#fail-name-id-data-options).
 
 ```js
 const [job] = await boss.fetch('report-generation')
@@ -831,7 +831,7 @@ Marks a job as failed. The job can be active or still queued (`created` or `retr
 
 Resolves with `{ jobs, requested, affected }`, as [`complete()`](#complete-name-id-data-options) does. A job that is already completed, cancelled or failed, an id with no job in this queue, or a fetched job whose claim lapsed does not reject the promise. `affected` is then lower than `requested`.
 
-`data` is stored as the job's output and accepts a value of any type, such as the error a `catch` block receives. An `Error` is stored with its name, message and stack. A plain object is stored as it is. An array, a string or a number is stored as `{ value }`. `null`, `undefined` or a function leaves the output empty.
+`data` is stored as the job's output and accepts a value of any type, such as the error a `catch` block receives. An `Error` is stored with its name, message and stack. A plain object is stored as it is, with any `Date` inside it as an ISO string. An array, a string, a number, or an object whose `toJSON()` returns a string or a number (such as a `Date` or a `URL`) is stored as `{ value }`. A `Map` or a `Set` loses its entries and is stored as `{}`. `null`, `undefined` or a function leaves the output empty.
 
 ```js
 const [job] = await boss.fetch('email-send')
