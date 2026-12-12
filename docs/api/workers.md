@@ -330,7 +330,7 @@ await boss.send('email-welcome', { to: 'new@user.com' })
 
 **Notes and limitations:**
 
-- A job that can run now sends a notification that wakes the queue's workers. A future-dated job (`startAfter`, `sendAfter()`, debouncing) sends a notification that carries its delay. Each worker then sets a timer for the time the job comes due.
+- A job that can run now sends a notification that wakes the queue's workers. A future-dated job (`startAfter`, `sendAfter()`, debouncing) due within 30 seconds sends a notification that carries its delay. Each worker then sets a timer for the time the job comes due.
 - Before it sleeps, a worker also looks up the queue's next future `startAfter`. The lookup finds jobs sent before the worker started, retries waiting out `retryDelay` and jobs whose notification was lost while the listener reconnected. A retry that another process writes while the worker sleeps waits for the next poll. So does a due time later than the next backstop poll.
 - Jobs blocked by [flow](./jobs.md) dependencies are picked up by polling once they become eligible.
 - A NOTIFY is emitted transactionally with the insert and fires on commit. When you create jobs inside your own transaction via the `db` option, the notification commits atomically with your transaction.

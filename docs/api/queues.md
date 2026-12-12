@@ -98,7 +98,7 @@ Each policy except `standard` has a unique index on the queue name and `singleto
 
 * **notify**, boolean, default false
 
-  When true, creating a job on this queue that can run now emits a Postgres `NOTIFY`. Workers then wake right away instead of waiting for their next poll. The option has an effect only when the instance starts with the [`useListenNotify`](./constructor.md#uselistennotify) option, which runs the listener. Jobs scheduled for the future (through `sendAfter()` or throttling or debouncing, for example) do **not** emit a notification. Polling picks them up once they're due. See [Workers › Low-latency dispatch with LISTEN/NOTIFY](./workers.md#low-latency-dispatch-with-listen-notify).
+  When true, creating a job on this queue emits a Postgres `NOTIFY` when the job can run now or comes due within 30 seconds, the default [`notifyPollingIntervalSeconds`](./workers.md#work-name-options-handler). Workers then wake right away, or set a timer for the job's due time, instead of waiting for their next poll. A job due later emits no notification, and workers find it through polling. The option has an effect only when the instance starts with the [`useListenNotify`](./constructor.md#uselistennotify) option, which runs the listener. Postgres commits each transaction that emitted a `NOTIFY` on its own, without sharing a disk flush with other commits. Concurrent producers on a notify queue therefore commit fewer transactions per second than on a queue without it. Commits that emit no notification are not affected. See [Workers › Low-latency dispatch with LISTEN/NOTIFY](./workers.md#low-latency-dispatch-with-listen-notify).
 
 **Retry options**
 
