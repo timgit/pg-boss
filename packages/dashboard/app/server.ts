@@ -3,41 +3,39 @@ import { serveStatic } from '@hono/node-server/serve-static'
 import { createRequestHandler, RouterContextProvider, type ServerBuild } from 'react-router'
 import type { Context } from 'hono'
 import { configureAuth } from './lib/auth.server'
-import { configureReadOnly } from './lib/read-only.server'
-import { getDatabaseConfigs, findDatabaseById, parseSiteUrl, toSiteOrigin, type DatabaseConfig } from './lib/config.server'
-import { dbContext } from './lib/db-context'
-import type { ProServerOverlay } from './lib/pro-contract'
+import { configureReadOnly, openWritesWarning } from './lib/read-only.server'
+import { getSchemaConfigs, findSchemaById, parseSiteUrl, toSiteOrigin, type SchemaConfig } from './lib/config.server'
+import { schemaContext } from './lib/schema-context'
+import type { ProServerOverlay, ProSite } from './lib/pro-contract'
 import { renderManifestSource, withBasePath } from './lib/runtime-base-path'
 import { stripBasePrefix } from './lib/base-path'
 
 // Resolve the per-request load context the loaders/actions rely on. The selected
-// database comes from the `?db=` query param or the `pgboss_db` cookie, falling back
-// to the first configured database. With `v8_middleware` on, loaders read these
-// values via `context.get(dbContext)`.
+// schema comes from the `?schema=` query param or the `pgboss_schema` cookie, falling back
+// to the first configured schema. With `v8_middleware` on, loaders read these
+// values via `context.get(schemaContext)`.
 //
 // Exported for the tests, which assert the overlay hook runs last. Nothing else
 // should call it.
 export function getLoadContext (
   c: Context,
-  databases: DatabaseConfig[],
+  schemas: SchemaConfig[],
   overlay: ProServerOverlay | null = null
 ): RouterContextProvider {
   const url = new URL(c.req.url)
-  const dbId = url.searchParams.get('db') || c.req.header('cookie')?.match(/pgboss_db=([^;]+)/)?.[1] || null
-  const currentDb = findDatabaseById(databases, dbId) || databases[0]
+  const schemaId = url.searchParams.get('schema') || c.req.header('cookie')?.match(/pgboss_schema=([^;]+)/)?.[1] || null
+  const currentSchema = findSchemaById(schemas, schemaId) || schemas[0]
 
   const context = new RouterContextProvider()
-  context.set(dbContext, {
-    databases,
-    currentDb,
-    // Backwards-compatible accessors
-    DB_URL: currentDb?.url || 'postgres://localhost/pgboss',
-    SCHEMA: currentDb?.schema || 'pgboss',
+  context.set(schemaContext, {
+    schemas,
+    currentSchema,
+    connection: { url: currentSchema?.connection.url || 'postgres://localhost/pgboss', schema: currentSchema?.connection.schema || 'pgboss' },
   })
 
-  // Last, so the overlay can narrow what was just chosen as well as add to it —
-  // a viewer scoped to one database has to be able to override `currentDb`, not
-  // merely to observe that the free default disagreed with them.
+  // Last, so the overlay can narrow what was just chosen as well as add to it.
+  // A viewer scoped to one schema has to be able to override `currentSchema`, not
+  // merely to observe that the dashboard's default disagreed with them.
   overlay?.loadContext?.(c, context)
 
   return context
@@ -58,8 +56,8 @@ export interface CreateHonoAppOptions {
   serveStaticAssets?: boolean;
   /** Where the built client assets live. Defaults to `./build/client`, relative to the cwd. */
   clientRoot?: string;
-  /** Defaults to the databases described by DATABASE_URL / PGBOSS_SCHEMA. */
-  databases?: DatabaseConfig[];
+  /** Defaults to the schemas described by DATABASE_URL. */
+  schemas?: SchemaConfig[];
   /** Overrides the base path baked into the build. Production builds only. */
   basePath?: string;
   /** Apply PGBOSS_DASHBOARD_AUTH_*. Off when embedded: the host authenticates. */
@@ -70,11 +68,9 @@ export interface CreateHonoAppOptions {
    * and `null` turns it off, as the embedded handler does without its own `siteUrl`.
    */
   siteUrl?: string | null;
-  /** Hosts (`host[:port]`, `*.example.com`) a form may be submitted from when a proxy hides the public origin. */
-  allowedActionOrigins?: string[];
   /**
-   * The Pro overlay's server half, from `loadProServer()`, or `null` for a free
-   * build — which is the only shape this package is ever tested against on its
+   * The Pro overlay's server half, from `serverOverlayOf(build)`, or `null` for a build
+   * without Pro, which is the only shape this package is ever tested against on its
    * own.
    *
    * Required, with no default, and that is the whole point. An entry point that
@@ -91,20 +87,21 @@ export function createHonoApp ({
   mode,
   serveStaticAssets = false,
   clientRoot = './build/client',
-  databases,
+  schemas,
   basePath,
   auth = true,
   siteUrl,
-  allowedActionOrigins,
   overlay,
 }: CreateHonoAppOptions): Hono {
   const app = new Hono()
   const siteOrigin = siteUrl === undefined ? parseSiteUrl() : siteUrl === null ? undefined : toSiteOrigin(siteUrl, 'siteUrl')
-  const rehomed = typeof givenBuild === 'function' ? givenBuild : withBasePath(givenBuild, basePath)
-  const build = typeof rehomed === 'function' || !allowedActionOrigins
-    ? rehomed
-    : { ...rehomed, allowedActionOrigins }
+  const build = typeof givenBuild === 'function' ? givenBuild : withBasePath(givenBuild, basePath)
   const mountPath = typeof build !== 'function' && build.basename && build.basename !== '/' ? build.basename : ''
+  const publicSite: ProSite = {
+    url: siteOrigin ? `${siteOrigin}${mountPath}` : null,
+    basePath: typeof build === 'function' ? null : mountPath,
+    schemas: () => schemas ?? getSchemaConfigs(),
+  }
 
   if (mountPath) {
     // `${mountPath}.data` is the index route's data request: a sibling of the mount path.
@@ -124,11 +121,10 @@ export function createHonoApp ({
   // after the gate, or mounting Pro would quietly open a hole in a dashboard
   // that was password-protected the day before.
   //
-  // Whichever branch runs, a credential the operator configured is never
-  // discarded in silence. There are two ways to end up ignoring one — an overlay
-  // that authenticates instead, or a host that says it will — and both say so on
-  // stdout. An operator who set a password and is not being asked for one needs
-  // to hear that from us rather than discover it.
+  // A host that says it authenticates ignores a configured credential, and says so on stdout: an
+  // operator who set a password and is not being asked for one needs to hear that from us. Pro
+  // ignores PGBOSS_DASHBOARD_AUTH_* without a word, because the name already says the setting is
+  // the dashboard's.
   const configuredCredential = Boolean(
     process.env.PGBOSS_DASHBOARD_AUTH_USERNAME || process.env.PGBOSS_DASHBOARD_AUTH_PASSWORD
   )
@@ -141,8 +137,7 @@ export function createHonoApp ({
     // definition not authenticated yet.
     // `ownsAuth` without a `server` hook registers nothing, and this branch has
     // already skipped `configureAuth` — the result is a dashboard with no
-    // authentication at all that has just announced it is ignoring the operator's
-    // password. `server` is optional on the contract because an overlay may add
+    // authentication at all. `server` is optional on the contract because an overlay may add
     // routes without owning auth; claiming `ownsAuth` is what makes it required.
     if (!overlay.server) {
       throw new Error(
@@ -151,11 +146,7 @@ export function createHonoApp ({
       )
     }
 
-    if (configuredCredential) {
-      console.log('PGBOSS_DASHBOARD_AUTH_* ignored: the Pro overlay provides authentication.')
-    }
-
-    overlay.server(app)
+    overlay.server(app, publicSite)
   } else {
     // Basic auth (no-op unless PGBOSS_DASHBOARD_AUTH_* are set). Runs before the
     // handler so static assets and SSR responses are both gated — and before the
@@ -169,13 +160,16 @@ export function createHonoApp ({
       )
     }
 
-    overlay?.server?.(app)
-  }
+    overlay?.server?.(app, publicSite)
 
-  // Read-only mode (no-op unless PGBOSS_DASHBOARD_READ_ONLY=1). Runs after auth so a
-  // rejected mutation still requires credentials to provoke, and before the SSR
-  // handler so every route action is covered by one check.
-  configureReadOnly(app)
+    // After auth, so a refused change still needs the credential to provoke, and before the SSR
+    // handler, so the one check covers every route action.
+    configureReadOnly(app)
+
+    // Said once, at startup, and not by the dev server, which only maintainers run.
+    const open = mode === 'production' ? openWritesWarning(auth, configuredCredential) : null
+    if (open) console.warn(open)
+  }
 
   if (serveStaticAssets) {
     // The build's own basename is the single source of truth (baked by
@@ -194,7 +188,7 @@ export function createHonoApp ({
       : undefined
 
     // The static manifest file still carries the baked asset URLs: answer with the re-homed one.
-    if (typeof build !== 'function' && rehomed !== givenBuild) {
+    if (typeof build !== 'function' && build !== givenBuild) {
       const manifestSource = renderManifestSource(build)
 
       app.get(build.assets.url, (c) => c.body(manifestSource, 200, {
@@ -233,11 +227,31 @@ export function createHonoApp ({
     app.use('*', serveStatic({ root: clientRoot, rewriteRequestPath }))
   }
 
+  // Dashboard 1.x named the schema in `?db=`. A page opened from one of its links moves to the
+  // same URL with `?schema=`, so the address bar shows the link to share. Single-fetch `.data`
+  // requests come from this build's own links, which already say `schema`.
+  app.get('*', async (c, next) => {
+    const url = new URL(c.req.url)
+    if (!url.searchParams.has('db') || url.pathname.endsWith('.data')) return next()
+
+    const params = new URLSearchParams()
+    for (const [key, value] of url.searchParams) {
+      if (key === 'db') {
+        if (!url.searchParams.has('schema') && !params.has('schema')) params.append('schema', value)
+      } else {
+        params.append(key, value)
+      }
+    }
+    const search = params.toString()
+
+    return c.redirect(`${url.pathname}${search ? `?${search}` : ''}`, 301)
+  })
+
   const productionHandler = typeof build === 'function' ? undefined : createRequestHandler(build, mode)
 
   app.all('*', async (c) => {
     const handler = productionHandler ?? createRequestHandler(await (build as () => ServerBuild | Promise<ServerBuild>)(), mode)
-    const response = await handler(c.req.raw, getLoadContext(c, databases ?? getDatabaseConfigs(), overlay))
+    const response = await handler(c.req.raw, getLoadContext(c, schemas ?? getSchemaConfigs(), overlay))
 
     if (response.status === 400) warnOnRefusedAction(c.req.raw)
 

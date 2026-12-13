@@ -1,7 +1,9 @@
 import assert from 'node:assert'
+import { createHash } from 'node:crypto'
 import EventEmitter from 'node:events'
 import { ClaimTimer } from './claimTimer.ts'
 import Db from './db.ts'
+import * as migrationStore from './migrationStore.ts'
 import * as plans from './plans.ts'
 import { delay, unwrapSQLResult } from './tools.ts'
 import * as types from './types.ts'
@@ -50,6 +52,9 @@ type Running = {
   abort: AbortController
 }
 
+// The most characters of a rejected command that its error event carries.
+const REJECTED_COMMAND_MAX_LENGTH = 2000
+
 // How often stop() repeats a cancel that found nothing to cancel. It can land between two statements
 // of one row, or before the statement reaches the server. It also finds nothing when the role cannot
 // see the statement in pg_stat_activity, and then stop() keeps trying until the statement ends.
@@ -62,6 +67,7 @@ class Bam extends EventEmitter implements types.EventsMixin {
   #running: Running | undefined
   #db: types.IDatabase
   #config: types.ResolvedConstructorOptions
+  #migrations: types.Migration[] | undefined
 
   events = events
 
@@ -265,6 +271,11 @@ class Bam extends EventEmitter implements types.EventsMixin {
       return false
     }
 
+    if (!this.#isKnownCommand(entry)) {
+      await this.#reject(entry)
+      return true
+    }
+
     const running: Running = { id: entry.id, stopped: false, ended: false, ending: 'wait', abort: new AbortController() }
     this.#running = running
 
@@ -399,11 +410,65 @@ class Bam extends EventEmitter implements types.EventsMixin {
     return true
   }
 
+  // A row runs only when its command is one this release's migrations enqueue, under the row's name,
+  // version and table. The bam table holds plain text that any role with write access to it can
+  // change, and BAM runs it with this instance's privileges.
+  #isKnownCommand (entry: BamClaim): boolean {
+    if (this.#config.__test__run_any_bam_command) return true
+
+    return migrationStore.isMigrationBamCommand(this.#getMigrations(), entry)
+  }
+
+  #getMigrations (): types.Migration[] {
+    this.#migrations ??= this.#config.migrations ?? migrationStore.getAllForConfig(this.#config)
+    return this.#migrations
+  }
+
+  // Records a row whose command no migration enqueues, without running it. If the write fails the
+  // row keeps its claim, and the stale path claims it and rejects it again.
+  //
+  // The role that wrote the row can rewrite it again, which leaves the events as the only record it
+  // cannot change. The message names the command by its SHA-256 and length only, because the text is
+  // whatever that role wrote and a message is logged as it stands. The error carries the text as a
+  // property, cut to REJECTED_COMMAND_MAX_LENGTH. Loggers escape property values when they print them.
+  async #reject (entry: BamClaim): Promise<void> {
+    const commandSha256 = createHash('sha256').update(entry.command).digest('hex')
+    const commandBytes = Buffer.byteLength(entry.command)
+
+    const error = Object.assign(
+      new Error(`bam command ${entry.id} (${entry.name}, version ${entry.version}, table ${entry.table}) does not match a pg-boss migration and was not run (command sha256 ${commandSha256}, ${commandBytes} bytes)`),
+      {
+        command: entry.command.slice(0, REJECTED_COMMAND_MAX_LENGTH),
+        commandSha256,
+        commandTruncated: entry.command.length > REJECTED_COMMAND_MAX_LENGTH
+      }
+    )
+
+    try {
+      await this.#db.executeSql(plans.setBamRejected(this.#config.schema, entry.id, error.message))
+    } catch (err) {
+      this.emit(events.error, err)
+    }
+
+    this.emit(events.error, error)
+
+    this.emit(events.bam, {
+      id: entry.id,
+      name: entry.name,
+      status: 'rejected',
+      queue: entry.queue,
+      table: entry.table,
+      error: error.message,
+      commandSha256
+    })
+  }
+
   async #getNextCommand (pendingOnly: boolean): Promise<BamClaim | null> {
     const sql = plans.claimBamCommand(this.#config.schema, {
       useLiveness: !this.#config.noIndexProgressView,
       pendingOnly,
-      noAdvisoryLocks: this.#config.noAdvisoryLocks
+      noAdvisoryLocks: this.#config.noAdvisoryLocks,
+      versions: migrationStore.getBamVersions(this.#getMigrations())
     })
     const { rows } = unwrapSQLResult(await this.#db.executeSql(sql))
     // The lock's own row comes first, so the claim is told apart by a column only it returns. Without

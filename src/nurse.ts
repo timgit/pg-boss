@@ -1,6 +1,6 @@
 import { readFile } from 'node:fs/promises'
 import os from 'node:os'
-import { monitorEventLoopDelay, performance } from 'node:perf_hooks'
+import { createHistogram, performance } from 'node:perf_hooks'
 import v8 from 'node:v8'
 import type * as types from './types.ts'
 
@@ -14,9 +14,12 @@ import type * as types from './types.ts'
 // host and the container-only figures are null. Nothing here throws: a figure that cannot be read is
 // null, and the heartbeat goes out regardless.
 
-// Event loop delay is sampled on a timer of this resolution, which every sample includes and which is
-// subtracted, so an idle loop reads close to zero.
+// Event loop delay is sampled on a private interval into a private histogram, recording how late
+// each tick fires. monitorEventLoopDelay() cannot be used across runtimes: Bun leaves the timer's
+// resolution out of its samples (unlike Node) and returns one shared module-level histogram whose
+// reset() empties other callers' samples and vice versa.
 const LOOP_RESOLUTION_MS = 20
+const LOOP_RESOLUTION_NS = LOOP_RESOLUTION_MS * 1e6
 
 // cgroup v1 writes "no limit" as the largest page-aligned int64, not as a word.
 const V1_UNLIMITED = 2 ** 60
@@ -231,7 +234,8 @@ const round = (n: number, places: number) => Math.round(n * 10 ** places) / 10 *
 class Nurse {
   #prefix: string
   #cgroup: Promise<Cgroup | null> | null = null
-  #loop: ReturnType<typeof monitorEventLoopDelay> | null = null
+  #loop: ReturnType<typeof createHistogram> | null = null
+  #loopTimer: ReturnType<typeof setInterval> | null = null
   #elu: ReturnType<typeof performance.eventLoopUtilization> | null = null
   #cpu: NodeJS.CpuUsage | null = null
   #at: bigint | null = null
@@ -242,13 +246,24 @@ class Nurse {
   }
 
   start () {
+    this.stop()
     this.#cgroup = findCgroup(this.#prefix).catch(() => null)
 
     try {
-      this.#loop = monitorEventLoopDelay({ resolution: LOOP_RESOLUTION_MS })
-      this.#loop.enable()
+      const loop = createHistogram()
+      let last = process.hrtime.bigint()
+      const timer = setInterval(() => {
+        const now = process.hrtime.bigint()
+        const delay = Number(now - last) - LOOP_RESOLUTION_NS
+        last = now
+        loop.record(Math.min(Number.MAX_SAFE_INTEGER, Math.max(1, Math.round(delay))))
+      }, LOOP_RESOLUTION_MS)
+      timer.unref()
+      this.#loop = loop
+      this.#loopTimer = timer
     } catch {
       this.#loop = null
+      this.#loopTimer = null
     }
 
     this.#cpu = null
@@ -258,7 +273,10 @@ class Nurse {
   }
 
   stop () {
-    this.#loop?.disable()
+    if (this.#loopTimer) {
+      clearInterval(this.#loopTimer)
+      this.#loopTimer = null
+    }
     this.#loop = null
   }
 
@@ -281,8 +299,8 @@ class Nurse {
     let loopDelayMax: number | null = null
     if (this.#loop) {
       if (!first && this.#loop.count > 0) {
-        loopDelay = Math.max(0, this.#loop.percentile(99) / 1e6 - LOOP_RESOLUTION_MS)
-        loopDelayMax = Math.max(0, this.#loop.max / 1e6 - LOOP_RESOLUTION_MS)
+        loopDelay = this.#loop.percentile(99) / 1e6
+        loopDelayMax = this.#loop.max / 1e6
       }
       this.#loop.reset()
     }

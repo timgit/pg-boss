@@ -1,6 +1,9 @@
 import { type AbortablePromise, clockDelay } from './tools.ts'
 import type * as types from './types.ts'
 
+// A worker sleeps only when more than this is left of its interval. A shorter wait re-fetches at once.
+const MIN_SLEEP_MS = 100
+
 const WORKER_STATES = {
   created: 'created',
   active: 'active',
@@ -14,6 +17,7 @@ interface WorkerOptions<T> {
   name: string
   options: types.WorkOptions
   resolveInterval: (lastFetchCount: number) => number
+  getNextDeferredDelay?: () => Promise<number | null>
   fetch: () => Promise<types.Job<T>[]>
   onFetch: (jobs: types.Job<T>[]) => Promise<void>
   onError: (err: any) => void
@@ -29,6 +33,7 @@ class Worker<T = unknown> {
   readonly onFetch: (jobs: types.Job<T>[]) => Promise<void>
   readonly onError: (err: any) => void
   readonly resolveInterval: (lastFetchCount: number) => number
+  readonly getNextDeferredDelay?: () => Promise<number | null>
   readonly clock: types.Clock
 
   jobs: types.Job<T>[] = []
@@ -57,10 +62,12 @@ class Worker<T = unknown> {
   // longer waited for.
   private readonly stopController = new AbortController()
   private loopDelayPromise: AbortablePromise<void> | null = null
+  private deferredTimer: types.ClockTimer | null = null
+  private deferredDueAt: number | null = null
   private beenNotified = false
   private runPromise: Promise<void> | null = null
 
-  constructor ({ id, workId, name, options, resolveInterval, fetch, onFetch, onError, clock }: WorkerOptions<T>) {
+  constructor ({ id, workId, name, options, resolveInterval, getNextDeferredDelay, fetch, onFetch, onError, clock }: WorkerOptions<T>) {
     this.clock = clock
     this.createdOn = clock.now()
     this.id = id
@@ -71,6 +78,7 @@ class Worker<T = unknown> {
     this.onFetch = onFetch
     this.onError = onError
     this.resolveInterval = resolveInterval
+    this.getNextDeferredDelay = getNextDeferredDelay
   }
 
   start () {
@@ -89,9 +97,12 @@ class Worker<T = unknown> {
       // Number of jobs the last fetch returned; stays 0 on error so a failed fetch backs
       // off to normal polling instead of hot-looping in burst mode.
       let fetchedCount = 0
+      let nextDueDelay: number | null = null
+      let fetched = false
 
       try {
         this.beenNotified = false
+        this.clearDeferredTimer()
         const jobs = await this.fetch()
 
         this.lastFetchedOn = this.clock.now()
@@ -108,13 +119,18 @@ class Worker<T = unknown> {
 
           this.jobs = []
         }
+
+        fetched = true
       } catch (err: any) {
-        this.lastErrorOn = this.clock.now()
-        this.lastError = err
+        this.reportError(err, `Queue: ${this.name}, Worker: ${this.id}`)
+      }
 
-        err.message = `${err.message} (Queue: ${this.name}, Worker: ${this.id})`
-
-        this.onError(err)
+      if (fetched && !this.stopping && !this.beenNotified && this.getNextDeferredDelay && (this.resolveInterval(fetchedCount) - (Date.now() - started)) > MIN_SLEEP_MS) {
+        try {
+          nextDueDelay = await this.getNextDeferredDelay()
+        } catch (err: any) {
+          this.reportError(err, `Queue: ${this.name}, Worker: ${this.id}, next deferred job lookup`)
+        }
       }
 
       const duration = Date.now() - started
@@ -124,11 +140,16 @@ class Worker<T = unknown> {
       // Resolve the effective delay each iteration: burst (continuous), NOTIFY backstop, or
       // the base poll (see Manager.work). fetchedCount lets the resolver keep going only while
       // fetches come back full. A short fetch resumes normal polling. A returned interval
-      // <= duration + 100 (0 in burst mode) skips the delay and re-fetches immediately.
+      // <= duration + MIN_SLEEP_MS (0 in burst mode) skips the delay and re-fetches immediately.
       const interval = this.resolveInterval(fetchedCount)
+      const remaining = interval - duration
 
-      if (!this.stopping && !this.beenNotified && (interval - duration) > 100) {
-        this.loopDelayPromise = clockDelay(this.clock, interval - duration)
+      if (!this.stopping && !this.beenNotified && remaining > MIN_SLEEP_MS) {
+        if (nextDueDelay !== null && nextDueDelay < remaining) {
+          this.scheduleDeferredWakeup(nextDueDelay)
+        }
+
+        this.loopDelayPromise = clockDelay(this.clock, remaining)
         await this.loopDelayPromise
         this.loopDelayPromise = null
       }
@@ -137,6 +158,44 @@ class Worker<T = unknown> {
     this.stopping = false
     this.stopped = true
     this.state = WORKER_STATES.stopped
+  }
+
+  private reportError (err: any, context: string) {
+    this.lastErrorOn = this.clock.now()
+    this.lastError = err
+    err.message = `${err.message} (${context})`
+    this.onError(err)
+  }
+
+  private clearDeferredTimer () {
+    if (this.deferredTimer) {
+      this.clock.clearTimeout(this.deferredTimer)
+      this.deferredTimer = null
+    }
+    this.deferredDueAt = null
+  }
+
+  private scheduleDeferredWakeup (delayMs: number) {
+    const delay = Math.max(0, delayMs)
+    const dueAt = this.clock.now() + delay
+
+    if (this.deferredDueAt !== null && dueAt >= this.deferredDueAt) {
+      return
+    }
+
+    this.clearDeferredTimer()
+    this.deferredDueAt = dueAt
+    this.deferredTimer = this.clock.setTimeout(() => {
+      this.deferredTimer = null
+      this.deferredDueAt = null
+      this.notify()
+    }, delay)
+  }
+
+  notifyDeferred (delayMs: number) {
+    if (this.stopping || this.stopped) return
+    if (delayMs >= this.resolveInterval(0)) return
+    this.scheduleDeferredWakeup(delayMs)
   }
 
   notify () {
@@ -156,6 +215,7 @@ class Worker<T = unknown> {
     this.stopping = true
     this.state = WORKER_STATES.stopping
     this.stopController.abort()
+    this.clearDeferredTimer()
 
     if (this.loopDelayPromise) {
       this.loopDelayPromise.abort()

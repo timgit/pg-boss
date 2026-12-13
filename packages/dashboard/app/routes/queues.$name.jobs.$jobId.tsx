@@ -1,22 +1,20 @@
 import { useEffect, useRef } from 'react'
-import { useFetcher, useRevalidator, redirect } from 'react-router'
-import { Inbox, Play, RotateCcw, Trash2, Ban } from 'lucide-react'
-import { DbLink } from '~/components/db-link'
+import { redirect, useRevalidator } from 'react-router'
+import { DeadLetterBadge } from '~/components/dead-letter-badge'
+import { PolicyBadge } from '~/components/policy-badge'
+import { SchemaLink, resolveSchemaHref } from '~/components/schema-link'
 import type { Route } from './+types/queues.$name.jobs.$jobId'
-import { useCan } from '~/lib/use-capabilities'
+import { ProSlot, hasProSlot } from '~/components/pro-slot'
+import { JobActions } from '~/components/job-actions'
+import { isJobIntent } from '~/lib/job-actions'
+import { runJobAction } from '~/lib/job-actions.server'
+import { isReadOnly } from '~/lib/read-only.server'
 import {
   getJobById,
   getJobPageContext,
   getLinkedJob,
-  cancelJob,
-  retryJob,
-  resumeJob,
-  deleteJob,
-  isValidIntent,
 } from '~/lib/queries.server'
-import { dbContext } from '~/lib/db-context'
-import { Button } from '~/components/ui/button'
-import { ConfirmDialog } from '~/components/ui/confirm-dialog'
+import { schemaContext } from '~/lib/schema-context'
 import { ErrorCard } from '~/components/error-card'
 import {
   ConfigCard,
@@ -34,13 +32,17 @@ import {
 } from '~/components/job-detail'
 import { attempts, formatDuration, formatSeconds, isFinalState, statusLine, toDate, type JobTimes } from '~/lib/job-detail'
 import { formatDate } from '~/lib/utils'
+import type { TitleHandle } from '~/lib/page-title'
+
+/** The browser tab's name for this page. */
+export const handle: TitleHandle = { title: ({ params }) => (params.jobId ? `Job in ${params.name} · ${params.jobId.slice(0, 8)}` : null) }
 
 // How often an unfinished job's page checks for a new state while it is open and visible.
 const REFRESH_MS = 10_000
 
 export async function loader ({ params, context }: Route.LoaderArgs) {
-  const { DB_URL, SCHEMA } = context.get(dbContext)
-  const job = await getJobById(DB_URL, SCHEMA, params.name, params.jobId)
+  const { connection } = context.get(schemaContext)
+  const job = await getJobById(connection.url, connection.schema, params.name, params.jobId)
 
   if (!job) {
     throw new Response('Job not found', { status: 404 })
@@ -53,9 +55,9 @@ export async function loader ({ params, context }: Route.LoaderArgs) {
   const hasRoot = !!job.sourceRootId && job.sourceRootId !== job.sourceId
 
   const [pageContext, source, root] = await Promise.all([
-    getJobPageContext(DB_URL, SCHEMA, params.name),
-    job.sourceId && job.sourceName ? getLinkedJob(DB_URL, SCHEMA, job.sourceName, job.sourceId) : null,
-    hasRoot ? getLinkedJob(DB_URL, SCHEMA, rootQueue, job.sourceRootId!) : null,
+    getJobPageContext(connection.url, connection.schema, params.name),
+    job.sourceId && job.sourceName ? getLinkedJob(connection.url, connection.schema, job.sourceName, job.sourceId) : null,
+    hasRoot ? getLinkedJob(connection.url, connection.schema, rootQueue, job.sourceRootId!) : null,
   ])
 
   return {
@@ -66,70 +68,40 @@ export async function loader ({ params, context }: Route.LoaderArgs) {
     rootQueue,
     source,
     root,
+    readOnly: isReadOnly(),
   }
 }
 
+// Retry, cancel, resume or delete this one job. Read-only mode refuses the request before it gets
+// here, and under Pro the Console's own audited routes make these changes instead. A deleted job's
+// page has nothing left to show, so a delete goes on to the job's queue, on the same schema.
 export async function action ({ params, request, context }: Route.ActionArgs) {
-  const { DB_URL, SCHEMA } = context.get(dbContext)
-  const formData = await request.formData()
-  const intent = formData.get('intent')
-  const jobId = params.jobId
+  const { connection } = context.get(schemaContext)
+  const intent = (await request.formData()).get('intent')
 
-  if (!isValidIntent(intent)) {
-    return { error: 'Invalid action', affected: 0 }
+  if (!isJobIntent(intent)) {
+    return { success: false, message: 'Unknown action' }
   }
 
-  let affected = 0
-  let message = ''
-
+  let result
   try {
-    switch (intent) {
-      case 'cancel':
-        affected = await cancelJob(DB_URL, SCHEMA, params.name, jobId)
-        message = affected > 0
-          ? 'Job cancelled'
-          : 'Job could not be cancelled (may already be completed or cancelled)'
-        break
-      case 'retry':
-        affected = await retryJob(DB_URL, SCHEMA, params.name, jobId)
-        message = affected > 0
-          ? 'Job queued for retry'
-          : 'Job could not be retried (only failed jobs can be retried)'
-        break
-      case 'resume':
-        affected = await resumeJob(DB_URL, SCHEMA, params.name, jobId)
-        message = affected > 0
-          ? 'Job resumed'
-          : 'Job could not be resumed (only cancelled jobs can be resumed)'
-        break
-      case 'delete':
-        affected = await deleteJob(DB_URL, SCHEMA, params.name, jobId)
-        message = affected > 0
-          ? 'Job deleted'
-          : 'Job could not be deleted (may be active or already deleted)'
-
-        // Redirect to queue jobs list after successful delete
-        if (affected > 0) {
-          const url = new URL(request.url)
-          const dbParam = url.searchParams.get('db')
-          const redirectUrl = dbParam
-            ? `/queues/${params.name}?db=${encodeURIComponent(dbParam)}`
-            : `/queues/${params.name}`
-          return redirect(redirectUrl)
-        }
-        break
-    }
-  } catch (err) {
-    return { error: 'Database error occurred', affected: 0 }
+    result = await runJobAction(connection.url, connection.schema, params.name, params.jobId, intent)
+  } catch (error) {
+    console.error('pg-boss dashboard: a job action failed.', error)
+    return { success: false, message: 'The database refused the change' }
   }
 
-  return { success: affected > 0, affected, message }
+  if (intent === 'delete' && result.success) {
+    return redirect(resolveSchemaHref(`/queues/${encodeURIComponent(params.name)}`, new URL(request.url).searchParams.get('schema')))
+  }
+
+  return result
 }
 
 export function ErrorBoundary ({ error }: Route.ErrorBoundaryProps) {
   return (
     <ErrorCard
-      title="Failed to load job"
+      title="Error loading job"
       error={error}
       backTo={{ href: '/queues', label: 'Back to Queues' }}
     />
@@ -160,27 +132,12 @@ function useRefreshWhileUnfinished (unfinished: boolean) {
 }
 
 export default function JobDetail ({ loaderData }: Route.ComponentProps) {
-  const { job, queueName, isDeadLetterQueue, rootQueue, source, root } = loaderData
-  // One per verb, not one for the page. An operator may retry, resume and cancel
-  // a job but not delete it, which is precisely what a single flag could not say.
-  const mayRetry = useCan('job:retry')
-  const mayResume = useCan('job:resume')
-  const mayCancel = useCan('job:cancel')
-  const mayDelete = useCan('job:delete')
-  const fetcher = useFetcher<{ success?: boolean; affected?: number; message?: string; error?: string }>()
-  const isLoading = fetcher.state !== 'idle'
+  const { job, queueName, isDeadLetterQueue, rootQueue, source, root, readOnly } = loaderData
 
   const state = job.state
   const unfinished = !isFinalState(state)
   const now = useLiveNow(loaderData.now, state === 'active')
   useRefreshWhileUnfinished(unfinished)
-
-  const actionResult = fetcher.data
-  const showError = actionResult && !actionResult.success && actionResult.affected === 0
-
-  const submitAction = (intent: string) => {
-    fetcher.submit({ intent }, { method: 'post' })
-  }
 
   const times: JobTimes = {
     state,
@@ -195,18 +152,16 @@ export default function JobDetail ({ loaderData }: Route.ComponentProps) {
     deleteAfterSeconds: job.deleteAfterSeconds,
   }
   const startedOn = toDate(job.startedOn)
-  const canCancel = mayCancel && (state === 'created' || state === 'retry' || state === 'active')
-  const canDelete = mayDelete && state !== 'active'
 
   const rows: ConfigRow[] = []
   const unset: string[] = []
-  if (job.policy) rows.push({ label: 'Policy', value: job.policy })
+  if (job.policy) rows.push({ label: 'Policy', value: <PolicyBadge policy={job.policy} /> })
   rows.push({ label: 'Priority', value: job.priority, mono: true })
   if (job.singletonKey) rows.push({ label: 'Singleton key', value: job.singletonKey, mono: true })
   else unset.push('singleton key')
   if (job.groupId) rows.push({ label: 'Group', value: job.groupTier ? `${job.groupId} (${job.groupTier})` : job.groupId, mono: true })
   else unset.push('group')
-  if (job.expireInSeconds) rows.push({ label: 'Time limit', value: formatSeconds(job.expireInSeconds) })
+  if (job.expireInSeconds) rows.push({ label: 'Expiration', value: formatSeconds(job.expireInSeconds) })
   if (job.heartbeatSeconds) rows.push({ label: 'Heartbeat', value: `Every ${formatSeconds(job.heartbeatSeconds)}` })
   else unset.push('heartbeat')
   if (job.deadLetter) {
@@ -214,9 +169,9 @@ export default function JobDetail ({ loaderData }: Route.ComponentProps) {
       label: 'Dead letter queue',
       mono: true,
       value: (
-        <DbLink to={`/queues/${encodeURIComponent(job.deadLetter)}`} className="text-primary-600 hover:text-primary-700 dark:text-primary-400 dark:hover:text-primary-300">
+        <SchemaLink to={`/queues/${encodeURIComponent(job.deadLetter)}`} className="text-primary-600 hover:text-primary-700 dark:text-primary-400 dark:hover:text-primary-300">
           {job.deadLetter}
-        </DbLink>
+        </SchemaLink>
       ),
     })
   } else {
@@ -243,29 +198,19 @@ export default function JobDetail ({ loaderData }: Route.ComponentProps) {
   return (
     <div className="flex flex-col gap-6">
       <div className="flex flex-wrap items-start justify-between gap-4">
-        <div className="flex min-w-0 flex-col gap-2.5">
-          <div className="flex flex-wrap items-center gap-2">
-            <span className="pgb-eyebrow">Job in</span>
-            <DbLink
-              to={`/queues/${encodeURIComponent(queueName)}`}
-              className="rounded-md border border-[var(--border-default)] bg-[var(--surface-sunken)] px-2 py-0.5 font-mono text-xs text-primary-600 hover:text-primary-700 dark:text-primary-300 dark:hover:text-primary-200"
-            >
-              {queueName}
-            </DbLink>
-            {isDeadLetterQueue && (
-              <span
-                title="At least one queue sends its failed jobs here"
-                className="inline-flex items-center gap-1 rounded-full bg-[var(--state-failed-bg)] px-2 py-0.5 text-xs text-[var(--state-failed-fg)]"
-              >
-                <Inbox className="h-3 w-3" aria-hidden="true" />
-                Dead letter queue
-              </span>
-            )}
-          </div>
-          <div className="flex flex-wrap items-center gap-3">
-            <h1 className="break-all font-mono text-xl font-medium tracking-[-0.01em] text-[var(--text-primary)] sm:text-2xl">
-              {job.id}
+        <div className="flex min-w-0 flex-col gap-2">
+          <div className="flex flex-wrap items-center gap-2.5">
+            {/* The queue is the way up, so no parent link above the title. */}
+            <h1 className="min-w-0 break-all text-2xl font-semibold tracking-[-0.02em] text-[var(--text-primary)]">
+              <span className="font-normal text-[var(--text-secondary)]">Job in </span>
+              <SchemaLink to={`/queues/${encodeURIComponent(queueName)}`} className="hover:underline hover:decoration-[var(--text-tertiary)] hover:underline-offset-4">
+                {queueName}
+              </SchemaLink>
             </h1>
+            {isDeadLetterQueue && <DeadLetterBadge />}
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="break-all font-mono text-[13px] text-[var(--text-secondary)]">{job.id}</span>
             <CopyButton value={job.id} label="Copy job ID" />
             <StateBadge state={state} />
           </div>
@@ -278,54 +223,17 @@ export default function JobDetail ({ loaderData }: Route.ComponentProps) {
         </div>
 
         <div className="flex shrink-0 items-center gap-2">
-          {showError && (
-            <span className="text-xs text-[var(--warning-600)]" title={actionResult.message}>
-              Action failed
-            </span>
-          )}
-          {mayRetry && state === 'failed' && (
-            <Button variant="primary" size="md" disabled={isLoading} onClick={() => submitAction('retry')}>
-              <RotateCcw className="mr-2 h-4 w-4" aria-hidden="true" />
-              Retry job
-            </Button>
-          )}
-          {mayResume && state === 'cancelled' && (
-            <Button variant="primary" size="md" disabled={isLoading} onClick={() => submitAction('resume')}>
-              <Play className="mr-2 h-4 w-4" aria-hidden="true" />
-              Resume job
-            </Button>
-          )}
-          {canCancel && (
-            <ConfirmDialog
-              title="Cancel Job"
-              description={`Are you sure you want to cancel job ${job.id}? This will prevent the job from being processed.`}
-              confirmLabel="Cancel Job"
-              confirmVariant="danger"
-              triggerVariant="outline"
-              trigger={<span className="inline-flex items-center gap-2"><Ban className="h-4 w-4" aria-hidden="true" />Cancel job</span>}
-              onConfirm={() => submitAction('cancel')}
-              disabled={isLoading}
-            />
-          )}
-          {canDelete && (
-            <ConfirmDialog
-              title="Delete Job"
-              description={`Are you sure you want to delete job ${job.id}? This action cannot be undone.`}
-              confirmLabel="Delete"
-              confirmVariant="danger"
-              triggerVariant="ghost"
-              trigger={<span className="inline-flex items-center gap-2 text-[var(--state-failed-fg)]"><Trash2 className="h-4 w-4" aria-hidden="true" />Delete</span>}
-              onConfirm={() => submitAction('delete')}
-              disabled={isLoading}
-            />
-          )}
+          {hasProSlot('jobActions')
+            ? <ProSlot name="jobActions" job={{ id: job.id, name: queueName, state }} />
+            : !readOnly && <JobActions id={job.id} state={state} />}
         </div>
       </div>
 
-      {panel}
-
       <div className="grid grid-cols-1 items-start gap-6 lg:grid-cols-[minmax(0,1fr)_360px]">
+        {/* The failure, dead letter or running panel leads the main column, so the details beside
+            it start level with it rather than below it. */}
         <div className="flex min-w-0 flex-col gap-6">
+          {panel}
           <PayloadCard key={`${job.id}:${state}`} data={job.data} output={job.output} state={state} />
           <LineageCard
             jobId={job.id}

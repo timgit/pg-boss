@@ -13,6 +13,21 @@ describe('queues', function () {
     await expect(ctx.boss.deleteQueue(`${ctx.schema}_missing`)).resolves.toBeUndefined()
   })
 
+  it('createQueue() and updateQueue() treat options set to undefined as not set', async function () {
+    ctx.boss = await helper.start({ ...ctx.bossConfig, noDefault: true })
+
+    await ctx.boss.createQueue(ctx.schema, { retryLimit: undefined, deadLetter: undefined, policy: undefined })
+    const created = await ctx.boss.getQueue(ctx.schema)
+    assertTruthy(created)
+    expect(created.policy).toBe('standard')
+
+    await ctx.boss.updateQueue(ctx.schema, { retryLimit: 5, deadLetter: undefined, retryDelay: undefined })
+    const updated = await ctx.boss.getQueue(ctx.schema)
+    expect(updated?.retryLimit).toBe(5)
+
+    await expect(ctx.boss.updateQueue(ctx.schema, { retryLimit: undefined })).rejects.toThrow('no properties found to update')
+  })
+
   it('loads a queue another instance created on its first use', async function () {
     ctx.boss = await helper.start({ ...ctx.bossConfig, noDefault: true })
     const other = await helper.start({ ...ctx.bossConfig, noDefault: true })
@@ -368,6 +383,52 @@ describe('queues', function () {
 
     await ctx.boss.createQueue(ctx.schema)
     await ctx.boss.createQueue(ctx.schema)
+  })
+
+  it('createQueue keeps a quote in an option inside the options literal', async function () {
+    ctx.boss = await helper.start({ ...ctx.bossConfig, noDefault: true })
+
+    const breakOut = "'::pg_catalog.char::int::text::jsonb || jsonb_build_object('policy', 'standard') -> 1);"
+    const options = { name: `${breakOut} CREATE TABLE ${ctx.schema}.injected (); --`, note: "Bob's queue" }
+
+    await ctx.boss.createQueue(ctx.schema, options as any)
+
+    expect(await ctx.boss.getQueue(ctx.schema)).toBeTruthy()
+
+    const db = await helper.getDb()
+    try {
+      const { rows } = await db.executeSql(`SELECT to_regclass('${ctx.schema}.injected') IS NOT NULL AS found`)
+      expect(rows[0].found).toBe(false)
+    } finally {
+      await db.close()
+    }
+  })
+
+  // The session setting turns a backslash in a plain '' literal into an escape character. The schema
+  // installs on a connection with the default setting first, because the install itself needs it on.
+  // PostgreSQL 19 refuses the setting's off value, and the test skips there.
+  it.skipIf(helper.isPglite || helper.isCockroachDb || helper.isYugabyteDb)('inlined literals keep backslashes and quotes with standard_conforming_strings off', async function (context) {
+    ctx.boss = await helper.start({ ...ctx.bossConfig, noDefault: true })
+
+    const { rows } = await ctx.boss.getDb().executeSql('SHOW server_version_num')
+    if (Number(rows[0].server_version_num) >= 190000) context.skip()
+
+    const off = await helper.start({ ...ctx.bossConfig, noDefault: true, options: '-c standard_conforming_strings=off' } as any)
+
+    try {
+      const value = "a\\'b\\\\c'd"
+
+      await off.createQueue(ctx.schema, { note: value } as any)
+
+      const ids = await off.flow([
+        { ref: 'parent', name: ctx.schema, data: { value } },
+        { ref: 'child', name: ctx.schema, data: { value }, dependsOn: ['parent'] }
+      ])
+
+      expect((await off.getJobById(ctx.schema, ids.child))?.data).toEqual({ value })
+    } finally {
+      await off.stop({ graceful: false })
+    }
   })
 
   it('should reject a queue with invalid characters', async function () {

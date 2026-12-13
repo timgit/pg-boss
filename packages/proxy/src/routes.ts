@@ -23,7 +23,8 @@ import {
   fetchResponseSchema,
   flowRequestSchema,
   flowResponseSchema,
-  findJobsOrderSchema,
+  findJobsSortDirectionSchema,
+  findJobsSortFieldSchema,
   findJobsResponseSchema,
   findJobsStateSchema,
   getBamStatusResponseSchema,
@@ -128,13 +129,13 @@ const post = <Schema extends z.ZodTypeAny>(
   response: z.ZodTypeAny,
   args: (body: z.infer<Schema>) => unknown[]
 ): RouteEntry => ({
-    method,
-    httpMethod: 'post',
-    tag,
-    request,
-    response,
-    args: (body: unknown) => args(body as z.infer<Schema>)
-  })
+  method,
+  httpMethod: 'post',
+  tag,
+  request,
+  response,
+  args: (body: unknown) => args(body as z.infer<Schema>)
+})
 
 const get = (
   tag: string,
@@ -243,8 +244,8 @@ const findJobsQuerySchema = z.object({
   dataKey: z.string().optional(),
   dataValue: z.string().optional(),
   state: findJobsStateSchema.optional(),
-  orderByField: findJobsOrderSchema.shape.field.optional(),
-  orderByDirection: findJobsOrderSchema.shape.direction.optional(),
+  orderByField: findJobsSortFieldSchema.optional(),
+  orderByDirection: findJobsSortDirectionSchema.optional(),
   limit: limitQuery,
   after: afterIdQuery
 }).refine((q) => !q.dataValue || q.dataKey, {
@@ -400,9 +401,9 @@ export const getMethods: RouteEntry[] = [
     if (q.id) options.id = q.id
     if (q.key) options.key = q.key
     if (q.queued !== undefined) options.queued = q.queued
-    if (q.state !== undefined) options.state = q.state
-    if (q.orderByField !== undefined && q.orderByDirection !== undefined) {
-      options.orderBy = { field: q.orderByField, direction: q.orderByDirection }
+    if (q.state !== undefined) options.where = { state: q.state }
+    if (q.orderByField === 'createdOn' || q.orderByField === 'startedOn') {
+      options.orderBy = { [q.orderByField]: q.orderByDirection }
     }
     if (q.dataKey) options.data = { [q.dataKey as string]: q.dataValue ?? null }
     if (q.limit !== undefined) options.limit = q.limit

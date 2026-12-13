@@ -15,7 +15,8 @@ export type Events = {
   wip: 'wip',
   stopped: 'stopped',
   bam: 'bam',
-  flow: 'flow'
+  flow: 'flow',
+  listening: 'listening'
 }
 
 export interface IDatabase {
@@ -144,7 +145,7 @@ export interface SchedulingOptions {
  *
  * Backends fall into three kinds, standard, distributed, and embedded:
  * - `postgres` (default): standard PostgreSQL, all flags off.
- * - `cockroachdb`: distributed; enables `noSkipLocked`, `noMultiMutationCte`, `noListenNotify`, and all four `no*` schema gates.
+ * - `cockroachdb`: distributed; turns off the features CockroachDB lacks (see the flags table on the backends page).
  * - `yugabytedb`: deprecated and removed in the next major, since YugabyteDB is not supported.
  * - `citus`: distributed; plain PostgreSQL behavior (Citus tables stay coordinator-local); LISTEN/NOTIFY works on the coordinator.
  * - `pglite`: embedded (NOT distributed) single-connection WASM PostgreSQL, all gates off; supports in-process LISTEN/NOTIFY.
@@ -616,14 +617,10 @@ export interface ConstructorOptions extends DatabaseOptions, SchedulingOptions, 
    */
   clock?: Clock;
   /**
-   * Enables the LISTEN/NOTIFY listener so workers on notify-enabled queues are woken
-   * the moment a job is created, instead of waiting out their polling interval. This
-   * holds one dedicated database connection for listening. Polling always remains active
-   * as a correctness floor. Requires a pg-boss-owned pool (or an adapter that supports
-   * `listen`) and a session-pinned connection. It will not work through PgBouncer in
-   * transaction pooling mode. When it can't be established, pg-boss emits a `warning` and
-   * continues polling only. Opt in per queue via the queue's `notify` option.
+   * Wakes workers on queues with `notify` through LISTEN/NOTIFY when a job is created, while polling continues.
+   * Holds one dedicated, session-pinned connection, which PgBouncer in transaction pooling mode can't provide.
    * @default false
+   * @see https://pgboss.io/api/constructor#uselistennotify
    */
   useListenNotify?: boolean;
   /**
@@ -670,6 +667,8 @@ export interface ConstructorOptions extends DatabaseOptions, SchedulingOptions, 
   __test__delay_bam_ms?: number;
   /** @internal */
   __test__delay_bam_claim_ms?: number;
+  /** @internal Runs bam rows that no migration enqueued, for tests that queue their own commands. */
+  __test__run_any_bam_command?: boolean;
   /** @internal */
   __test__delay_flow_ms?: number;
   /** @internal */
@@ -789,7 +788,7 @@ export interface QueueOptions {
    *
    * The function used to determine the backoff delay is:
    * ```js
-   * Math.min(retryDelayMax, retryDelay * (2 ** Math.Min(16, retryCount) / 2 + 2 Math.Min(16, retryCount) / 2 * Math.random()))
+   * Math.min(retryDelayMax, retryDelay * (2 ** Math.min(16, retryCount + 1) / 2 + 2 ** Math.min(16, retryCount + 1) / 2 * Math.random()))
    * ```
    * @default false
    */
@@ -876,9 +875,20 @@ export interface GetWarningsOptions extends ListOptions {
   type?: WarningType;
 }
 
-export interface FindJobsOrder {
-  field: 'createdOn' | 'startedOn';
-  direction: 'asc' | 'desc';
+export type FindJobsSortField = 'createdOn' | 'startedOn'
+export type FindJobsSortDirection = 'asc' | 'desc'
+
+export type FindJobsOrder =
+  | { createdOn: FindJobsSortDirection; startedOn?: never }
+  | { startedOn: FindJobsSortDirection; createdOn?: never }
+
+export interface FindJobsWhere {
+  id?: string;
+  key?: string;
+  data?: object;
+  queued?: boolean;
+  /** Only return jobs in this state. */
+  state?: keyof JobStates;
 }
 
 export interface FindJobsOptions extends ConnectionOptions {
@@ -886,8 +896,8 @@ export interface FindJobsOptions extends ConnectionOptions {
   key?: string;
   data?: object;
   queued?: boolean;
-  /** Only return jobs in this state. */
-  state?: keyof JobStates;
+  /** Filter jobs. A nested filter takes precedence over the same top-level filter. */
+  where?: FindJobsWhere;
   /**
    * Order by creation or start time. Defaults to creation time ascending.
    * Jobs without a start time sort last when ordering by start time.
@@ -1287,11 +1297,13 @@ export interface WorkConcurrencyOptions {
   /**
    * Limit concurrent jobs per group within this node (in-memory tracking).
    * No database overhead. Does not coordinate across nodes.
+   * @see https://pgboss.io/api/workers#fetching-past-a-busy-group
    */
   localGroupConcurrency?: number | GroupConcurrencyConfig;
   /**
    * Limit concurrent jobs per group globally across all nodes (database tracking).
    * Coordinates across distributed deployments via database queries.
+   * @see https://pgboss.io/api/workers#fetching-past-a-busy-group
    */
   groupConcurrency?: number | GroupConcurrencyConfig;
 }
@@ -1716,7 +1728,7 @@ export type UpdateQueueOptions = Omit<Queue, 'name' | 'partition' | 'policy' | '
 
 export interface Warning { message: string, data: object }
 
-export type WarningType = 'slow_query' | 'queue_backlog' | 'queue_paused' | 'clock_skew' | 'listen_notify_unavailable' | 'invalid_schedule' | 'index_bloat' | 'xmin_horizon' | 'autovacuum_disabled' | 'monitor_backoff' | 'transactional_pool_headroom' | 'transaction_timeout_probe' | 'start_retry' | 'handler_overrun'
+export type WarningType = 'slow_query' | 'queue_backlog' | 'queue_paused' | 'clock_skew' | 'listen_notify_unavailable' | 'invalid_schedule' | 'index_bloat' | 'xmin_horizon' | 'autovacuum_disabled' | 'monitor_backoff' | 'transactional_pool_headroom' | 'transaction_timeout_probe' | 'start_retry' | 'schema_newer' | 'handler_overrun'
 
 /**
  * A warning written to the `warning` table, as returned by `getWarnings()`.
@@ -1768,7 +1780,7 @@ export interface BamEntry {
   id: string
   name: string
   version: number
-  status: 'pending' | 'in_progress' | 'completed' | 'failed'
+  status: 'pending' | 'in_progress' | 'completed' | 'failed' | 'rejected'
   queue?: string
   table: string
   command: string
@@ -1938,11 +1950,19 @@ export interface BamEvent {
   queue?: string
   table: string
   error?: string
+  /** SHA-256 of a rejected command's text, in hex. Set only when `status` is `rejected`. */
+  commandSha256?: string
+}
+
+export interface ListeningEvent {
+  /** How many attempts since `start()` it took to establish the listener. 1 means the first attempt succeeded. */
+  attempts: number
 }
 
 export type PgBossEventMap = {
   error: [error: Error]
   warning: [warning: Warning]
+  listening: [data: ListeningEvent]
   wip: [data: WipData[]]
   stopped: []
   bam: [data: BamEvent]

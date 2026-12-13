@@ -1,7 +1,7 @@
 import EventEmitter from 'node:events'
 import pg from 'pg'
 import assert from 'node:assert'
-import { delay } from './tools.ts'
+import { delay, listenRetryDelayMs } from './tools.ts'
 import type * as types from './types.ts'
 import { systemClock } from './clock.ts'
 
@@ -204,11 +204,11 @@ class Db extends EventEmitter implements types.IDatabase, types.EventsMixin {
     const heartbeatInterval = this.config.notifyHeartbeatIntervalMs ?? DEFAULT_LISTEN_HEARTBEAT_INTERVAL_MS
     const heartbeatTimeout = this.config.notifyHeartbeatTimeoutMs ?? DEFAULT_LISTEN_HEARTBEAT_TIMEOUT_MS
     const keepAliveInitialDelay = this.config.notifyKeepAliveInitialDelayMs ?? DEFAULT_LISTEN_KEEP_ALIVE_INITIAL_DELAY_MS
-    // Only self-heal once the listener has been established at least once. If the INITIAL connect
-    // fails, the rejection propagates to the caller (Notifier.start), which falls back to
-    // polling-only and discards this subscription's close handle, so a reconnect scheduled from
-    // the client 'error' handler would be an untracked connection nothing can close, keeping the
-    // event loop alive and delivering notifications into a stopped manager.
+    // Only self-heal once the listener has been established at least once. If the first connect
+    // fails, the rejection goes to the caller (Notifier), which discards this subscription's close
+    // handle and retries with a new subscription of its own. A reconnect scheduled from the client
+    // 'error' handler would be a connection nothing tracks or closes. It would keep the event loop
+    // alive and deliver notifications into a stopped manager.
     let established = false
 
     const clearHeartbeat = () => {
@@ -219,7 +219,7 @@ class Db extends EventEmitter implements types.IDatabase, types.EventsMixin {
 
     const scheduleReconnect = () => {
       if (closed || reconnectTimer) return
-      const backoff = Math.min(30000, 1000 * 2 ** Math.min(attempt, 5))
+      const backoff = listenRetryDelayMs(attempt)
       attempt++
       reconnectTimer = this.clock.setTimeout(() => {
         reconnectTimer = null

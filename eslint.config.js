@@ -1,17 +1,17 @@
+import path from 'node:path'
 import neostandard from 'neostandard'
-import { defineConfig } from 'eslint/config'
+import { defineConfig, includeIgnoreFile } from 'eslint/config'
 
-// resolveIgnoresFromGitignore() reads the root .gitignore only, so a nested one is invisible here.
-// packages/dashboard/app/pro is ignored by packages/dashboard/.gitignore: it is the Pro overlay,
-// mounted into a dashboard checkout from the separate Pro repository and owned by it. Linting a
-// working copy that happens to have the overlay mounted reports findings against source this
-// repository cannot fix, so the ignore has to be stated again for eslint.
-const PRO_OVERLAY = 'packages/dashboard/app/pro/**'
+// packages/dashboard/.gitignore ignores app/pro, the Pro overlay mounted from the Pro repository.
+// Linting a checkout with the overlay mounted would report code this repository can't fix.
+const ignores = includeIgnoreFile([
+  path.join(import.meta.dirname, '.gitignore'),
+  path.join(import.meta.dirname, 'packages/dashboard/.gitignore'),
+], { gitignoreResolution: true })
 
 const config = neostandard({
   ts: true,
   env: ['mocha'],
-  ignores: [...neostandard.resolveIgnoresFromGitignore(), PRO_OVERLAY],
   noJsx: true,
 })
 
@@ -22,7 +22,7 @@ const SQL_CLOCK_KEYWORDS = String.raw`\b(CURRENT_DATE|CURRENT_TIME|CURRENT_TIMES
 const SQL_CLOCK_INPUT_STRINGS = String.raw`'(now|today|tomorrow|yesterday)'`
 const SQL_CLOCK_MESSAGE = 'SQL must read the clock through the schema-owned job_now() function (pg-boss #689)'
 
-export default defineConfig(config, {
+export default defineConfig(ignores, config, {
   languageOptions: {
     ecmaVersion: 2025,
   },

@@ -277,7 +277,8 @@ describe('utils', () => {
       expect(BAM_STATUSES).toContain('in_progress')
       expect(BAM_STATUSES).toContain('completed')
       expect(BAM_STATUSES).toContain('failed')
-      expect(BAM_STATUSES).toHaveLength(4)
+      expect(BAM_STATUSES).toContain('rejected')
+      expect(BAM_STATUSES).toHaveLength(5)
     })
 
     it('has a badge variant for every status', () => {

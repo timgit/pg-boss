@@ -9,7 +9,7 @@ import faviconSource from '~/assets/pg-boss-favicon.svg?raw'
  * colour followed by the wrong one — the script wins, then `<Links />` renders
  * over the top of it.
  *
- * `links()` no longer carries an icon at all. It cannot: the theme lives in
+ * The document head carries no icon at all. It cannot: the theme lives in
  * `localStorage`, which the server rendering that tag has never seen, so
  * anything it emits is a guess that has to be corrected on the client — and
  * correcting it is what caused the flash. The script sets it before first paint
@@ -104,4 +104,27 @@ export function applyFavicon (href: string): void {
   }
 
   link.href = href
+}
+
+/**
+ * The browser bar's color in each mode, the solid start of `--surface-topbar` in app.css, so Safari
+ * and Chrome paint their toolbar to meet the top bar. Interpolated into the inline theme script,
+ * which sets it before first paint, like the icon.
+ */
+export const BAR_COLOR: Record<'light' | 'dark', string> = {
+  light: '#ecf0f9',
+  dark: '#171b24',
+}
+
+/** Set the document's `theme-color` to the bar's color in `mode`, creating the tag if the page has none. */
+export function applyThemeColor (mode: 'light' | 'dark'): void {
+  let meta = document.querySelector<HTMLMetaElement>('meta[name="theme-color"]')
+
+  if (!meta) {
+    meta = document.createElement('meta')
+    meta.name = 'theme-color'
+    document.head.appendChild(meta)
+  }
+
+  meta.content = BAR_COLOR[mode]
 }

@@ -119,6 +119,14 @@ function resolveSchemaName (schema: string): string {
   return isQuoted(schema) ? schema.slice(1, -1) : schema.toLowerCase()
 }
 
+// A SQL string literal for a value that can't be a bind parameter, as in a multi-statement batch.
+// The E'' form doubles backslashes as well as quotes. The literal then reads the same whether
+// standard_conforming_strings is on or off. A plain '' literal with only its quotes doubled ends
+// early when the setting is off and the value holds a backslash before a quote.
+function sqlLiteral (value: string): string {
+  return `E'${value.replaceAll('\\', '\\\\').replaceAll("'", "''")}'`
+}
+
 /**
  * Canonicalizes a configured schema string for the values pg-boss *derives* from it rather than
  * looks up: the notify channel name and the advisory lock key.
@@ -174,12 +182,20 @@ function isConnectionError (err: unknown): boolean {
   return typeof message === 'string' && CONNECTION_ERROR_MESSAGE.test(message)
 }
 
+// The wait before a LISTEN/NOTIFY listener's next attempt to connect: 1 second, doubling to at most
+// 30 seconds. `retry` counts the attempts already made, from 0.
+function listenRetryDelayMs (retry: number): number {
+  return Math.min(30_000, 1000 * 2 ** Math.min(retry, 5))
+}
+
 export {
   clockDelay,
   delay,
   isConnectionError,
+  listenRetryDelayMs,
   normalizeSchemaName,
   resolveSchemaName,
   resolveWithinSeconds,
+  sqlLiteral,
   unwrapSQLResult
 }

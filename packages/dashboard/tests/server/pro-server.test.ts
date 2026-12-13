@@ -2,8 +2,11 @@ import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest'
 import { Hono } from 'hono'
 import { createHonoApp, getLoadContext } from '~/server'
 import { serverOverlay as stub } from '~/lib/pro-server-stub'
-import { dbContext } from '~/lib/db-context'
-import { getDatabaseConfigs } from '~/lib/config.server'
+import { serverOverlayOf } from '~/lib/server-overlay'
+import * as entry from '~/entry.server'
+import { serverOverlay as aliased } from '~pro-server'
+import { schemaContext } from '~/lib/schema-context'
+import { getSchemaConfigs } from '~/lib/config.server'
 import type { ProServerOverlay } from '~/lib/pro-contract'
 
 /**
@@ -39,9 +42,25 @@ const answersProbe: ProServerOverlay = {
  * exists, which stops being true exactly when the suite runs mounted, which is
  * when this file most needs to pass. The subject here is the stub itself.
  */
-describe('the stub every free build resolves to', () => {
+describe('the stub every build without Pro resolves to', () => {
   it('has no hooks on it, so nothing in createHonoApp changes', () => {
     expect(stub).toEqual({})
+  })
+})
+
+describe('the overlay a server reads from the build', () => {
+  it('is what the entry module exports through the alias', () => {
+    expect(entry.serverOverlay).toBe(aliased)
+  })
+
+  it('is read from the build entry module', () => {
+    const build = { entry: { module: { serverOverlay: answersProbe } } }
+    expect(serverOverlayOf(build as never)).toBe(answersProbe)
+  })
+
+  it('refuses a build whose entry does not export one', () => {
+    const build = { entry: { module: { default: () => new Response() } } }
+    expect(() => serverOverlayOf(build as never)).toThrow(/no serverOverlay export/)
   })
 })
 
@@ -101,7 +120,7 @@ describe('createHonoApp with an overlay', () => {
   })
 
   /** The precedence decision: the overlay's auth replaces the shared credential. */
-  it('skips Basic auth when the overlay owns authentication', async () => {
+  it('skips Basic auth, without a word, when the overlay owns authentication', async () => {
     process.env.PGBOSS_DASHBOARD_AUTH_USERNAME = 'admin'
     process.env.PGBOSS_DASHBOARD_AUTH_PASSWORD = 'secret'
     const log = vi.spyOn(console, 'log').mockImplementation(() => {})
@@ -109,7 +128,7 @@ describe('createHonoApp with an overlay', () => {
     const res = await probe({ ...answersProbe, ownsAuth: true })
 
     expect(res.status).toBe(200)
-    expect(log).toHaveBeenCalledWith(expect.stringMatching(/PGBOSS_DASHBOARD_AUTH_\* ignored/))
+    expect(log).not.toHaveBeenCalled()
   })
 
   it('says nothing when there was no credential to ignore', async () => {
@@ -131,7 +150,7 @@ describe('getLoadContext with an overlay', () => {
     app.get('*', (c) => {
       // The databases are passed explicitly now that a host may supply its own;
       // these tests are about the overlay hook, so they use the configured ones.
-      resolved = getLoadContext(c, getDatabaseConfigs(), overlay)
+      resolved = getLoadContext(c, getSchemaConfigs(), overlay)
       return c.text('ok')
     })
 
@@ -139,10 +158,10 @@ describe('getLoadContext with an overlay', () => {
     return resolved!
   }
 
-  it('seeds the free context when there is no overlay', async () => {
+  it('seeds the dashboard\'s context when there is no overlay', async () => {
     const context = await contextFor(null)
 
-    expect(context.get(dbContext).SCHEMA).toBe('pgboss')
+    expect(context.get(schemaContext).connection.schema).toBe('pgboss')
   })
 
   it('runs the overlay hook', async () => {
@@ -150,21 +169,21 @@ describe('getLoadContext with an overlay', () => {
     const context = await contextFor({ loadContext: (c) => { seen.push(new URL(c.req.url).pathname) } }, '/jobs')
 
     expect(seen).toEqual(['/jobs'])
-    expect(context.get(dbContext).SCHEMA).toBe('pgboss')
+    expect(context.get(schemaContext).connection.schema).toBe('pgboss')
   })
 
   /**
    * Ordering is the whole point: a viewer scoped to one database needs to be
-   * able to override the free dashboard's choice, not merely observe it.
+   * able to override the dashboard's choice, not merely observe it.
    */
-  it('lets the overlay narrow what the free dashboard chose', async () => {
+  it('lets the overlay narrow what the dashboard chose', async () => {
     const context = await contextFor({
       loadContext: (_c, ctx) => {
-        const free = ctx.get(dbContext)
-        ctx.set(dbContext, { ...free, SCHEMA: 'narrowed' })
+        const chosen = ctx.get(schemaContext)
+        ctx.set(schemaContext, { ...chosen, connection: { schema: 'narrowed' } })
       },
     })
 
-    expect(context.get(dbContext).SCHEMA).toBe('narrowed')
+    expect(context.get(schemaContext).connection.schema).toBe('narrowed')
   })
 })

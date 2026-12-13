@@ -1,6 +1,7 @@
 import { useSearchParams } from 'react-router'
+import { SchemaLink } from '~/components/schema-link'
 import type { Route } from './+types/warnings'
-import { getWarnings, getWarningCount } from '~/lib/queries.server'
+import { getWarnings } from '~/lib/queries.server'
 import { Card, CardHeader, CardTitle, CardContent } from '~/components/ui/card'
 import { PageHeader } from '~/components/ui/page-header'
 import { Badge } from '~/components/ui/badge'
@@ -13,13 +14,12 @@ import {
   TableCell,
   SortableHeader,
 } from '~/components/ui/table'
-import { Pagination } from '~/components/ui/pagination'
+import { TablePagination } from '~/components/table-pagination'
 import { FilterSelect } from '~/components/ui/filter-select'
 import { ErrorCard } from '~/components/error-card'
 import type { WarningType, WarningResult } from '~/lib/types'
 import {
   parsePaging,
-  pagingSearchParams,
   resetPaging,
   isValidWarningType,
   formatDateWithSeconds,
@@ -28,10 +28,16 @@ import {
   warningTypeVariant,
   warningTypeLabel,
 } from '~/lib/utils'
-import { dbContext } from '~/lib/db-context'
+import { schemaContext } from '~/lib/schema-context'
+import type { TitleHandle } from '~/lib/page-title'
+import { PAGE_SIZE } from '~/lib/pagination'
+
+/** The browser tab's name for this page. */
+export const handle: TitleHandle = { title: 'Warnings' }
+
 
 export async function loader ({ request, context }: Route.LoaderArgs) {
-  const { DB_URL, SCHEMA } = context.get(dbContext)
+  const { connection } = context.get(schemaContext)
   const url = new URL(request.url)
   const typeParam = url.searchParams.get('type')
 
@@ -39,28 +45,22 @@ export async function loader ({ request, context }: Route.LoaderArgs) {
   const typeFilter = isValidWarningType(typeParam) ? typeParam : null
 
   const { page, cursor } = parsePaging(url.searchParams)
-  const limit = 50
+  const limit = PAGE_SIZE
   const sort = url.searchParams.get('sort')
   const dir = url.searchParams.get('dir')
 
-  const [warnings, totalCount] = await Promise.all([
-    getWarnings(DB_URL, SCHEMA, {
-      type: typeFilter,
-      limit,
-      cursor,
-      sort,
-      dir,
-    }),
-    getWarningCount(DB_URL, SCHEMA, typeFilter),
-  ])
-
-  const totalPages = totalCount.capped ? null : Math.ceil(totalCount.count / limit)
+  // No count: the warning table grows for as long as warnings are kept, so a page reads one past its end to offer Next.
+  const warnings = await getWarnings(connection.url, connection.schema, {
+    type: typeFilter,
+    limit,
+    cursor,
+    sort,
+    dir,
+  })
 
   return {
     warnings: warnings.rows,
-    totalCount,
     page: warnings.atStart ? 1 : page,
-    totalPages,
     hasNextPage: warnings.hasNextPage,
     hasPrevPage: warnings.hasPrevPage,
     nextCursor: warnings.nextCursor,
@@ -72,15 +72,15 @@ export async function loader ({ request, context }: Route.LoaderArgs) {
 export function ErrorBoundary ({ error }: Route.ErrorBoundaryProps) {
   return (
     <ErrorCard
-      title="Failed to load warnings"
+      title="Error loading warnings"
       error={error}
-      backTo={{ href: '/', label: 'Back to Dashboard' }}
+      backTo={{ href: '/', label: 'Back to Overview' }}
     />
   )
 }
 
 export default function Warnings ({ loaderData }: Route.ComponentProps) {
-  const { warnings, totalCount, page, totalPages, hasNextPage, hasPrevPage, typeFilter } = loaderData
+  const { warnings, typeFilter, page, hasNextPage, hasPrevPage } = loaderData
   const [searchParams, setSearchParams] = useSearchParams()
 
   const handleFilterChange = (key: string, value: string | null) => {
@@ -94,20 +94,17 @@ export default function Warnings ({ loaderData }: Route.ComponentProps) {
     setSearchParams(params)
   }
 
-  const handlePageChange = (newPage: number) => {
-    setSearchParams(pagingSearchParams(searchParams, newPage, loaderData))
-  }
 
   return (
     <div className="space-y-4">
       <PageHeader
         title="Warnings"
-        subtitle={`${totalCount.count.toLocaleString()}${totalCount.capped ? '+' : ''} warning${totalCount.count !== 1 || totalCount.capped ? 's' : ''} recorded · events emitted while persistWarnings is enabled`}
+        subtitle="Recorded while persistWarnings is on"
       />
 
       <Card>
         <CardHeader>
-          <CardTitle>Event log</CardTitle>
+          <CardTitle>All warnings</CardTitle>
           <FilterSelect
             value={typeFilter}
             options={WARNING_TYPE_OPTIONS}
@@ -130,17 +127,19 @@ export default function Warnings ({ loaderData }: Route.ComponentProps) {
                   <TableCell className="text-center text-[var(--text-tertiary)] py-8" colSpan={4}>
                     {typeFilter
                       ? `No ${typeFilter.replace('_', ' ')} warnings found`
-                      : 'No warnings recorded. Enable persistWarnings in pg-boss config to capture warnings.'}
+                      : 'No warnings recorded. Enable persistWarnings in your config to capture warnings.'}
                   </TableCell>
                 </TableRow>
               ) : (
                 warnings.map((warning: WarningResult) => (
-                  <TableRow key={warning.id}>
+                  <TableRow key={warning.id} to={`/warnings/${warning.id}`}>
                     <TableCell>
                       <WarningTypeBadge type={warning.type} />
                     </TableCell>
-                    <TableCell className="text-[var(--text-primary)] max-w-md truncate">
-                      {warning.message}
+                    <TableCell className="max-w-md truncate">
+                      <SchemaLink to={`/warnings/${warning.id}`} className="text-[var(--text-primary)] hover:underline">
+                        {warning.message}
+                      </SchemaLink>
                     </TableCell>
                     <TableCell className="font-mono text-xs text-[var(--text-tertiary)] max-w-xs truncate">
                       {formatWarningData(warning.data)}
@@ -155,12 +154,13 @@ export default function Warnings ({ loaderData }: Route.ComponentProps) {
           </Table>
         </CardContent>
 
-        <Pagination
+        <TablePagination
           page={page}
-          totalPages={totalPages}
+          nextCursor={loaderData.nextCursor}
+          prevCursor={loaderData.prevCursor}
+          totalPages={null}
           hasNextPage={hasNextPage}
           hasPrevPage={hasPrevPage}
-          onPageChange={handlePageChange}
         />
       </Card>
     </div>

@@ -160,6 +160,10 @@ helper.describePostgresOnly('reindex', { timeout: blockTimeout }, function () {
 
     expect(after.job_common_i11).toBe(before.job_common_i11)
 
+    // A pass option set to undefined falls back to the constructor's reindex: false.
+    await boss.supervise(undefined, { reindex: undefined })
+    expect((await indexSizes(ctx.schema)).job_common_i11).toBe(before.job_common_i11)
+
     const bloatWarnings = warnings.filter(w => w.message.includes('is bloated'))
     expect(bloatWarnings.length).toBeGreaterThan(0)
     expect(bloatWarnings[0].message).toContain('automatic reindexing is disabled')
@@ -774,7 +778,7 @@ helper.describePostgresOnly('reindex', { timeout: blockTimeout }, function () {
     const sql = getIndexBloatPlans('pgboss')
 
     expect(sql).toContain('pg_has_role')
-    expect(sql).toContain("n.nspname = 'pgboss'")
+    expect(sql).toContain("n.nspname = E'pgboss'")
     expect(sql).toContain('i.relpages > 128')
     expect(sql).toContain('i.relpages > 4 * GREATEST(ceil((i.reltuples * (w.key_width + 20)) / 8192.0), 1)')
     expect(getIndexBloatPlans('pgboss', { minPages: 4, maxEntriesPerPage: 2 })).toContain('i.relpages > 4')

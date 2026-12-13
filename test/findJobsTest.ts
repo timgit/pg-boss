@@ -237,13 +237,15 @@ describe('findJobs', function () {
       await db.executeSql(`update ${ctx.schema}.${table} set started_on = $3::timestamptz, state = $4::${ctx.schema}.job_state where name = $1 and id = $2`, [ctx.schema, id, time, state])
     }
 
-    const matches = await ctx.boss.findJobs(ctx.schema, {
-      data: { schedule: 'hourly' },
-      state: 'completed',
-      orderBy: { field: 'startedOn', direction: 'desc' },
+    const options = {
+      where: { data: { schedule: 'hourly' }, state: 'completed' },
+      orderBy: { startedOn: 'desc' },
       limit: 1
-    })
+    } as const
+    const matches = await ctx.boss.findJobs(ctx.schema, options)
     expect(matches.map(job => job.id)).toEqual([latest])
+    const next = await ctx.boss.findJobs(ctx.schema, { ...options, after: latest })
+    expect(next.map(job => job.id)).toEqual([earliest])
   })
 
   it('should page through start times with ties, microseconds and unstarted jobs', async function () {
@@ -265,7 +267,7 @@ describe('findJobs', function () {
       ['asc', [0, 1, 2, 3, 4]],
       ['desc', [2, 1, 0, 4, 3]]
     ] as const) {
-      const orderBy = { field: 'startedOn', direction } as const
+      const orderBy = { startedOn: direction }
       let after: string | undefined
       for (const expectedIndex of indexes) {
         const page = await ctx.boss.findJobs(ctx.schema, { orderBy, limit: 1, after })
@@ -282,10 +284,39 @@ describe('findJobs', function () {
     const first = (await ctx.boss.send(ctx.schema))!
     const second = (await ctx.boss.send(ctx.schema))!
     const third = (await ctx.boss.send(ctx.schema))!
-    const orderBy = { field: 'createdOn', direction: 'desc' } as const
+    const orderBy = { createdOn: 'desc' } as const
 
     expect((await ctx.boss.findJobs(ctx.schema, { orderBy, limit: 2 })).map(job => job.id)).toEqual([third, second])
     expect((await ctx.boss.findJobs(ctx.schema, { orderBy, after: second })).map(job => job.id)).toEqual([first])
+  })
+
+  it('takes nested filters first and falls back to the other top-level filters', async function () {
+    ctx.boss = await helper.start(ctx.bossConfig)
+
+    const job = (await ctx.boss.send(ctx.schema, { source: 'nested' }, { singletonKey: 'kept' }))!
+    const other = (await ctx.boss.send(ctx.schema, { source: 'nested' }, { singletonKey: 'other' }))!
+    await ctx.boss.fetch(ctx.schema, { batchSize: 2 })
+    const options = {
+      id: other,
+      key: 'kept',
+      data: { source: 'legacy' },
+      queued: true,
+      where: { id: job, data: { source: 'nested' }, queued: false, state: 'active' }
+    } as const
+
+    expect((await ctx.boss.findJobs(ctx.schema, options)).map(job => job.id)).toEqual([job])
+    expect(await ctx.boss.findJobs(ctx.schema, { ...options, key: 'other' })).toEqual([])
+    expect(await ctx.boss.findJobs(ctx.schema, { ...options, where: { ...options.where, queued: true } })).toEqual([])
+  })
+
+  it('rejects invalid nested filters and sort orders', async function () {
+    ctx.boss = await helper.start(ctx.bossConfig)
+
+    for (const orderBy of [null, {}, { startedOn: 'asc', createdOn: 'desc' }, { createdOn: 'sideways' }, { completedOn: 'desc' }]) {
+      await expect(ctx.boss.findJobs(ctx.schema, { orderBy: orderBy as never })).rejects.toThrow('findJobs: orderBy')
+    }
+    await expect(ctx.boss.findJobs(ctx.schema, { where: [] as never })).rejects.toThrow('findJobs: where')
+    await expect(ctx.boss.findJobs(ctx.schema, { where: { state: 'unknown' as never } })).rejects.toThrow('findJobs: invalid job state')
   })
 
   it('should combine all filters together', async function () {

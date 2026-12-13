@@ -1,4 +1,5 @@
 import Db from '../src/db.ts'
+import pg from 'pg'
 import { PgBoss, fromPglite } from '../src/index.ts'
 import { PGlite } from '@electric-sql/pglite'
 import { describe, it, type SuiteAPI, type TestAPI } from 'vitest'
@@ -9,6 +10,7 @@ import yugabyteConfigJson from './config.yugabytedb.json' with { type: 'json' }
 import citusConfigJson from './config.citus.json' with { type: 'json' }
 import type { ConstructorOptions, ResolvedConstructorOptions, IDatabase, FetchOptions, Job } from '../src/types.ts'
 import * as Attorney from '../src/attorney.ts'
+import * as plans from '../src/plans.ts'
 import { delay } from '../src/tools.ts'
 import { getColumns, getConstraints, getIndexes, getFunctions } from './pgSchemaHelper.ts'
 
@@ -83,6 +85,27 @@ function assertTruthy<T> (value: T, message?: string): asserts value is NonNulla
   if (value == null) {
     throw new Error(message ?? 'Expected value to be defined')
   }
+}
+
+// Opens a raw pg connection LISTENing on this schema's pg-boss channel and collects payloads.
+// Returns the collected array and a close function. Tests use it to assert a NOTIFY directly,
+// without timing-dependent worker assertions.
+async function rawListener (schema: string) {
+  const config = getConfig()
+  const client = new pg.Client({
+    host: config.host,
+    port: config.port,
+    database: config.database,
+    user: config.user,
+    password: config.password
+  })
+  await client.connect()
+  const received: string[] = []
+  client.on('notification', msg => { if (msg.payload) received.push(msg.payload) })
+  // Resolve the channel literal from the same SQL expression the producer uses.
+  const { rows } = await client.query(`SELECT ${plans.notifyChannelSql(schema)} AS channel`)
+  await client.query(`LISTEN "${rows[0].channel}"`)
+  return { received, close: () => client.end() }
 }
 
 function getConnectionString (): string {
@@ -397,6 +420,7 @@ export {
   describePglite,
   describeMultiConnectionOnly,
   itListenNotify,
+  rawListener,
   describeListenNotify,
   getSchemaDefs
 }

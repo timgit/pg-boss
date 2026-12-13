@@ -118,18 +118,24 @@ export const UUID_INPUT = /^(?:\{[0-9a-fA-F]{4}(?:-?[0-9a-fA-F]{4}){7}\}|[0-9a-f
 
 export const findJobsStateSchema = z.enum(states)
 
-export const findJobsOrderSchema = z.object({
-  field: z.enum(['createdOn', 'startedOn']),
-  direction: z.enum(['asc', 'desc'])
-})
+export const findJobsSortFieldSchema = z.enum(['createdOn', 'startedOn'])
+export const findJobsSortDirectionSchema = z.enum(['asc', 'desc'])
+export const findJobsOrderSchema = z.union([
+  z.strictObject({ createdOn: findJobsSortDirectionSchema }),
+  z.strictObject({ startedOn: findJobsSortDirectionSchema })
+])
 
-// These bounds match the core checks for limit and after.
-export const findJobsOptionsSchema = z.object({
+const findJobsFilterShape = {
   id: z.string().optional(),
   key: z.string().optional(),
   data: jsonRecordSchema.optional(),
-  queued: z.boolean().optional(),
-  state: findJobsStateSchema.optional(),
+  queued: z.boolean().optional()
+}
+
+// These bounds match the core checks for limit and after.
+export const findJobsOptionsSchema = z.object({
+  ...findJobsFilterShape,
+  where: z.object({ ...findJobsFilterShape, state: findJobsStateSchema.optional() }).optional(),
   orderBy: findJobsOrderSchema.optional(),
   limit: z.number().int().min(1).max(100000).optional(),
   after: z.string().regex(UUID_INPUT, 'must be a uuid').optional(),

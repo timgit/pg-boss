@@ -2,29 +2,14 @@ import { describe, it, expect } from 'vitest'
 import pg from 'pg'
 import * as helper from './testHelper.ts'
 import { ctx } from './hooks.ts'
-import * as plans from '../src/plans.ts'
 import { delay } from '../src/tools.ts'
 import { PgBoss, TestClock } from '../src/index.ts'
+import * as plans from '../src/plans.ts'
 
-// Opens a raw pg connection LISTENing on this schema's pg-boss channel and collects
-// payloads. Returns the collected array plus a close function. Used to assert the
-// producer's NOTIFY emission directly, without timing-dependent worker assertions.
-async function rawListener (schema: string) {
-  const config = helper.getConfig()
-  const client = new pg.Client({
-    host: config.host,
-    port: config.port,
-    database: config.database,
-    user: config.user,
-    password: config.password
-  })
-  await client.connect()
-  const received: string[] = []
-  client.on('notification', msg => { if (msg.payload) received.push(msg.payload) })
-  // Resolve the channel literal from the same SQL expression the producer uses.
-  const { rows } = await client.query(`SELECT ${plans.notifyChannelSql(schema)} AS channel`)
-  await client.query(`LISTEN "${rows[0].channel}"`)
-  return { received, close: () => client.end() }
+// Ends this schema's LISTEN backend only. A LIKE 'LISTEN %' match would end the listeners of every
+// test file running in parallel.
+async function terminateListener (db: { executeSql: (sql: string) => Promise<unknown> }, schema: string) {
+  await db.executeSql(`SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE query = 'LISTEN "' || ${plans.notifyChannelSql(schema)} || '"'`)
 }
 
 helper.describeListenNotify('listen/notify', function () {
@@ -33,7 +18,7 @@ helper.describeListenNotify('listen/notify', function () {
     const queue = ctx.schema
     await ctx.boss.createQueue(queue, { notify: true })
 
-    const listener = await rawListener(ctx.schema)
+    const listener = await helper.rawListener(ctx.schema)
 
     try {
       await ctx.boss.send(queue)
@@ -51,7 +36,7 @@ helper.describeListenNotify('listen/notify', function () {
     await ctx.boss.createQueue(queue, { notify: true })
     await ctx.boss.schedule(queue, '* * * * *')
 
-    const listener = await rawListener(ctx.schema)
+    const listener = await helper.rawListener(ctx.schema)
 
     try {
       // The pass at 12:01:20 sends the 12:01 occurrence.
@@ -63,17 +48,22 @@ helper.describeListenNotify('listen/notify', function () {
     }
   })
 
-  helper.itPglite('does not emit a NOTIFY for a future-dated job (gated on start_after <= now)', async function () {
+  helper.itPglite('emits a deferred NOTIFY carrying the queue name and delay for a future-dated job', async function () {
     ctx.boss = await helper.start({ ...ctx.bossConfig, noDefault: true })
     const queue = ctx.schema
     await ctx.boss.createQueue(queue, { notify: true })
 
-    const listener = await rawListener(ctx.schema)
+    const listener = await helper.rawListener(ctx.schema)
 
     try {
-      await ctx.boss.send(queue, {}, { startAfter: 60 })
+      await ctx.boss.send(queue, {}, { startAfter: 20 })
       await delay(500)
-      expect(listener.received).toHaveLength(0)
+      expect(listener.received).toHaveLength(1)
+      expect(listener.received[0]).not.toBe(queue)
+      const [name, delayMs] = listener.received[0].split('|')
+      expect(name).toBe(queue)
+      expect(Number(delayMs)).toBeGreaterThan(15_000)
+      expect(Number(delayMs)).toBeLessThanOrEqual(21_000)
     } finally {
       await listener.close()
     }
@@ -84,7 +74,7 @@ helper.describeListenNotify('listen/notify', function () {
     const queue = ctx.schema
     await ctx.boss.createQueue(queue, { notify: false })
 
-    const listener = await rawListener(ctx.schema)
+    const listener = await helper.rawListener(ctx.schema)
 
     try {
       await ctx.boss.send(queue)
@@ -101,7 +91,7 @@ helper.describeListenNotify('listen/notify', function () {
     await ctx.boss.createQueue(queue, { notify: false })
     await ctx.boss.updateQueue(queue, { notify: true })
 
-    const listener = await rawListener(ctx.schema)
+    const listener = await helper.rawListener(ctx.schema)
 
     try {
       await ctx.boss.send(queue)
@@ -117,7 +107,7 @@ helper.describeListenNotify('listen/notify', function () {
     const queue = ctx.schema
     await ctx.boss.createQueue(queue, { notify: true })
 
-    const listener = await rawListener(ctx.schema)
+    const listener = await helper.rawListener(ctx.schema)
 
     try {
       // Two immediate jobs + one future job: exactly one NOTIFY should fire (single-fire),
@@ -167,15 +157,18 @@ helper.describeListenNotify('listen/notify', function () {
 
     let processed = false
     // Short fallback, long notify backstop. While notify is active the worker must poll on the
-    // long backstop, so a poll-only job (no NOTIFY) must NOT be picked up by the short fallback.
+    // long backstop, so a poll-only job (inserted without pg_notify) must NOT be picked up by
+    // the short fallback.
     await ctx.boss.work(queue, { pollingIntervalSeconds: 0.5, notifyPollingIntervalSeconds: 30 }, async () => { processed = true })
 
     await delay(250)
 
-    // A future-dated job does not fire NOTIFY (gated on start_after <= now()), so it can only be
-    // found by polling. On the 0.5s fallback it would be picked up fast; on the 30s notify
-    // backstop it stays waiting.
-    await ctx.boss.send(queue, {}, { startAfter: 1 })
+    // Bypass pg_notify by inserting directly into the job table. On the 0.5s fallback it would be
+    // picked up fast; on the 30s notify backstop it stays waiting.
+    await ctx.boss.getDb().executeSql(
+      `INSERT INTO ${ctx.schema}.job (name, state) VALUES ($1, 'created')`,
+      [queue]
+    )
 
     await delay(2000)
     expect(processed).toBe(false)
@@ -277,7 +270,7 @@ helper.describeListenNotify('listen/notify', function () {
     // notifications missed during the outage.
     const killer = await helper.getDb()
     try {
-      await killer.executeSql("SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE query LIKE 'LISTEN %'")
+      await terminateListener(killer, ctx.schema)
     } finally {
       await killer.close()
     }
@@ -380,7 +373,7 @@ helper.describeListenNotify('listen/notify update', function () {
     // future-dated => no NOTIFY at send time
     const id = await ctx.boss.send(queue, {}, { startAfter: 60 })
 
-    const listener = await rawListener(ctx.schema)
+    const listener = await helper.rawListener(ctx.schema)
 
     try {
       await ctx.boss.update(queue, { v: 2 }, { id: id!, startAfter: new Date(Date.now() - 1000).toISOString() })
@@ -398,13 +391,58 @@ helper.describeListenNotify('listen/notify update', function () {
 
     const id = await ctx.boss.send(queue, {}, { startAfter: 60 })
 
-    const listener = await rawListener(ctx.schema)
+    const listener = await helper.rawListener(ctx.schema)
 
     try {
       // edits only the payload; start_after stays in the future
       await ctx.boss.update(queue, { v: 2 }, { id: id! })
       await delay(500)
       expect(listener.received).toHaveLength(0)
+    } finally {
+      await listener.close()
+    }
+  })
+
+  helper.itPglite('update that moves startAfter to a future time emits a deferred NOTIFY', async function () {
+    ctx.boss = await helper.start({ ...ctx.bossConfig, noDefault: true })
+    const queue = ctx.schema
+    await ctx.boss.createQueue(queue, { notify: true })
+
+    const id = await ctx.boss.send(queue, {}, { startAfter: 60 })
+
+    const listener = await helper.rawListener(ctx.schema)
+
+    try {
+      await ctx.boss.update(queue, { v: 2 }, { id: id!, startAfter: 5 })
+      await delay(500)
+      expect(listener.received).toHaveLength(1)
+      const [name, delayMs] = listener.received[0].split('|')
+      expect(name).toBe(queue)
+      expect(Number(delayMs)).toBeGreaterThan(0)
+      expect(Number(delayMs)).toBeLessThanOrEqual(6000)
+    } finally {
+      await listener.close()
+    }
+  })
+
+  helper.itPglite('sends no NOTIFY for a job due past the 30 second cutoff', async function () {
+    ctx.boss = await helper.start({ ...ctx.bossConfig, noDefault: true })
+    const queue = ctx.schema
+    await ctx.boss.createQueue(queue, { notify: true })
+
+    const listener = await helper.rawListener(ctx.schema)
+
+    try {
+      const id = await ctx.boss.send(queue, {}, { startAfter: 60 })
+      await ctx.boss.insert(queue, [{ data: {}, startAfter: 120 }, { data: {}, startAfter: 90 }])
+      await ctx.boss.update(queue, { v: 2 }, { id: id!, startAfter: 45 })
+      await ctx.boss.send(queue, {}, { startAfter: 20 })
+      await delay(500)
+
+      expect(listener.received).toHaveLength(1)
+      const [name, delayMs] = listener.received[0].split('|')
+      expect(name).toBe(queue)
+      expect(Number(delayMs)).toBeLessThanOrEqual(20_000)
     } finally {
       await listener.close()
     }
@@ -417,7 +455,7 @@ helper.describeListenNotify('listen/notify update', function () {
 
     const id = await ctx.boss.send(queue, {}, { startAfter: 60 })
 
-    const listener = await rawListener(ctx.schema)
+    const listener = await helper.rawListener(ctx.schema)
 
     try {
       await ctx.boss.update(queue, { v: 2 }, { id: id!, startAfter: new Date(Date.now() - 1000).toISOString() })
@@ -426,5 +464,219 @@ helper.describeListenNotify('listen/notify update', function () {
     } finally {
       await listener.close()
     }
+  })
+})
+
+helper.describeListenNotify('listen/notify deferred wake-up', function () {
+  it('wakes a notify worker when a deferred job (startAfter) becomes due', async function () {
+    const clock = new TestClock(Date.parse('2026-01-01T12:00:00Z'))
+    ctx.boss = await helper.start({ ...ctx.bossConfig, useListenNotify: true, noDefault: true, clock })
+    const queue = ctx.schema
+    await ctx.boss.createQueue(queue, { notify: true })
+
+    const processed: unknown[] = []
+    await ctx.boss.work(queue, { pollingIntervalSeconds: 30, notifyPollingIntervalSeconds: 30 }, async ([job]) => {
+      processed.push(job.data)
+    })
+
+    await clock.tick(100)
+    await ctx.boss.send(queue, { n: 1 }, { startAfter: 2 })
+    // Allow async NOTIFY delivery before ticking the test clock.
+    await delay(100)
+
+    await clock.tick(1500)
+    expect(processed).toEqual([])
+
+    await clock.tick(600)
+    expect(processed).toEqual([{ n: 1 }])
+  })
+
+  it('brings the wake-up timer forward for an earlier deferred job and still wakes for later ones', async function () {
+    const clock = new TestClock(Date.parse('2026-01-01T12:00:00Z'))
+    ctx.boss = await helper.start({ ...ctx.bossConfig, useListenNotify: true, noDefault: true, clock })
+    const queue = ctx.schema
+    await ctx.boss.createQueue(queue, { notify: true })
+
+    const processed: string[] = []
+    await ctx.boss.work<{ id: string }>(queue, { pollingIntervalSeconds: 30, notifyPollingIntervalSeconds: 30 }, async ([job]) => {
+      processed.push(job.data.id)
+    })
+
+    await clock.tick(100)
+    await ctx.boss.send(queue, { id: 'ten' }, { startAfter: 10 })
+    await delay(100)
+    await ctx.boss.send(queue, { id: 'two' }, { startAfter: 2 })
+    await delay(100)
+    await ctx.boss.send(queue, { id: 'fifteen' }, { startAfter: 15 })
+    await delay(100)
+
+    await clock.tick(2100)
+    expect(processed).toEqual(['two'])
+
+    await clock.tick(8000)
+    expect(processed).toEqual(['two', 'ten'])
+
+    await clock.tick(5000)
+    expect(processed).toEqual(['two', 'ten', 'fifteen'])
+  })
+
+  it('wakes a notify worker for a deferred retry without waiting for the polling backstop', async function () {
+    const clock = new TestClock(Date.parse('2026-01-01T12:00:00Z'))
+    ctx.boss = await helper.start({ ...ctx.bossConfig, useListenNotify: true, noDefault: true, clock })
+    const queue = ctx.schema
+    await ctx.boss.createQueue(queue, { notify: true })
+
+    let attempts = 0
+    await ctx.boss.work(queue, { pollingIntervalSeconds: 30, notifyPollingIntervalSeconds: 30 }, async () => {
+      attempts++
+      if (attempts === 1) throw new Error('try again later')
+    })
+
+    await clock.tick(100)
+    await ctx.boss.send(queue, {}, { retryLimit: 1, retryDelay: 3 })
+    await delay(100)
+    await clock.tick(100)
+    expect(attempts).toBe(1)
+
+    await clock.tick(2500)
+    expect(attempts).toBe(1)
+
+    await clock.tick(600)
+    expect(attempts).toBe(2)
+  })
+
+  it('discovers deferred jobs created before the worker started', async function () {
+    const clock = new TestClock(Date.parse('2026-01-01T12:00:00Z'))
+    ctx.boss = await helper.start({ ...ctx.bossConfig, useListenNotify: true, noDefault: true, clock })
+    const queue = ctx.schema
+    await ctx.boss.createQueue(queue, { notify: true })
+
+    await ctx.boss.send(queue, { pre: true }, { startAfter: 4 })
+
+    const processed: unknown[] = []
+    await ctx.boss.work(queue, { pollingIntervalSeconds: 30, notifyPollingIntervalSeconds: 30 }, async ([job]) => {
+      processed.push(job.data)
+    })
+
+    await clock.tick(3500)
+    expect(processed).toEqual([])
+
+    await clock.tick(600)
+    expect(processed).toEqual([{ pre: true }])
+  })
+
+  it('wakes a notify worker when update() pulls a deferred job to an earlier future time', async function () {
+    const clock = new TestClock(Date.parse('2026-01-01T12:00:00Z'))
+    ctx.boss = await helper.start({ ...ctx.bossConfig, useListenNotify: true, noDefault: true, clock })
+    const queue = ctx.schema
+    await ctx.boss.createQueue(queue, { notify: true })
+
+    const processed: unknown[] = []
+    await ctx.boss.work(queue, { pollingIntervalSeconds: 30, notifyPollingIntervalSeconds: 30 }, async ([job]) => {
+      processed.push(job.data)
+    })
+
+    await clock.tick(100)
+    const id = await ctx.boss.send(queue, { v: 1 }, { startAfter: 20 })
+    await delay(100)
+
+    await ctx.boss.update(queue, { v: 2 }, { id: id!, startAfter: 2 })
+    await delay(100)
+
+    await clock.tick(2100)
+    expect(processed).toEqual([{ v: 2 }])
+  })
+
+  it('picks up a deferred job beyond the backstop interval once the backstop poll brings it into range', async function () {
+    const clock = new TestClock(Date.parse('2026-01-01T12:00:00Z'))
+    ctx.boss = await helper.start({ ...ctx.bossConfig, useListenNotify: true, noDefault: true, clock })
+    const queue = ctx.schema
+    await ctx.boss.createQueue(queue, { notify: true })
+
+    const processed: unknown[] = []
+    await ctx.boss.work(queue, { pollingIntervalSeconds: 30, notifyPollingIntervalSeconds: 30 }, async ([job]) => {
+      processed.push(job.data)
+    })
+
+    await clock.tick(100)
+    await ctx.boss.send(queue, { far: true }, { startAfter: 45 })
+    await delay(100)
+
+    await clock.tick(31_000)
+    expect(processed).toEqual([])
+
+    // The backstop poll at 30s sees the remaining ~15s and arms the wake-up timer. The job runs at
+    // 45s, before the next backstop poll at 60s.
+    await clock.tick(15_000)
+    expect(processed).toEqual([{ far: true }])
+  })
+
+  helper.itPglite('wakes a worker from a separate producer instance for a deferred job', async function () {
+    ctx.boss = await helper.start({ ...ctx.bossConfig, useListenNotify: true, noDefault: true })
+    const producer = await helper.start({ ...ctx.bossConfig, noDefault: true })
+    const queue = ctx.schema
+
+    try {
+      await ctx.boss.createQueue(queue, { notify: true })
+
+      let processedAt = 0
+      await ctx.boss.work(queue, { pollingIntervalSeconds: 30, notifyPollingIntervalSeconds: 30 }, async () => {
+        processedAt = Date.now()
+      })
+
+      await delay(250)
+
+      const sentAt = Date.now()
+      await producer.send(queue, { from: 'other' }, { startAfter: 2 })
+
+      for (let i = 0; i < 60; i++) {
+        if (processedAt) break
+        await delay(100)
+      }
+
+      expect(processedAt).toBeGreaterThan(0)
+      expect(processedAt - sentAt).toBeGreaterThanOrEqual(1500)
+      expect(processedAt - sentAt).toBeLessThan(6000)
+    } finally {
+      await producer.stop({ timeout: 2000 })
+    }
+  })
+
+  helper.itPglite('recovers a deferred job whose NOTIFY was missed during a listener reconnect', async function () {
+    ctx.boss = await helper.start({ ...ctx.bossConfig, useListenNotify: true, noDefault: true })
+    const boss = ctx.boss
+    boss.on('error', () => {})
+    const queue = ctx.schema
+    await boss.createQueue(queue, { notify: true })
+
+    let processedAt = 0
+    await boss.work(queue, { pollingIntervalSeconds: 30, notifyPollingIntervalSeconds: 30 }, async () => {
+      processedAt = Date.now()
+    })
+
+    await delay(250)
+
+    // Drop the LISTEN session, then insert a deferred job without NOTIFY delivery (simulating a
+    // NOTIFY lost during the outage). When the listener reconnects, forceFetchLnWorkers() runs a
+    // gap-recovery fetch whose next-deferred lookup arms the wake-up timer for ~3s instead of 30s.
+    const killer = await helper.getDb()
+    try {
+      await terminateListener(killer, ctx.schema)
+      await killer.executeSql(
+        `INSERT INTO ${ctx.schema}.job (name, state, start_after) VALUES ($1, 'created', ${ctx.schema}.job_now() + interval '3 seconds')`,
+        [queue]
+      )
+    } finally {
+      await killer.close()
+    }
+
+    const startedAt = Date.now()
+    for (let i = 0; i < 100; i++) {
+      if (processedAt) break
+      await delay(100)
+    }
+
+    expect(processedAt).toBeGreaterThan(0)
+    expect(processedAt - startedAt).toBeLessThan(12_000)
   })
 })

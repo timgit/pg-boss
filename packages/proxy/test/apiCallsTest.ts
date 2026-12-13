@@ -620,10 +620,10 @@ describe('proxy api routes', () => {
     const { app } = await createProxyService({ options: {}, bossFactory: () => boss as any })
 
     const cases: Array<[string, object]> = [
-      ['state=completed', { state: 'completed' }],
-      ['orderByField=createdOn&orderByDirection=asc', { orderBy: { field: 'createdOn', direction: 'asc' } }],
-      ['state=completed&orderByField=startedOn&orderByDirection=desc&limit=1', {
-        state: 'completed', orderBy: { field: 'startedOn', direction: 'desc' }, limit: 1
+      ['state=completed', { where: { state: 'completed' } }],
+      ['orderByField=createdOn&orderByDirection=asc', { orderBy: { createdOn: 'asc' } }],
+      ['state=completed&orderByField=startedOn&orderByDirection=desc&limit=1&dataKey=schedule&dataValue=hourly', {
+        where: { state: 'completed' }, data: { schedule: 'hourly' }, orderBy: { startedOn: 'desc' }, limit: 1
       }]
     ]
 
@@ -750,6 +750,17 @@ describe('proxy api routes', () => {
         expect(new RegExp(pattern).test(id), `${path} ${param} ${id}`).toBe(true)
       }
     }
+  })
+
+  it('validates nested findJobs options and a single sort field', () => {
+    expect(findJobsOptionsSchema.safeParse({
+      data: { source: 'legacy' },
+      where: { state: 'completed', data: { schedule: 'hourly' } },
+      orderBy: { startedOn: 'desc' }
+    }).success).toBe(true)
+    expect(findJobsOptionsSchema.safeParse({ where: { state: 'running' } }).success).toBe(false)
+    expect(findJobsOptionsSchema.safeParse({ orderBy: { createdOn: 'asc', startedOn: 'desc' } }).success).toBe(false)
+    expect(findJobsOptionsSchema.safeParse({ orderBy: {} }).success).toBe(false)
   })
 
   it('findJobsOptionsSchema takes the limit and after core accepts', () => {

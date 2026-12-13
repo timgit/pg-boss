@@ -101,7 +101,9 @@ class Contractor {
     return !!result.rows[0].name
   }
 
-  async start () {
+  // Returns the schema version stored before this start, or null for a fresh install. A version
+  // newer than this release's is left as it is.
+  async start (): Promise<number | null> {
     const installed = await this.isInstalled()
 
     if (installed) {
@@ -110,10 +112,14 @@ class Contractor {
       if (version !== null && schemaVersion > version) {
         await this.migrate(version)
       }
-    } else {
-      await this.assertNoSchemaCaseVariant()
-      await this.create()
+
+      return version
     }
+
+    await this.assertNoSchemaCaseVariant()
+    await this.create()
+
+    return null
   }
 
   // `schema: 'MySchema'` and `schema: '"MySchema"'` are two different schemas - postgres folds the
@@ -179,7 +185,7 @@ class Contractor {
     // The bam table only exists from schema v27; ignore its absence on very old schemas.
     let bamCommands: string[] = []
     try {
-      const bamResult = await this.db.executeSql(plans.getIncompleteBamCommands(schema))
+      const bamResult = await this.db.executeSql(plans.getIncompleteBamCommands(schema, migrationStore.getBamVersions(this.migrations)))
       bamCommands = bamResult.rows.map((r: { command: string }) => r.command)
     } catch {
       bamCommands = []
@@ -290,7 +296,10 @@ class Contractor {
     await this.db.executeSql(plans.restoreClockFunction(this.config.schema))
   }
 
-  async check () {
+  // Refuses a missing schema and one older than this release's, and returns the stored version. A
+  // newer version is accepted, as start() accepts it, which keeps a rolling upgrade or a rollback
+  // running on the newer schema.
+  async check (): Promise<number> {
     const installed = await this.isInstalled()
 
     if (!installed) {
@@ -299,9 +308,11 @@ class Contractor {
 
     const version = await this.schemaVersion()
 
-    if (schemaVersion !== version) {
+    if (version === null || version < schemaVersion) {
       throw new Error('pg-boss database requires migrations')
     }
+
+    return version
   }
 
   async create () {

@@ -135,6 +135,24 @@ describe('failure', function () {
     expect(failed.output).toEqual({ value: 'smtp outage' })
   })
 
+  it('fail() wraps a Date in value prop', async function () {
+    ctx.boss = await helper.start(ctx.bossConfig)
+
+    const jobId = await ctx.boss.send(ctx.schema)
+    assertTruthy(jobId)
+
+    const [job] = await ctx.boss.fetch(ctx.schema)
+    assertTruthy(job)
+
+    const failedAt = new Date()
+    const result = await ctx.boss.fail(ctx.schema, job, failedAt)
+    expect(result.affected).toBe(1)
+
+    const failed = await ctx.boss.getJobById(ctx.schema, jobId)
+    assertTruthy(failed)
+    expect(failed.output).toEqual({ value: failedAt.toISOString() })
+  })
+
   it('failure via Promise reject() should pass object payload', async function () {
     ctx.boss = await helper.start({ ...ctx.bossConfig, __test__enableSpies: true })
     const something = 'clever'
@@ -303,6 +321,82 @@ describe('failure', function () {
     const dlq = await helper.findJobs(ctx.schema, 'name = $1 and source_id = $2', [deadLetter, jobId])
     expect(dlq.rows.length).toBe(1)
     expect(dlq.rows[0].expire_seconds).toBe(3600)
+  })
+
+  it('dead letter copy takes policy, deadLetter and retryDelayMax from the dead letter queue', async function () {
+    ctx.boss = await helper.start({ ...ctx.bossConfig, noDefault: true })
+
+    const deadLetter = `${ctx.schema}_dlq`
+    const nextDeadLetter = `${ctx.schema}_dlq2`
+
+    await ctx.boss.createQueue(nextDeadLetter)
+    await ctx.boss.createQueue(deadLetter, { policy: 'key_strict_fifo', deadLetter: nextDeadLetter, retryLimit: 0, retryBackoff: true, retryDelayMax: 120 })
+    await ctx.boss.createQueue(ctx.schema, { deadLetter, retryLimit: 0 })
+
+    const jobId = await ctx.boss.send(ctx.schema, { key: ctx.schema }, { singletonKey: 'order-1' })
+    assertTruthy(jobId)
+
+    await ctx.boss.fetch(ctx.schema)
+    await ctx.boss.fail(ctx.schema, jobId)
+
+    const [copy] = await helper.fetchWithRetry<{ key: string }>(ctx.boss, deadLetter)
+    expect(copy.data.key).toBe(ctx.schema)
+
+    const copyMeta = await ctx.boss.getJobById(deadLetter, copy.id)
+    assertTruthy(copyMeta)
+    expect(copyMeta.policy).toBe('key_strict_fifo')
+    expect(copyMeta.deadLetter).toBe(nextDeadLetter)
+    expect(copyMeta.retryDelayMax).toBe(120)
+
+    await ctx.boss.fail(deadLetter, copy.id)
+
+    const [nextCopy] = await helper.fetchWithRetry<{ key: string }>(ctx.boss, nextDeadLetter)
+    expect(nextCopy.data.key).toBe(ctx.schema)
+  })
+
+  it('dead letter copy of a keyless job into a key_strict_fifo queue keeps a null policy', async function () {
+    ctx.boss = await helper.start({ ...ctx.bossConfig, noDefault: true })
+
+    const deadLetter = `${ctx.schema}_dlq`
+
+    await ctx.boss.createQueue(deadLetter, { policy: 'key_strict_fifo' })
+    await ctx.boss.createQueue(ctx.schema, { deadLetter, retryLimit: 0 })
+
+    const jobId = await ctx.boss.send(ctx.schema)
+    assertTruthy(jobId)
+
+    await ctx.boss.fetch(ctx.schema)
+    const result = await ctx.boss.fail(ctx.schema, jobId)
+    expect(result.affected).toBe(1)
+
+    const dlq = await helper.findJobs(ctx.schema, 'name = $1 and source_id = $2', [deadLetter, jobId])
+    expect(dlq.rows.length).toBe(1)
+    expect(dlq.rows[0].policy).toBeNull()
+  })
+
+  it('dead letter copy that collides under the dead letter queue policy is not inserted', async function () {
+    ctx.boss = await helper.start({ ...ctx.bossConfig, noDefault: true })
+
+    const deadLetter = `${ctx.schema}_dlq`
+
+    await ctx.boss.createQueue(deadLetter, { policy: 'exclusive' })
+    await ctx.boss.createQueue(ctx.schema, { deadLetter, retryLimit: 0 })
+
+    await ctx.boss.send(ctx.schema)
+    await ctx.boss.send(ctx.schema)
+
+    const jobs = await ctx.boss.fetch(ctx.schema, { batchSize: 2 })
+    expect(jobs.length).toBe(2)
+
+    for (const job of jobs) {
+      expect((await ctx.boss.fail(ctx.schema, job.id)).affected).toBe(1)
+    }
+
+    const failed = await helper.findJobs(ctx.schema, 'name = $1 and state = $2', [ctx.schema, 'failed'])
+    expect(failed.rows.length).toBe(2)
+
+    const copies = await helper.findJobs(ctx.schema, 'name = $1', [deadLetter])
+    expect(copies.rows.length).toBe(1)
   })
 
   it('redrive tolerates destination policy collisions instead of aborting the batch', async function () {

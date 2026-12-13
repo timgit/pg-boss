@@ -93,6 +93,20 @@ Examples:
 }
 
 function loadConfigFile (configPath?: string): CliConfig {
+  // A file named with --config is required. Only the default locations are optional.
+  if (configPath !== undefined) {
+    // The value is not printed here, because it can hold a password.
+    if (/^\s*[a-z][a-z0-9+.-]*:\/\//i.test(configPath)) {
+      console.error('Error: --config (-c) takes a config file path. Pass a connection string with --connection-string.')
+      process.exit(1)
+    }
+
+    if (!configPath || !existsSync(resolve(configPath))) {
+      console.error(`Error: Config file not found: ${configPath}`)
+      process.exit(1)
+    }
+  }
+
   const paths = configPath
     ? [resolve(configPath)]
     : [
@@ -102,7 +116,7 @@ function loadConfigFile (configPath?: string): CliConfig {
       ]
 
   for (const filePath of paths) {
-    if (existsSync(filePath)) {
+    if (configPath || existsSync(filePath)) {
       try {
         const content = readFileSync(filePath, 'utf-8')
         const config = JSON.parse(content)
@@ -370,15 +384,16 @@ async function cmdMigrate (args: ReturnType<typeof parseCliArgs>): Promise<void>
     const partitionTables = await getPartitionTables(db, schema)
     const { sql, concurrent } = migrationStore.migrateCommands(schema, version, migrationStore.getAllForConfig(config), config.noAdvisoryLocks, { inlineAsync: true, partitionTables })
     await db.executeSql(sql)
-    // CONCURRENTLY index builds must run outside the migration transaction, one at a time. The
-    // version is already committed by then and nothing enqueues them for BAM, so a failed build
-    // would never be retried: hand the rest to the operator instead.
+    // The commands a migration leaves for the background, such as CONCURRENTLY index builds, run
+    // outside the migration transaction, one at a time. The version is already committed by then
+    // and nothing enqueues them for BAM. A failed command would never be retried, which is why the
+    // rest go to the operator.
     for (const [i, statement] of concurrent.entries()) {
       try {
         await db.executeSql(statement)
       } catch (err: any) {
-        console.error(`pg-boss schema "${schema}" is at version ${schemaVersion}, but an index build failed: ${err.message}`)
-        console.error('Drop any invalid index the failed build left, then run these statements one at a time:\n')
+        console.error(`pg-boss schema "${schema}" is at version ${schemaVersion}, but a background migration command failed: ${err.message}`)
+        console.error('If the failed command was an index build, drop any invalid index it left. Then run these statements one at a time:\n')
         console.error(concurrent.slice(i).map(rest => `${rest};`).join('\n\n'))
         process.exitCode = 1
         return
