@@ -290,9 +290,9 @@ A job sent without a [`group`](./jobs.md#send-name-data-options) shares the queu
 **Other cases**
 
 - A `fetch()` given its own `db` always claims in strict priority and creation order.
+- When many groups are at their limit at the same time, a group that can take a job may wait several polling intervals for its turn.
 - A group whose waiting jobs are all scheduled for later still costs a fetch a read of those jobs. Many such groups make each fetch slower.
 - When part of a fetch fails after it claimed jobs, the fetch returns those jobs and emits the error as an `error` event.
-- Right after an upgrade, fetches claim in strict order until the upgrade's background work finishes.
 
 **Handler function**
 
