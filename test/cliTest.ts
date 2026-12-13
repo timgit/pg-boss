@@ -211,14 +211,14 @@ describePglite('cli', function () {
       }
     })
 
-    it.each(['create', 'migrate'])('should report the loaded config on stderr for plans %s', async function (subCommand) {
+    it.each(['create', 'migrate'])('should print only SQL for plans %s with a config file', async function (subCommand) {
       writeFileSync(configPath, JSON.stringify({ schema: 'test_config_schema' }))
 
       const result = await execCli(['plans', subCommand, '--config', configPath], {
         expectedOutput: 'test_config_schema.'
       })
-      expect(result.stdout).not.toContain('Loaded config from')
-      expect(result.stderr).toContain(`Loaded config from ${configPath}`)
+      expect(result.stdout.startsWith('-- SQL to ')).toBe(true)
+      expect(result.stderr).not.toContain('Loaded config from')
     })
 
     it('should error when the specified config file does not exist', async function () {

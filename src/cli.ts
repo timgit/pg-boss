@@ -118,10 +118,7 @@ function loadConfigFile (configPath?: string): CliConfig {
   for (const filePath of paths) {
     if (configPath || existsSync(filePath)) {
       try {
-        const content = readFileSync(filePath, 'utf-8')
-        const config = JSON.parse(content)
-        console.error(`Loaded config from ${filePath}`)
-        return config
+        return JSON.parse(readFileSync(filePath, 'utf-8'))
       } catch (err: any) {
         console.error(`Error reading config file ${filePath}: ${err.message}`)
         process.exit(1)
