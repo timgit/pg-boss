@@ -120,7 +120,7 @@ function loadConfigFile (configPath?: string): CliConfig {
       try {
         const content = readFileSync(filePath, 'utf-8')
         const config = JSON.parse(content)
-        console.log(`Loaded config from ${filePath}`)
+        console.error(`Loaded config from ${filePath}`)
         return config
       } catch (err: any) {
         console.error(`Error reading config file ${filePath}: ${err.message}`)
