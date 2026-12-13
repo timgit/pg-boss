@@ -211,32 +211,14 @@ describePglite('cli', function () {
       }
     })
 
-    it('should load config from specified file', async function () {
-      const config = {
-        host: '127.0.0.1',
-        port: 5432,
-        database: 'pgboss',
-        user: 'postgres',
-        password: 'postgres',
-        schema: 'test_config_schema'
-      }
-      writeFileSync(configPath, JSON.stringify(config))
+    it.each(['create', 'migrate'])('should report the loaded config on stderr for plans %s', async function (subCommand) {
+      writeFileSync(configPath, JSON.stringify({ schema: 'test_config_schema' }))
 
-      await execCli(['plans', 'create', '--config', configPath], {
-        expectedOutput: 'test_config_schema'
+      const result = await execCli(['plans', subCommand, '--config', configPath], {
+        expectedOutput: 'test_config_schema.'
       })
-    })
-
-    it('should report when config file is loaded', async function () {
-      const config = {
-        host: 'localhost',
-        database: 'testdb'
-      }
-      writeFileSync(configPath, JSON.stringify(config))
-
-      await execCli(['plans', 'create', '--config', configPath], {
-        expectedOutput: 'Loaded config from'
-      })
+      expect(result.stdout).not.toContain('Loaded config from')
+      expect(result.stderr).toContain(`Loaded config from ${configPath}`)
     })
 
     it('should error when the specified config file does not exist', async function () {
