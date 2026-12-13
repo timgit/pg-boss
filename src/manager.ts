@@ -1502,12 +1502,12 @@ class Manager extends EventEmitter implements types.EventsMixin {
     // both the meaning of burstWhenBatchFull and the anti-hot-loop guard for burstWhenReadyExceeds:
     // the cached ready count lags reality, so a short fetch (including 0 < 1 at the default batchSize)
     // means the queue has likely caught up, fall back to normal polling instead of spinning on
-    // empty fetches. burstWhenBatchFull is ignored at batchSize 1 (every fetch would be "full").
+    // empty fetches.
     const resolveInterval = (lastFetchCount: number) => {
       const fullBatch = lastFetchCount >= batchSize
       const burst = fullBatch && (
         (burstWhenReadyExceeds !== undefined && getReadyCount() > burstWhenReadyExceeds) ||
-        (burstWhenBatchFull && batchSize > 1)
+        burstWhenBatchFull
       )
 
       if (burst) return 0
