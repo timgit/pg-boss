@@ -115,7 +115,7 @@ describe('work', function () {
     expect(processed).toBe(jobCount)
   })
 
-  it('fetches continuously while fetches return a full batch with burstWhenBatchFull', async function () {
+  it('fetches continuously while fetches return a full batch with burstWhenBatchFull at batchSize 5', async function () {
     // No cached-stats dependency: burstWhenBatchFull is driven purely by the fetch result.
     ctx.boss = await helper.start(ctx.bossConfig)
 
@@ -138,22 +138,24 @@ describe('work', function () {
     expect(processed).toBe(jobCount)
   })
 
-  it('ignores burstWhenBatchFull when batchSize is 1', async function () {
+  it('fetches continuously while fetches return a full batch with burstWhenBatchFull at batchSize 1', async function () {
     ctx.boss = await helper.start(ctx.bossConfig)
 
+    const jobCount = 12
+    for (let i = 0; i < jobCount; i++) {
+      await ctx.boss.send(ctx.schema)
+    }
+
     let processed = 0
-    // batchSize defaults to 1, so burstWhenBatchFull is a no-op: after the first job the worker
-    // must wait out the 30s base poll rather than fetching continuously.
-    await ctx.boss.send(ctx.schema)
-    await ctx.boss.work(ctx.schema, { pollingIntervalSeconds: 30, burstWhenBatchFull: true }, async (jobs) => { processed += jobs.length })
+    // batchSize 1 -> twelve fetches of 1, then an empty fetch.
+    await ctx.boss.work(ctx.schema, { batchSize: 1, pollingIntervalSeconds: 30, burstWhenBatchFull: true }, async (jobs) => { processed += jobs.length })
 
-    await delay(500)
-    expect(processed).toBe(1)
+    for (let i = 0; i < 30; i++) {
+      if (processed >= jobCount) break
+      await delay(100)
+    }
 
-    // A second job sent now is not picked up early. It waits on the 30s poll.
-    await ctx.boss.send(ctx.schema)
-    await delay(1200)
-    expect(processed).toBe(1)
+    expect(processed).toBe(jobCount)
   })
 
   it('resumes normal polling when a fetch returns fewer jobs than the batch size', async function () {

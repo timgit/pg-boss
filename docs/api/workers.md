@@ -129,7 +129,7 @@ By default, a worker fetches 1 job every 2 seconds.
 
 * **burstWhenBatchFull**, bool, *(default=false)*
 
-  While each fetch returns a full `batchSize` batch, the worker keeps fetching with no delay, because more work is waiting. The first short fetch ends burst mode. Unlike `burstWhenReadyExceeds`, this reacts at once and needs no cached stats. Ignored when `batchSize` is 1, since every successful fetch would count as full.
+  While each fetch returns a full `batchSize` batch, the worker keeps fetching with no delay, because more work is waiting. The first short fetch ends burst mode. Unlike `burstWhenReadyExceeds`, this reacts at once and needs no cached stats.
 
 * **localConcurrency**, int, *(default=1)*
 

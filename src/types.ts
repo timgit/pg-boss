@@ -1216,7 +1216,7 @@ export interface JobPollingOptions {
    * Burst trigger. While each fetch returns a full `batchSize` batch there is clearly more
    * work, so the worker keeps fetching continuously with no delay; the first short fetch ends
    * burst mode. Unlike `burstWhenReadyExceeds` this is instant and needs no cached
-   * stats. Ignored when `batchSize` is 1 (every successful fetch would otherwise be "full").
+   * stats.
    * @default false
    */
   burstWhenBatchFull?: boolean;
