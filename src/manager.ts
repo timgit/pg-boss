@@ -1498,11 +1498,10 @@ class Manager extends EventEmitter implements types.EventsMixin {
     // backstop > base poll. Evaluated per-iteration so it tracks live cache/notify state and
     // any updateQueue notify toggles.
     //
-    // A burst trigger only engages while the last fetch came back full (>= batchSize). That is
-    // both the meaning of burstWhenBatchFull and the anti-hot-loop guard for burstWhenReadyExceeds:
-    // the cached ready count lags reality, so a short fetch (including 0 < 1 at the default batchSize)
-    // means the queue has likely caught up, fall back to normal polling instead of spinning on
-    // empty fetches.
+    // A burst trigger only engages while the last fetch came back full (>= batchSize). That is the
+    // meaning of burstWhenBatchFull, and it keeps burstWhenReadyExceeds from looping on empty
+    // fetches. The cached ready count lags, and a short fetch (an empty one at the default
+    // batchSize) means the queue has likely caught up. The worker then falls back to normal polling.
     const resolveInterval = (lastFetchCount: number) => {
       const fullBatch = lastFetchCount >= batchSize
       const burst = fullBatch && (

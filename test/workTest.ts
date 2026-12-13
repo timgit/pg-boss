@@ -116,7 +116,7 @@ describe('work', function () {
   })
 
   it('fetches continuously while fetches return a full batch with burstWhenBatchFull at batchSize 5', async function () {
-    // No cached-stats dependency: burstWhenBatchFull is driven purely by the fetch result.
+    // burstWhenBatchFull reads only the fetch result, not the cached stats.
     ctx.boss = await helper.start(ctx.bossConfig)
 
     const jobCount = 12
@@ -125,9 +125,9 @@ describe('work', function () {
     }
 
     let processed = 0
-    // batchSize 5 -> fetches of 5, 5, then 2 (short). The full batches keep the worker fetching
-    // with no delay; the short fetch ends it. Without the bypass the 30s base poll would let at
-    // most one batch through in the window below.
+    // batchSize 5 fetches 5, 5, then 2. The full batches keep the worker fetching with no delay,
+    // and the short fetch ends it. Without the burst, the 30s base poll would let at most one
+    // batch through in the window below.
     await ctx.boss.work(ctx.schema, { batchSize: 5, pollingIntervalSeconds: 30, burstWhenBatchFull: true }, async (jobs) => { processed += jobs.length })
 
     for (let i = 0; i < 30; i++) {
@@ -138,7 +138,7 @@ describe('work', function () {
     expect(processed).toBe(jobCount)
   })
 
-  it('fetches continuously while fetches return a full batch with burstWhenBatchFull at batchSize 1', async function () {
+  it('fetches continuously with burstWhenBatchFull at the default batchSize until a fetch comes back empty', async function () {
     ctx.boss = await helper.start(ctx.bossConfig)
 
     const jobCount = 12
@@ -147,14 +147,20 @@ describe('work', function () {
     }
 
     let processed = 0
-    // batchSize 1 -> twelve fetches of 1, then an empty fetch.
-    await ctx.boss.work(ctx.schema, { batchSize: 1, pollingIntervalSeconds: 30, burstWhenBatchFull: true }, async (jobs) => { processed += jobs.length })
+    // batchSize is left at its default of 1. Each fetch of 1 job is a full batch, and the empty
+    // fetch after the twelfth job ends the burst.
+    await ctx.boss.work(ctx.schema, { pollingIntervalSeconds: 30, burstWhenBatchFull: true }, async (jobs) => { processed += jobs.length })
 
     for (let i = 0; i < 30; i++) {
       if (processed >= jobCount) break
       await delay(100)
     }
 
+    expect(processed).toBe(jobCount)
+
+    // The burst is over. A job sent now waits on the 30s poll.
+    await ctx.boss.send(ctx.schema)
+    await delay(1200)
     expect(processed).toBe(jobCount)
   })
 

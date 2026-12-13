@@ -1213,11 +1213,10 @@ export interface JobPollingOptions {
    */
   burstWhenReadyExceeds?: number;
   /**
-   * Burst trigger. While each fetch returns a full `batchSize` batch there is clearly more
-   * work, so the worker keeps fetching continuously with no delay; the first short fetch ends
-   * burst mode. Unlike `burstWhenReadyExceeds` this is instant and needs no cached
-   * stats.
+   * Burst trigger. While each fetch returns a full `batchSize` batch, the worker fetches again
+   * with no delay. The first short fetch ends burst mode.
    * @default false
+   * @see https://pgboss.io/api/workers#work-name-options-handler
    */
   burstWhenBatchFull?: boolean;
 }
