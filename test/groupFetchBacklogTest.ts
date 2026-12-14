@@ -427,4 +427,43 @@ describe('group fetch behind a skipped group backlog', function () {
     expect(seen.filter(id => id.startsWith('busy'))).toEqual(['busy-active'])
     expect(ran).toContain('hop')
   })
+
+  it('counts step one\'s claims against localGroupConcurrency in the second step', async function () {
+    // This test runs on real time. A worker polls on timers, which a TestClock fires only on tick().
+    ctx.boss = await helper.start({ ...ctx.bossConfig })
+
+    await ctx.boss.send(ctx.schema, { id: 'busy-active' }, { group: { id: 'busy' } })
+
+    let release: () => void = () => {}
+    const blocked = new Promise<void>(resolve => { release = resolve })
+    const batches: string[][] = []
+    const ran = watchFetches(ctx.boss)
+
+    await ctx.boss.work<{ id: string }>(ctx.schema, { localConcurrency: 2, localGroupConcurrency: 1, batchSize: 2, pollingIntervalSeconds: 0.5 }, async (jobs) => {
+      const ids = jobs.map(job => job.data.id)
+      batches.push(ids.sort())
+      if (ids.includes('busy-active')) await blocked
+    })
+
+    // A worker fetch takes the grouped path once a group is at its local limit. Wait for one, so
+    // every poll after the insert sees busy as full.
+    await helper.until(() => batches.flat().includes('busy-active'), 10_000)
+    ran.length = 0
+    await helper.until(() => ran.includes('window'), 10_000)
+
+    // One statement, ordered by priority. The window reads other-1 and then busy jobs, claims
+    // other-1 and comes back short and full. The second step has to count other-1, or it claims
+    // other-2 ahead of a.
+    await ctx.boss.insert(ctx.schema, [
+      { data: { id: 'other-1' }, group: { id: 'other' }, priority: 3 },
+      ...Array.from({ length: BACKLOG }, () => ({ data: { id: 'busy' }, group: { id: 'busy' }, priority: 2 })),
+      { data: { id: 'other-2' }, group: { id: 'other' }, priority: 1 },
+      { data: { id: 'a' }, group: { id: 'a' }, priority: 0 }
+    ])
+
+    await helper.until(() => batches.flat().includes('other-1'), 10_000)
+    release()
+
+    expect(batches.find(ids => ids.includes('other-1'))).toEqual(['a', 'other-1'])
+  })
 })
