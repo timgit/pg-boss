@@ -4,6 +4,7 @@ import { PgBoss } from '../src/index.ts'
 import type * as types from '../src/types.ts'
 import * as plans from '../src/plans.ts'
 import { delay } from '../src/tools.ts'
+import { TRANSACTION_ROLLBACK_TIMEOUT_MS } from '../src/db.ts'
 import { ctx } from './hooks.ts'
 
 // PGlite is a single in-process connection supplied as a `db` adapter, which has no
@@ -1015,6 +1016,35 @@ describeTransactional('transaction handle', function () {
 })
 
 helper.describeMultiConnectionOnly('transaction handle (connection loss)', function () {
+  it('should drop the connection when a ROLLBACK waits past its deadline', { timeout: 30000 }, async function () {
+    ctx.boss = await helper.start(ctx.bossConfig)
+
+    const tx = await ctx.boss.getDb().beginTransaction!()
+    const { rows } = await tx.db.executeSql('SELECT pg_backend_pid() AS pid')
+
+    // Statements queue per connection. The ROLLBACK waits behind this sleep until its deadline.
+    const sleeping = tx.db.executeSql('SELECT pg_sleep(7)').then(() => null, (err: Error) => err)
+
+    try {
+      const started = Date.now()
+      await tx.rollback()
+
+      expect(Date.now() - started).toBeGreaterThanOrEqual(TRANSACTION_ROLLBACK_TIMEOUT_MS - 50)
+      // Dropping the connection fails the statement still running on it.
+      expect(await sleeping).toBeInstanceOf(Error)
+    } finally {
+      // The server does not notice the closed socket while the sleep runs. Ending the backend here
+      // keeps its open snapshot from stalling other files' concurrent index builds.
+      const other = await helper.getDb()
+
+      try {
+        await other.executeSql('SELECT pg_terminate_backend($1::integer)', [rows[0].pid])
+      } finally {
+        await other.close()
+      }
+    }
+  })
+
   it('should survive a connection dropped mid-transaction', async function () {
     ctx.boss = await helper.start(ctx.bossConfig)
 
