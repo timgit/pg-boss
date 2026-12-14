@@ -487,12 +487,11 @@ describe('ops', function () {
     await boss.work(ctx.schema, async () => {})
     await boss.stop()
 
-    // Allow a tick for cleanup
-    await new Promise(resolve => setImmediate(resolve))
-
+    // stop() resolves after the pool's sockets have closed. Nothing it opened is left to wait for.
     const resourcesAfter = process.getActiveResourcesInfo()
 
-    // Check that resources didn't increase (no leaks)
-    expect(resourcesAfter.length).toBeLessThanOrEqual(resourcesBefore.length)
+    // Check that resources didn't increase (no leaks). The message names both lists, because the
+    // baseline can hold an earlier test's handles that are still closing.
+    expect(resourcesAfter.length, JSON.stringify({ before: resourcesBefore, after: resourcesAfter })).toBeLessThanOrEqual(resourcesBefore.length)
   })
 })

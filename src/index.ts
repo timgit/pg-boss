@@ -465,9 +465,6 @@ export class PgBoss extends EventEmitter<types.PgBossEventMap> {
     }
 
     await this.#db.close()
-
-    // Give event loop time to process socket closes
-    await delay(10)
   }
 
   send (request: types.Request): Promise<string | null>

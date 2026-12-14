@@ -52,7 +52,7 @@ If a worker is still claiming a job when you call `stop()`, the job's handler ru
 
   * `close`, bool
 
-    If pg-boss manages the database connection, it closes the connection pool. Default: `true`. Use `false` to keep running operations such as `send()` and `fetch()`. Calling `stop()` again later closes the pool. From then on those operations reject with `Database not opened`.
+    If pg-boss manages the database connection, it closes the connection pool. Default: `true`. `stop()` resolves once the pool's connections have closed, or after 2 seconds if a connection is still closing. Use `false` to keep running operations such as `send()` and `fetch()`. Calling `stop()` again later closes the pool. From then on those operations reject with `Database not opened`.
 
     That later close happens once. If the close rejects, the pool stays as the driver leaves it. A further `stop()` has nothing to retry. So treat a `stop()` that throws as terminal for that instance, and don't call it again.
 

@@ -17,6 +17,9 @@ const DEFAULT_LISTEN_KEEP_ALIVE_INITIAL_DELAY_MS = 10000
 // cannot get through at all, not the case where it is slow.
 export const TRANSACTION_ROLLBACK_TIMEOUT_MS = 5000
 
+// How long close() waits for the pool's sockets to close after pg-pool has ended every client.
+const POOL_CLOSE_TIMEOUT_MS = 2000
+
 class Db extends EventEmitter implements types.IDatabase, types.EventsMixin {
   private pool!: pg.Pool
   private config: types.DatabaseOptions
@@ -66,10 +69,29 @@ class Db extends EventEmitter implements types.IDatabase, types.EventsMixin {
     this.opened = true
   }
 
+  // pg-pool resolves end() once it has told each client to close, before their sockets finish
+  // closing. close() waits for one 'remove' per client, because pg-pool emits it after the client's
+  // socket closes. The wait is bounded, because a socket to an unreachable server can take as long
+  // to close as the operating system allows.
   async close () {
-    if (!this.pool.ending) {
-      this.opened = false
+    if (this.pool.ending) return
+
+    this.opened = false
+
+    let pending = this.pool.totalCount
+    const deadline = delay(POOL_CLOSE_TIMEOUT_MS)
+    const onRemove = () => {
+      if (--pending <= 0) deadline.abort()
+    }
+
+    this.pool.on('remove', onRemove)
+
+    try {
       await this.pool.end()
+      if (pending > 0) await deadline
+    } finally {
+      deadline.abort()
+      this.pool.removeListener('remove', onRemove)
     }
   }
 
