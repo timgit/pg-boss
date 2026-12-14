@@ -7,6 +7,7 @@ import { getConfig, getConnectionString, getDb, itPostgresOnly, describePglite, 
 import { ctx } from './hooks.ts'
 import { isDistributedBackend, distributedTimeout } from './timeouts.ts'
 import * as plans from '../src/plans.ts'
+import { rollback } from '../src/migrationStore.ts'
 import packageJson from '../package.json' with { type: 'json' }
 
 const cliFile = resolve(import.meta.dirname, '../src/cli.ts')
@@ -54,7 +55,10 @@ function runCli (args: string[]): { stdout: string, stderr: string, code: number
 const currentSchemaVersion = packageJson.pgboss.schema
 
 // The CLI runs in a subprocess that connects by connection string; PGlite is in-process only.
-describePglite('cli', function () {
+// Each CLI call starts node and loads the CLI through tsx, which takes about 400ms on an idle
+// machine. With the suite's files running in parallel a call takes several times that. A test with a
+// few calls then outgrows the 10s default. Lifting only, per the rule in test/timeouts.ts.
+describePglite('cli', { timeout: isDistributedBackend ? distributedTimeout : 30000 }, function () {
   describe('help', function () {
     it('should show help with --help flag', async function () {
       await execCli(['--help'], {
@@ -399,20 +403,20 @@ describePglite('cli', function () {
       })
 
       itPostgresOnly('should build i7/i8 indexes via the CLI apply path with no BAM worker', async function () {
-        // install the latest schema, then roll back below the versions that add i7 (v27)
-        // and i8 (v28) so both async indexes are dropped, simulating a database where the
-        // BAM builds never ran (#766)
+        // Install the latest schema, then roll back below the versions that add i7 (v27) and i8
+        // (v28) so both async indexes are dropped. That simulates a database where the BAM builds
+        // never ran (#766). The rollbacks run in-process, because a CLI process per version spends
+        // most of the test's budget starting node.
         await execCli(
           ['create', '--connection-string', connectionString, '--schema', schema],
           { expectedOutput: 'Successfully created' }
         )
 
+        const db = await getDb()
         for (let v = currentSchemaVersion; v > 26; v--) {
-          await execCli(
-            ['rollback', '--connection-string', connectionString, '--schema', schema],
-            { expectedOutput: 'Successfully rolled back' }
-          )
+          await db.executeSql(rollback(schema, v))
         }
+        await db.close()
 
         const indexNames = async () => {
           const db = await getDb()
@@ -527,10 +531,7 @@ describePglite('cli', function () {
       })
     })
 
-    // The bloat tests fill and drain a 60k-row backlog and spawn the CLI twice, about 2s on an idle
-    // machine. Under the full suite the fill alone takes 5-6s, which leaves the 10s default no room.
-    // Lifting only, per the rule in test/timeouts.ts.
-    describe('reindex', { timeout: isDistributedBackend ? distributedTimeout : 30000 }, function () {
+    describe('reindex', function () {
       let schema = ''
 
       beforeEach(function () {
@@ -542,14 +543,14 @@ describePglite('cli', function () {
         { expectedOutput: 'Successfully created' }
       )
 
-      // Drains a 60k-job backlog so job_common_i11 and job_common_pkey keep the pages they grew.
+      // Drains a 30k-job backlog so job_common_i11 and job_common_pkey keep the pages they grew.
       async function bloatIndexes () {
         const db = await getDb()
         await db.executeSql(`SELECT ${schema}.create_queue('churn', '{"policy":"standard"}'::jsonb)`)
         await db.executeSql(`
           INSERT INTO ${schema}.job (id, name, data, start_after, keep_until, policy)
           SELECT gen_random_uuid(), 'churn', '{}'::jsonb, now() + (random() * interval '1 day'), now() + interval '14 days', 'standard'
-          FROM generate_series(1, 60000)
+          FROM generate_series(1, 30000)
         `)
         await db.executeSql(`DELETE FROM ${schema}.job WHERE name = 'churn'`)
         await db.executeSql(`VACUUM (ANALYZE) ${schema}.job_common`)

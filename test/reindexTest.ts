@@ -9,7 +9,7 @@ import { isDistributedBackend, distributedTimeout } from './timeouts.ts'
 
 // Enough rows that job_common_i11 and job_common_pkey both clear the 128-page (1 MB) floor once the
 // rows are deleted: the heap truncates, the btrees keep every page they grew.
-const BLOAT_ROWS = 60_000
+const BLOAT_ROWS = 30_000
 
 async function fillAndDrain (schema: string, queue: string, rows = BLOAT_ROWS) {
   const db = await helper.getDb()

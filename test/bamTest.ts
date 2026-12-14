@@ -98,6 +98,11 @@ function waitForBamClaim (schema: string, name: string, priorStartedOn: Date, ti
   )
 }
 
+// A heal drops the leftover with DROP INDEX CONCURRENTLY and rebuilds it with CREATE INDEX
+// CONCURRENTLY. Each waits out every older transaction in the database, which in the full suite
+// includes other files' long fills.
+const HEAL_EVENT_TIMEOUT = 15000
+
 function waitForBamEvent (boss: any, name: string, status: string, timeoutMs = 5000): Promise<any> {
   return new Promise((resolve, reject) => {
     const timeout = setTimeout(() => {
@@ -312,7 +317,7 @@ describe('bam', function () {
       const command = `CREATE INDEX CONCURRENTLY IF NOT EXISTS heal_idx ON ${ctx.schema}.heal_test (b)`
       await insertBamRow(ctx.schema, 'heal_cmd', 'in_progress', command, 25 * 60 * 60)
 
-      const done = waitForBamEvent(boss, 'heal_cmd', 'completed')
+      const done = waitForBamEvent(boss, 'heal_cmd', 'completed', HEAL_EVENT_TIMEOUT)
       await triggerBamPoll(ctx.schema)
       await done
 
@@ -325,7 +330,7 @@ describe('bam', function () {
       expect(rows).toHaveLength(1)
       expect(indexColumns(rows[0].indexdef)).toContain('(b)')
       expect(indexColumns(rows[0].indexdef)).not.toContain('(a)')
-    }, 10000)
+    }, 30000)
 
     // Postgres only, since CockroachDB does not let a test mark an index INVALID.
     helper.itPostgresOnly('should heal a prior failed index build on retry (e.g. rows left by older releases)', async function () {
@@ -343,7 +348,7 @@ describe('bam', function () {
       const command = `CREATE INDEX CONCURRENTLY IF NOT EXISTS heal_idx ON ${ctx.schema}.heal_test (b)`
       await insertBamRow(ctx.schema, 'failed_cmd', 'failed', command)
 
-      const done = waitForBamEvent(boss, 'failed_cmd', 'completed')
+      const done = waitForBamEvent(boss, 'failed_cmd', 'completed', HEAL_EVENT_TIMEOUT)
       await triggerBamPoll(ctx.schema)
       await done
 
@@ -355,7 +360,7 @@ describe('bam', function () {
       expect(rows).toHaveLength(1)
       expect(indexColumns(rows[0].indexdef)).toContain('(b)')
       expect(indexColumns(rows[0].indexdef)).not.toContain('(a)')
-    }, 10000)
+    }, 30000)
 
     // A first attempt's IF NOT EXISTS skips an INVALID index of the same name and returns without
     // building anything. The row fails instead of completing, and the retry heals the index. Postgres
@@ -373,13 +378,13 @@ describe('bam', function () {
       const command = `CREATE INDEX CONCURRENTLY IF NOT EXISTS heal_idx ON ${ctx.schema}.heal_test (b)`
       await insertBamRow(ctx.schema, 'invalid_cmd', 'pending', command)
 
-      const failed = waitForBamEvent(boss, 'invalid_cmd', 'failed')
+      const failed = waitForBamEvent(boss, 'invalid_cmd', 'failed', HEAL_EVENT_TIMEOUT)
       await triggerBamPoll(ctx.schema)
       await failed
 
       expect(errors.map(err => err.message)).toEqual(['index heal_idx is invalid after the build'])
 
-      const done = waitForBamEvent(boss, 'invalid_cmd', 'completed')
+      const done = waitForBamEvent(boss, 'invalid_cmd', 'completed', HEAL_EVENT_TIMEOUT)
       await triggerBamPoll(ctx.schema)
       await done
 
@@ -390,7 +395,7 @@ describe('bam', function () {
 
       expect(rows).toHaveLength(1)
       expect(indexColumns(rows[0].indexdef)).toContain('(b)')
-    }, 10000)
+    }, 30000)
 
     it('does NOT drop a VALID leftover index on reattempt (build succeeded but row was never marked)', async function () {
       // The dangerous case. A CREATE INDEX CONCURRENTLY succeeded (the index is VALID and in use),
