@@ -445,7 +445,7 @@ describe('group fetch behind a skipped group backlog', function () {
       if (ids.includes('busy-active')) await blocked
     })
 
-    // A worker fetch takes the grouped path once a group is at its local limit. Wait for one, so
+    // A worker fetch takes the grouped path once a group is at its local limit. Wait for one so
     // every poll after the insert sees busy as full.
     await helper.until(() => batches.flat().includes('busy-active'), 10_000)
     ran.length = 0
