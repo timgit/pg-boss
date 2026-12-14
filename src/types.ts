@@ -1046,9 +1046,9 @@ export interface Queue extends QueueOptions {
    */
   partition?: boolean;
   /**
-   * The name of the queue's dead letter queue. When a job fails after all
-   * retries, the job's payload will be copied into said queue, copying the same
-   * retention and retry configuration as the original job.
+   * The queue a job's payload is copied into when the job fails after all its retries. The copy
+   * runs under that queue's configuration.
+   * @see https://pgboss.io/api/queues#createqueue-name-queue
    */
   deadLetter?: string;
   /**
