@@ -374,16 +374,51 @@ describe('failure', function () {
     expect(dlq.rows[0].policy).toBeNull()
   })
 
-  it('dead letter copy that collides under the dead letter queue policy is not inserted', async function () {
+  it.each(['short', 'stately', 'exclusive'])('dead letter copies into a queue with the %s policy are all kept, with a null policy', async function (policy) {
     ctx.boss = await helper.start({ ...ctx.bossConfig, noDefault: true })
 
     const deadLetter = `${ctx.schema}_dlq`
 
-    await ctx.boss.createQueue(deadLetter, { policy: 'exclusive' })
+    await ctx.boss.createQueue(deadLetter, { policy })
     await ctx.boss.createQueue(ctx.schema, { deadLetter, retryLimit: 0 })
 
+    // Two keyless jobs and two with the same key. Under the policy, each pair would collide.
     await ctx.boss.send(ctx.schema)
     await ctx.boss.send(ctx.schema)
+    await ctx.boss.send(ctx.schema, null, { singletonKey: 'sk' })
+    await ctx.boss.send(ctx.schema, null, { singletonKey: 'sk' })
+
+    const jobs = await ctx.boss.fetch(ctx.schema, { batchSize: 4 })
+    expect(jobs.length).toBe(4)
+
+    for (const job of jobs) {
+      expect((await ctx.boss.fail(ctx.schema, job.id)).affected).toBe(1)
+    }
+
+    const copies = await helper.findJobs(ctx.schema, 'name = $1', [deadLetter])
+    expect(copies.rows.length).toBe(4)
+    expect(copies.rows.map((row: { policy: string | null }) => row.policy)).toEqual([null, null, null, null])
+
+    // No copy holds its key. A stately fetch claims one job per key in each call, and a second
+    // fetch claims the rest while the first copies are still active.
+    const first = await ctx.boss.fetch(deadLetter, { batchSize: 4 })
+    const second = await ctx.boss.fetch(deadLetter, { batchSize: 4 })
+    expect(first.length + second.length).toBe(4)
+
+    const active = await helper.findJobs(ctx.schema, 'name = $1 and state = $2 and singleton_key = $3', [deadLetter, 'active', 'sk'])
+    expect(active.rows.length).toBe(2)
+  })
+
+  it('dead letter copies into a singleton queue are all kept, and one fetch claims one per key', async function () {
+    ctx.boss = await helper.start({ ...ctx.bossConfig, noDefault: true })
+
+    const deadLetter = `${ctx.schema}_dlq`
+
+    await ctx.boss.createQueue(deadLetter, { policy: 'singleton' })
+    await ctx.boss.createQueue(ctx.schema, { deadLetter, retryLimit: 0 })
+
+    await ctx.boss.send(ctx.schema, null, { singletonKey: 'sk' })
+    await ctx.boss.send(ctx.schema, null, { singletonKey: 'sk' })
 
     const jobs = await ctx.boss.fetch(ctx.schema, { batchSize: 2 })
     expect(jobs.length).toBe(2)
@@ -392,11 +427,12 @@ describe('failure', function () {
       expect((await ctx.boss.fail(ctx.schema, job.id)).affected).toBe(1)
     }
 
-    const failed = await helper.findJobs(ctx.schema, 'name = $1 and state = $2', [ctx.schema, 'failed'])
-    expect(failed.rows.length).toBe(2)
-
     const copies = await helper.findJobs(ctx.schema, 'name = $1', [deadLetter])
-    expect(copies.rows.length).toBe(1)
+    expect(copies.rows.length).toBe(2)
+    expect(copies.rows.map((row: { policy: string | null }) => row.policy)).toEqual(['singleton', 'singleton'])
+
+    const fetched = await ctx.boss.fetch(deadLetter, { batchSize: 2 })
+    expect(fetched.length).toBe(1)
   })
 
   it('redrive tolerates destination policy collisions instead of aborting the batch', async function () {

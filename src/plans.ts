@@ -4450,11 +4450,19 @@ export function insertRetryJob (schema: string, table: string): string {
   `
 }
 
-// A key_strict_fifo job needs a singleton key (job_key_strict_fifo_singleton_key_check), and a job
-// sent to another policy often has none. A keyless copy keeps a null policy instead, which a
+// The policy a dead letter copy takes. A copy is never refused. It takes the dead letter queue's
+// policy when that policy limits only fetching (singleton, key_strict_fifo). short, stately and
+// exclusive limit inserts, and their unique indexes would drop a copy that collides with another
+// job of the same key, from any source queue. Their copies keep a null policy and run as standard
+// jobs. A key_strict_fifo job needs a singleton key (job_key_strict_fifo_singleton_key_check), and a
+// job sent to another policy often has none. A keyless copy keeps a null policy too, which a
 // key_strict_fifo fetch doesn't return. `singletonKey` is the copy's singleton key expression.
 function deadLetterPolicy (singletonKey: string): string {
-  return `CASE WHEN q.policy = '${QUEUE_POLICIES.key_strict_fifo}' AND ${singletonKey} IS NULL THEN NULL ELSE q.policy END`
+  return `CASE
+        WHEN q.policy IN ('${QUEUE_POLICIES.short}', '${QUEUE_POLICIES.stately}', '${QUEUE_POLICIES.exclusive}') THEN NULL
+        WHEN q.policy = '${QUEUE_POLICIES.key_strict_fifo}' AND ${singletonKey} IS NULL THEN NULL
+        ELSE q.policy
+      END`
 }
 
 export function insertDeadLetterJob (schema: string): string {
