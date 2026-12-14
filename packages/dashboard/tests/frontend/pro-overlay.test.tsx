@@ -1,6 +1,7 @@
 import { describe, it, expect, vi, afterEach } from 'vitest'
 import { cleanup, fireEvent, render, screen } from '@testing-library/react'
 import { MemoryRouter } from 'react-router'
+import type { QueuePageData } from '~/lib/queue-page.server'
 
 // The `~pro` alias is decided once at config load and cannot vary per test, so
 // every case here pins the overlay it means to exercise rather than relying on
@@ -186,6 +187,17 @@ describe('pro overlay', () => {
       const { container } = render(<ProSlot name="queueActions" queue={{ name: 'email', isDeadLetter: false }} />)
 
       expect(container).toBeEmptyDOMElement()
+    })
+
+    it('puts the queue actions slot before View metrics, in place of Pause queue and Send job', async () => {
+      mockOverlay({ nav: [], slots: { queueActions: DemoQueueActions } })
+
+      const { QueuePageHeader } = await import('~/components/queue-page')
+      const data = { queue: { name: 'email-dlq', paused: false }, isDeadLetter: true } as unknown as QueuePageData
+      render(<MemoryRouter><QueuePageHeader data={data} /></MemoryRouter>)
+
+      const actions = screen.getByRole('link', { name: 'View metrics' }).parentElement!
+      expect([...actions.children].map((el) => el.textContent)).toEqual(['email-dlq (dead letter)', 'View metrics'])
     })
 
     // Under Pro every write control arrives through a slot, in place of the dashboard's own.

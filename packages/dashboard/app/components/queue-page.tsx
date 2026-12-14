@@ -8,6 +8,7 @@ import { PolicyBadge } from '~/components/policy-badge'
 import { ConfigCard, type ConfigRow } from '~/components/job-detail'
 import { CountsCard, strong } from '~/components/stats-cards'
 import { ProSlot, hasProSlot } from '~/components/pro-slot'
+import { PauseQueueButton } from '~/components/pause-queue-button'
 import { SendJobButton } from '~/components/send-job-button'
 import { Sparkline } from '~/components/ui/sparkline'
 import { StatsDisabledBanner } from '~/components/stats-disabled-banner'
@@ -50,9 +51,10 @@ export interface QueuePageExtensions {
 
 const metricsPath = (name: string) => `/queues/${encodeURIComponent(name)}/metrics`
 
-/** The queue's name, with a badge while it is paused and one when other queues send it their failed jobs, the overlay's actions and View metrics. */
+/** The queue's name and badges, its actions, and View metrics. One badge marks a paused queue and another marks a dead letter queue. */
 export function QueuePageHeader ({ data, extensions }: { data: QueuePageData, extensions?: QueuePageExtensions }) {
   const { queue, isDeadLetter } = data
+  const proActions = hasProSlot('queueActions')
   return (
     <PageHeader
       parent={{ to: '/queues', label: 'Queues' }}
@@ -62,9 +64,8 @@ export function QueuePageHeader ({ data, extensions }: { data: QueuePageData, ex
       action={
         <div className="flex flex-col items-start gap-2 sm:items-end">
           <div className="flex flex-wrap items-center gap-2 sm:justify-end">
-            {hasProSlot('queueActions')
-              ? <ProSlot name="queueActions" queue={{ name: queue.name, isDeadLetter }} />
-              : <SendJobButton queue={queue.name} />}
+            <ProSlot name="queueActions" queue={{ name: queue.name, isDeadLetter }} />
+            {!proActions && <PauseQueueButton key={queue.name} name={queue.name} paused={queue.paused} ready={queue.readyCount} />}
             <Button
               variant="outline"
               size="md"
@@ -73,6 +74,7 @@ export function QueuePageHeader ({ data, extensions }: { data: QueuePageData, ex
               <LineChart className="h-4 w-4 mr-1.5" aria-hidden="true" />
               View metrics
             </Button>
+            {!proActions && <SendJobButton queue={queue.name} />}
           </div>
           {extensions?.toolbar}
         </div>

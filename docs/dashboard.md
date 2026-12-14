@@ -1,6 +1,6 @@
 # Dashboard
 
-The [`@pg-boss/dashboard`](https://www.npmjs.com/package/@pg-boss/dashboard) package is a web dashboard for monitoring queues and jobs. Users can also [send a job](#send-job), [retry or cancel it](#job-actions), and manage [schedules](#schedules) and [subscriptions](#subscriptions). The [pg-boss Pro Console](./pro/index.md) adds batch job operations and queue creation and deletion for authenticated users with assigned [roles](./pro/roles.md). The Pro Console also adds alerts and an audit log.
+The [`@pg-boss/dashboard`](https://www.npmjs.com/package/@pg-boss/dashboard) package is a web dashboard for monitoring queues and jobs. Users can also [send a job](#send-job), [retry or cancel it](#job-actions), pause a queue, and manage [schedules](#schedules) and [subscriptions](#subscriptions). The [pg-boss Pro Console](./pro/index.md) adds batch job operations and queue creation and deletion for authenticated users with assigned [roles](./pro/roles.md). The Pro Console also adds alerts and an audit log.
 
 ![A queue's waiting jobs over the last 24 hours](./images/dashboard-queue-waiting.webp){.light-only}
 ![A queue's waiting jobs over the last 24 hours](./images/dashboard-queue-waiting-dark.webp){.dark-only}
@@ -8,7 +8,7 @@ The [`@pg-boss/dashboard`](https://www.npmjs.com/package/@pg-boss/dashboard) pac
 ## Features
 
 - **Overview**: Aggregate statistics, top queues, instances and recent warnings
-- **Queues**: View all queues with cached statistics
+- **Queues**: View all queues with cached statistics, and pause or resume a queue
 - **Queue Metrics**: Chart a queue's counts over time from its recorded history
 - **Schedules**: Each schedule with its queue, expression and next occurrence, and adding and removing a schedule
 - **Subscriptions**: Each event and the queues subscribed to it, subscribing and unsubscribing a queue, and publishing an event
@@ -64,6 +64,10 @@ A job copied into a dead letter queue shows the reason it's there (taken from th
 ### Queues
 
 Every queue in the schema with its policy and cached counts (queued, deferred, ready, active, failed, total), a trend sparkline and storage mode (shared or partitioned). pg-boss's own queues, such as `__pgboss__send-it` for cron, are left out. Sort by any column but the trend, search by name, or show only the queues needing attention or the partitioned queues. Clicking a queue opens its detail page. The detail page shows the queue's counts in one card, as the overview does. The ready count and a sparkline sit above the rest of what's queued. Next, the queue's newest 10 jobs in the chosen state sit beside the queue's settings. **View all** opens the [Jobs](#jobs) page filtered to the queue and that state. The page marks a queue that other queues send failed jobs to as a dead letter queue. **View metrics** and each of the page's counts open the queue's [metrics page](#queue-metrics).
+
+On a queue's page, **Pause queue** asks for confirmation before calling [`pauseQueue()`](./api/queues.md#pausequeue-name). Running jobs finish, but workers stop picking up new ones.
+Paused queues are marked as paused and show **Resume queue**, which confirms (showing how many jobs are ready, if any) before calling [`resumeQueue()`](./api/queues.md#resumequeue-name).
+Both share the [job actions](#job-actions) version requirement and are disabled when `PGBOSS_DASHBOARD_READ_ONLY=true`.
 
 ![Queues page](./images/dashboard-queues.webp){.light-only}
 ![Queues page](./images/dashboard-queues-dark.webp){.dark-only}
@@ -241,7 +245,7 @@ Default: `/`
 
 #### `PGBOSS_DASHBOARD_READ_ONLY`
 
-`true` or `1` turns off sending jobs, retry, cancel, resume and delete on a job's page, adding and removing schedules, subscribing and unsubscribing queues, and publishing events. See [Job actions](#job-actions), [Send job](#send-job), [Schedules](#schedules) and [Subscriptions](#subscriptions).
+`true` or `1` turns off sending jobs, retry, cancel, resume and delete on a job's page, pausing and resuming queues, adding and removing schedules, subscribing and unsubscribing queues, and publishing events. See [Job actions](#job-actions), [Send job](#send-job), [Queues](#queues), [Schedules](#schedules) and [Subscriptions](#subscriptions).
 
 #### `PGBOSS_DASHBOARD_QUERY_TIMEOUT`
 
@@ -266,7 +270,7 @@ npx @pg-boss/dashboard
 
 Set both variables or neither. If only one is set, the dashboard throws an error on startup.
 
-Without a credential or `PGBOSS_DASHBOARD_READ_ONLY`, the server logs a warning when it starts, because anyone who can reach the dashboard can send and change jobs, change schedules and subscriptions, and publish events. A [mounted dashboard](#mounting-inside-an-existing-application) doesn't warn, because its host handles authentication.
+Without a credential or `PGBOSS_DASHBOARD_READ_ONLY`, the server logs a warning when it starts, because anyone who can reach the dashboard can send and change jobs, pause and resume queues, change schedules and subscriptions, and publish events. A [mounted dashboard](#mounting-inside-an-existing-application) doesn't warn, because its host handles authentication.
 
 ### Multiple schemas
 

@@ -1,6 +1,6 @@
-import { describe, it, expect, vi } from "vitest";
+import { describe, it, expect, vi, afterEach } from "vitest";
 import { render, screen, within } from "@testing-library/react";
-import { MemoryRouter } from "react-router";
+import { MemoryRouter, useRouteLoaderData } from "react-router";
 import { QueueConfig, QueueCounts, QueuePageHeader, QueueUpkeep } from "~/components/queue-page";
 import type { QueuePageData } from "~/lib/queue-page.server";
 import type { QueueResult } from "~/lib/types";
@@ -85,6 +85,10 @@ describe("QueuePageHeader", () => {
   const header = (paused: boolean, isDeadLetter: boolean) =>
     inRouter(<QueuePageHeader data={{ queue: { ...queue, paused }, isDeadLetter } as unknown as QueuePageData} />);
 
+  afterEach(() => {
+    vi.mocked(useRouteLoaderData).mockReset();
+  });
+
   it("marks a paused queue beside its name, with the dead letter badge when it is one", () => {
     header(true, true);
     const heading = screen.getByRole("heading", { name: "Queue: payments" }).parentElement!;
@@ -95,6 +99,19 @@ describe("QueuePageHeader", () => {
   it("marks nothing on a running queue", () => {
     header(false, false);
     expect(screen.queryByText("Paused")).toBeNull();
+  });
+
+  it("puts Pause queue first, View metrics next and Send job last", () => {
+    header(false, false);
+    const actions = screen.getByRole("link", { name: "Send job" }).parentElement!;
+    expect([...actions.children].map((el) => el.textContent)).toEqual(["Pause queue", "View metrics", "Send job"]);
+  });
+
+  it("leaves only View metrics in read-only mode", () => {
+    vi.mocked(useRouteLoaderData).mockReturnValue({ readOnly: true });
+    header(false, false);
+    const actions = screen.getByRole("link", { name: "View metrics" }).parentElement!;
+    expect([...actions.children].map((el) => el.textContent)).toEqual(["View metrics"]);
   });
 });
 

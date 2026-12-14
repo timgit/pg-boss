@@ -85,8 +85,8 @@ export interface SubscriptionQueueSlotProps {
 /**
  * Named regions of the dashboard's UI an overlay may render into.
  *
- * Under Pro, every button that sends, retries, creates or deletes something is
- * the overlay's, drawn into one of these.
+ * Under Pro, every button that sends, retries, pauses, creates or deletes
+ * something is the overlay's, drawn into one of these.
  */
 export interface ProSlots {
   /** In the sidebar footer, above the sidebar toggle. */
@@ -116,7 +116,8 @@ export interface ProSlots {
   topbarEnd?: ComponentType
 
   /**
-   * In a queue page's header, before this package's own buttons.
+   * In a queue page's header, before View metrics. It replaces this package's
+   * Pause queue and Send job buttons.
    *
    * For actions on the queue on screen, such as moving what waits in a dead
    * letter queue back into work. The component is told which queue, and

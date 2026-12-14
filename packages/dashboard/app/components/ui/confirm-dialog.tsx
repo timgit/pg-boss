@@ -7,14 +7,15 @@ import {
   DialogHeader,
   DialogTitle,
 } from './dialog'
-import { Button } from './button'
+import { Button, type ButtonProps } from './button'
 
 interface ConfirmDialogProps {
   title: string
   description: string
   confirmLabel: string
-  confirmVariant?: 'primary' | 'danger'
-  triggerVariant?: 'ghost' | 'outline' | 'danger'
+  confirmVariant?: ButtonProps['variant']
+  triggerVariant?: ButtonProps['variant']
+  triggerSize?: ButtonProps['size']
   trigger: React.ReactNode
   onConfirm: () => void
   disabled?: boolean
@@ -26,6 +27,7 @@ export function ConfirmDialog ({
   confirmLabel,
   confirmVariant = 'primary',
   triggerVariant = 'ghost',
+  triggerSize = 'sm',
   trigger,
   onConfirm,
   disabled,
@@ -41,7 +43,7 @@ export function ConfirmDialog ({
     <Dialog open={isOpen} onOpenChange={setIsOpen}>
       <Button
         variant={triggerVariant}
-        size="sm"
+        size={triggerSize}
         disabled={disabled}
         onClick={() => setIsOpen(true)}
         className="cursor-pointer"
@@ -58,7 +60,7 @@ export function ConfirmDialog ({
             Cancel
           </Button>
           <Button
-            variant={confirmVariant === 'danger' ? 'danger' : 'primary'}
+            variant={confirmVariant}
             size="sm"
             className="cursor-pointer"
             onClick={handleConfirm}

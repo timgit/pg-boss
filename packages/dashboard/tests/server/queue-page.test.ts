@@ -1,7 +1,8 @@
 import { describe, it, expect } from 'vitest'
-import { ctx, createTestQueue, makeContext } from './helpers'
+import { ctx, createTestQueue, getBoss, makeContext } from './helpers'
 import { isDeadLetterQueue } from '~/lib/queries.server'
-import { loader } from '~/routes/queues.$name'
+import { action, loader } from '~/routes/queues.$name'
+import { loader as metricsLoader } from '~/routes/queues.$name.metrics'
 
 async function loadQueue (name: string) {
   return loader({
@@ -9,6 +10,24 @@ async function loadQueue (name: string) {
     context: makeContext(ctx),
     request: new Request(`http://localhost/queues/${name}`),
   } as Parameters<typeof loader>[0])
+}
+
+async function loadMetrics (name: string) {
+  return metricsLoader({
+    params: { name },
+    context: makeContext(ctx),
+    request: new Request(`http://localhost/queues/${name}/metrics`),
+  })
+}
+
+async function post (name: string, intent: string) {
+  const body = new FormData()
+  body.set('intent', intent)
+  return action({
+    params: { name },
+    context: makeContext(ctx),
+    request: new Request(`http://localhost/queues/${name}`, { method: 'POST', body }),
+  } as Parameters<typeof action>[0])
 }
 
 describe('isDeadLetterQueue', () => {
@@ -29,5 +48,35 @@ describe('queue page loader', () => {
 
     expect((await loadQueue('test-dlq')).isDeadLetter).toBe(true)
     expect((await loadQueue('test-queue')).isDeadLetter).toBe(false)
+  })
+})
+
+describe('queue metrics loader', () => {
+  it('says whether the queue is paused', async () => {
+    await createTestQueue('test-queue')
+    expect((await loadMetrics('test-queue')).paused).toBe(false)
+
+    await getBoss().pauseQueue('test-queue')
+    expect((await loadMetrics('test-queue')).paused).toBe(true)
+  })
+})
+
+describe('pausing and resuming a queue', () => {
+  it('pauses the queue, and resumes it', async () => {
+    await createTestQueue('test-queue')
+
+    expect(await post('test-queue', 'pause')).toEqual({ ok: true })
+    expect((await getBoss().getQueue('test-queue'))?.paused).toBe(true)
+
+    expect(await post('test-queue', 'resume')).toEqual({ ok: true })
+    expect((await getBoss().getQueue('test-queue'))?.paused).toBe(false)
+  })
+
+  it('says why when the queue doesn\'t exist', async () => {
+    expect(await post('no-such-queue', 'pause')).toEqual({ error: 'Failed to pause the queue: Queue no-such-queue does not exist' })
+  })
+
+  it('refuses any other intent', async () => {
+    expect(await post('test-queue', 'drop')).toEqual({ error: 'Unknown action' })
   })
 })
