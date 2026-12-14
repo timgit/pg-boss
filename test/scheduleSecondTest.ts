@@ -116,9 +116,19 @@ async function pass (tk: ReturnType<typeof makeTk>, databaseTime: number, priorC
     if (!tk.cursors.has(id)) tk.cursors.set(id, priorCronOn)
   }
 
-  tk.clockSkew = databaseTime - tk.config.clock.now()
+  // The pass reads the database time as the clock plus the skew. The clock is pinned for the call,
+  // because a millisecond passing before that read would move the cursor past databaseTime.
+  const clock = tk.config.clock
+  const pinned = clock.now()
 
-  await tk.cron(priorCronOn === null ? null : new Date(priorCronOn), schedules as any)
+  tk.clockSkew = databaseTime - pinned
+  tk.config.clock = { ...clock, now: () => pinned }
+
+  try {
+    await tk.cron(priorCronOn === null ? null : new Date(priorCronOn), schedules as any)
+  } finally {
+    tk.config.clock = clock
+  }
 
   return tk.sent.slice(sentBefore).map((occurrence, i) => tk.sentSlots[sentBefore + i] ?? slotOf(occurrence))
 }

@@ -5,6 +5,7 @@ import { resolve } from 'node:path'
 import { writeFileSync, unlinkSync, existsSync } from 'node:fs'
 import { getConfig, getConnectionString, getDb, itPostgresOnly, describePglite, isCockroachDb } from './testHelper.ts'
 import { ctx } from './hooks.ts'
+import { isDistributedBackend, distributedTimeout } from './timeouts.ts'
 import * as plans from '../src/plans.ts'
 import packageJson from '../package.json' with { type: 'json' }
 
@@ -526,7 +527,10 @@ describePglite('cli', function () {
       })
     })
 
-    describe('reindex', function () {
+    // The bloat tests fill and drain a 60k-row backlog and spawn the CLI twice, about 2s on an idle
+    // machine. Under the full suite the fill alone takes 5-6s, which leaves the 10s default no room.
+    // Lifting only, per the rule in test/timeouts.ts.
+    describe('reindex', { timeout: isDistributedBackend ? distributedTimeout : 30000 }, function () {
       let schema = ''
 
       beforeEach(function () {

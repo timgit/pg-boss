@@ -1357,7 +1357,9 @@ describe('migration', function () {
       expect(sql).not.toContain('-- inlined from')
     })
 
-    itPostgresOnly('should create job_common i7/i8 via the inlined path without a BAM worker', async function () {
+    // CREATE INDEX CONCURRENTLY waits out every older transaction in the database, which in the full
+    // suite includes other files' long fills. The test takes well under a second on its own.
+    itPostgresOnly('should create job_common i7/i8 via the inlined path without a BAM worker', { timeout: 30000 }, async function () {
       const config = { ...ctx.bossConfig }
       const dbSchema = config.schema
       config.migrations = getAllForConfig(config)
