@@ -36,14 +36,25 @@ async function holdHorizon (applicationName?: string) {
 // autovacuum_disabled branch needs: garbage growing with no vacuum behind it.
 async function churn (boss: PgBoss, queue: string, { vacuum = true } = {}) {
   const count = 100
-  await boss.insert(queue, Array.from({ length: count }, () => ({ data: {} })))
 
-  const jobs = await boss.fetch(queue, { batchSize: count })
-  await boss.complete(queue, jobs.map(j => j.id))
-
-  const db = await helper.getDb()
+  // The writes all run on one connection. The flush below then reaches every counter they left. A
+  // backend that reported its table counters within the last second holds the next ones until it has been
+  // idle for 10s. That late report would land on top of the dead-tuple count ANALYZE sets, and read
+  // as garbage growing or falling between two passes. Postgres 15 added pg_stat_force_next_flush(),
+  // and the report happens before the statement returns. Older servers skip it.
+  const db = await helper.getDb({ max: 1 })
 
   try {
+    await boss.insert(queue, Array.from({ length: count }, () => ({ data: {} })), { db })
+
+    const jobs = await boss.fetch(queue, { batchSize: count, db })
+    await boss.complete(queue, jobs.map(j => j.id), null, { db })
+
+    await db.executeSql(`
+      DO $$ BEGIN
+        IF current_setting('server_version_num')::int >= 150000 THEN PERFORM pg_stat_force_next_flush(); END IF;
+      END $$
+    `)
     await db.executeSql(`${vacuum ? 'VACUUM (ANALYZE)' : 'ANALYZE'} ${ctx.schema}.${plans.COMMON_JOB_TABLE}`)
   } finally {
     await db.close()
