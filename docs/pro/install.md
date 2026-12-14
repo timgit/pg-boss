@@ -482,7 +482,7 @@ failed, with the fix for each failure:
 The doctor exits with status 1 when a check fails. It writes to the database only to make an account a global admin, as [global admin recovery](./accounts.md#global-admin-recovery) describes.
 
 ```
-pg-boss Pro 1.0.0
+pg-boss Pro 1.0.1
 License: ****-a1b2c3, from the user npm config
 
 ✓ Secret key: PGBOSS_PRO_SECRET_KEY is set.
@@ -490,5 +490,5 @@ License: ****-a1b2c3, from the user npm config
 ✓ Pro's tables: At version 1, which this Pro uses.
 ✓ Global admin: A global admin can sign in with a password.
 ✓ Stored secrets: They were saved with this PGBOSS_PRO_SECRET_KEY.
-✓ Schema Production: Connected to db.internal:5432/orders. pg-boss schema pgboss is at version 48, which this release makes changes on. The last alert pass finished 40 seconds ago.
+✓ Schema Production: Connected to db.internal:5432/orders. pg-boss schema pgboss is at version 49, which this release makes changes on. The last alert pass finished 40 seconds ago.
 ```

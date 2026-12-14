@@ -10,9 +10,10 @@ A Pro release follows each pg-boss release with a new schema version. Upgrade th
 
 ```bash
 node -p "require('./node_modules/@pg-boss/pro/package.json').pgBoss.schema"
-# { min: 44, max: 48 }
+# { min: 44, max: 49 }
 ```
 
 | Pro | pg-boss | Schemas read | Changes on |
 | - | - | - | - |
-| 1.0.x | 12.41.x | 44 to 48 | 48 |
+| 1.0.1 | 12.42.x | 44 to 49 | 49 |
+| 1.0.0 | 12.41.x | 44 to 48 | 48 |
