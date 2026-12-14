@@ -2,6 +2,9 @@
 
 ## 1.0.1
 
+December 14, 2026
+{.release-date}
+
 Built with pg-boss 12.42 and dashboard 2.0.
 
 - Pro makes changes on pg-boss schema version 49, the schema of pg-boss 12.42, and reads 44 to 49. See [pg-boss versions](./versions.md).
@@ -9,6 +12,9 @@ Built with pg-boss 12.42 and dashboard 2.0.
 - `pg-boss-pro doctor` reads the license key as npm does. The first npm config that sets the registry's token decides, and the doctor names the environment variables that token reads when they are unset.
 
 ## 1.0.0
+
+December 9, 2026
+{.release-date}
 
 The first release of pg-boss Pro, on pg-boss 12.41 and dashboard 2.0.
 
