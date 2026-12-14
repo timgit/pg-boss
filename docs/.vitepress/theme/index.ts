@@ -18,12 +18,10 @@ const isPro = (path: string) => path === '/pro' || path.startsWith('/pro/')
 
 export default {
   extends: DefaultTheme,
-  // On the Pro pages, the site title reads "pg-boss Pro", and each page ends with links to the
-  // license, the refund policy and the privacy policy. The nav bar leads back to the pg-boss docs.
+  // Each Pro page ends with links to the license, the refund policy and the privacy policy.
   Layout () {
     const route = useRoute()
     return h(DefaultTheme.Layout, null, {
-      'nav-bar-title-after': () => isPro(route.path) ? h('span', { class: 'pro-site-title' }, 'Pro') : null,
       'doc-after': () => isPro(route.path)
         ? h('footer', { class: 'pro-footer' }, PRO_FOOTER_LINKS.map(([text, href]) => h('a', { href }, text)))
         : null,
