@@ -1306,6 +1306,19 @@ describe('bam', function () {
       } finally {
         await holder.query('ROLLBACK')
         await holder.end()
+
+        // Without the snapshot the abandoned build runs to its end. The teardown's DROP SCHEMA fails
+        // with "tuple concurrently updated" when it lands on the build's catalog updates.
+        const db = await helper.getDb()
+        try {
+          for (let i = 0; i < 100; i++) {
+            const { rows } = await db.executeSql("SELECT 1 FROM pg_stat_activity WHERE pid <> pg_backend_pid() AND state = 'active' AND query LIKE '%abandon_idx%'")
+            if (rows.length === 0) break
+            await delay(100)
+          }
+        } finally {
+          await db.close()
+        }
       }
     }, 30000)
 
