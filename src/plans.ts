@@ -4967,7 +4967,8 @@ export function updateJob (schema: string, table: string, name: string, by: 'id'
           group_id = CASE WHEN (o.data -> 'groupId') IS NOT NULL THEN o.data->>'groupId' ELSE job.group_id END,
           group_tier = CASE WHEN (o.data -> 'groupTier') IS NOT NULL THEN o.data->>'groupTier' ELSE job.group_tier END
       FROM o
-      WHERE job.id IN (SELECT id FROM target)
+      WHERE job.name = '${name}'
+        AND job.id IN (SELECT id FROM target)
         AND job.state < '${JOB_STATES.active}'
       RETURNING job.id, job.start_after
     )${tail}
