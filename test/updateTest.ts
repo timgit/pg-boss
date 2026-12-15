@@ -2,6 +2,7 @@ import { expect } from 'vitest'
 import * as helper from './testHelper.ts'
 import { assertTruthy } from './testHelper.ts'
 import { ctx } from './hooks.ts'
+import { policies } from '../src/index.ts'
 import { delay } from '../src/tools.ts'
 
 const MISSING_UUID = '00000000-0000-0000-0000-000000000000'
@@ -45,6 +46,23 @@ describe('update', function () {
     const job = await ctx.boss.getJobById(ctx.schema, id)
     assertTruthy(job)
     expect(job.data).toEqual({ v: 2 })
+  })
+
+  it.each(Object.values(policies))('should leave a job with the same id in another queue unchanged (%s)', async function (policy) {
+    ctx.boss = await helper.start({ ...ctx.bossConfig, noDefault: true })
+    const other = ctx.schema + '-other'
+    await ctx.boss.createQueue(ctx.schema, { policy })
+    await ctx.boss.createQueue(other, { policy })
+
+    const id = await ctx.boss.send(ctx.schema, { v: 1 }, { singletonKey: 'k' })
+    assertTruthy(id)
+    // IDs are unique within a queue. Reusing this ID exposes an UPDATE
+    // that matches the other queue even though only the first job has key 'k'.
+    expect(await ctx.boss.send(other, { v: 1 }, { id, singletonKey: 'other' })).toBe(id)
+
+    const result = await ctx.boss.update(ctx.schema, { v: 2 }, { singletonKey: 'k' })
+    expect(result).toEqual({ jobs: [id], updated: 1 })
+    expect((await ctx.boss.getJobById(other, id))?.data).toEqual({ v: 1 })
   })
 
   it('should update scheduling options by id', async function () {
