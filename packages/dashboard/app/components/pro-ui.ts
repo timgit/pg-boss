@@ -31,8 +31,11 @@ export { CopyButton, FailurePanel, PayloadCard, StateBadge, TimelineCard } from 
 export { type OverviewExtensions, OverviewHeader, OverviewSections } from '~/components/overview'
 export { type Parent, ParentLink } from '~/components/parent-link'
 export { PausedBadge } from '~/components/paused-badge'
+export { type PauseTarget, QueueActionsMenu, ResumeQueueButton, usePauseQueue } from '~/components/pause-queue'
 export { PublishForm } from '~/components/publish-form'
+export { BacklogChart, metricsPath, ViewMetricsLink } from '~/components/queue-backlog'
 export { QueueList, type QueueListExtensions } from '~/components/queue-list'
+export { QueueMetricsPage, type QueueMetricsExtensions } from '~/components/queue-metrics-page'
 export { QueueConfig, QueueCounts, QueueJobs, QueuePageHeader, QueueUpkeep } from '~/components/queue-page'
 export { resolveSchemaHref, SchemaLink } from '~/components/schema-link'
 export { CountsCard, strong } from '~/components/stats-cards'
@@ -56,6 +59,7 @@ export {
   DropdownMenuContent,
   DropdownMenuItem,
   DropdownMenuLabel,
+  DropdownMenuLinkItem,
   DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from '~/components/ui/dropdown-menu'

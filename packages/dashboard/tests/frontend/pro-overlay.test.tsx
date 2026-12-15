@@ -175,7 +175,7 @@ describe('pro overlay', () => {
       mockOverlay({ nav: [], slots: { queueActions: DemoQueueActions } })
 
       const { ProSlot } = await import('~/components/pro-slot')
-      render(<ProSlot name="queueActions" queue={{ name: 'email-dlq', isDeadLetter: true }} />)
+      render(<ProSlot name="queueActions" queue={{ name: 'email-dlq', isDeadLetter: true, paused: false, readyCount: 0 }} />)
 
       expect(screen.getByTestId('pro-queue-actions')).toHaveTextContent('email-dlq (dead letter)')
     })
@@ -184,20 +184,35 @@ describe('pro overlay', () => {
       mockOverlay({ nav: [], slots: { topbarEnd: DemoAccount } })
 
       const { ProSlot } = await import('~/components/pro-slot')
-      const { container } = render(<ProSlot name="queueActions" queue={{ name: 'email', isDeadLetter: false }} />)
+      const { container } = render(<ProSlot name="queueActions" queue={{ name: 'email', isDeadLetter: false, paused: false, readyCount: 0 }} />)
 
       expect(container).toBeEmptyDOMElement()
     })
 
-    it('puts the queue actions slot before View metrics, in place of Pause queue and Send job', async () => {
+    it('puts the queue actions slot in place of the Actions menu and Send job', async () => {
       mockOverlay({ nav: [], slots: { queueActions: DemoQueueActions } })
 
       const { QueuePageHeader } = await import('~/components/queue-page')
-      const data = { queue: { name: 'email-dlq', paused: false }, isDeadLetter: true } as unknown as QueuePageData
+      const data = { queue: { name: 'email-dlq', paused: false, readyCount: 0 }, isDeadLetter: true } as unknown as QueuePageData
       render(<MemoryRouter><QueuePageHeader data={data} /></MemoryRouter>)
 
-      const actions = screen.getByRole('link', { name: 'View metrics' }).parentElement!
-      expect([...actions.children].map((el) => el.textContent)).toEqual(['email-dlq (dead letter)', 'View metrics'])
+      const actions = screen.getByTestId('pro-queue-actions').parentElement!
+      expect([...actions.children].map((el) => el.textContent)).toEqual(['email-dlq (dead letter)'])
+      expect(screen.queryByRole('button', { name: 'Actions' })).toBeNull()
+    })
+
+    it("puts the overlay's Resume queue in the paused strip, and no button of the dashboard's", async () => {
+      mockOverlay({ nav: [], slots: { queueActions: DemoQueueActions } })
+
+      const { QueuePageHeader } = await import('~/components/queue-page')
+      const data = { queue: { name: 'email', paused: true, readyCount: 4 }, isDeadLetter: false } as unknown as QueuePageData
+      const { unmount } = render(<MemoryRouter><QueuePageHeader data={data} /></MemoryRouter>)
+      expect(screen.getByText(/Workers take no jobs from email/)).toBeInTheDocument()
+      expect(screen.queryByRole('button', { name: 'Resume queue' })).toBeNull()
+      unmount()
+
+      render(<MemoryRouter><QueuePageHeader data={data} extensions={{ resume: <button type="button">Pro resume</button> }} /></MemoryRouter>)
+      expect(screen.getByRole('button', { name: 'Pro resume' })).toBeInTheDocument()
     })
 
     // Under Pro every write control arrives through a slot, in place of the dashboard's own.

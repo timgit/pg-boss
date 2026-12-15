@@ -7,7 +7,8 @@ export function PausedBadge ({ paused }: { paused: boolean | undefined }) {
   return (
     <span title="Workers fetch no jobs from this queue until it resumes. Sends still add jobs." className="inline-flex">
       <Badge variant="warning" size="sm">
-        <Pause className="h-3 w-3" aria-hidden="true" />
+        {/* Solid bars: the outlined icon blurs into a box at this size. */}
+        <Pause className="h-3 w-3" fill="currentColor" strokeWidth={0} aria-hidden="true" />
         Paused
       </Badge>
     </span>

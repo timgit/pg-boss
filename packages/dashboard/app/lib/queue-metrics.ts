@@ -24,3 +24,20 @@ export function waitingBreakdown (points: QueueStatsPoint[]): WaitingBreakdown {
   }
   return out
 }
+
+/** The span of the queue page's backlog chart, in seconds. */
+export const PREVIEW_SECONDS = 3600
+
+/** The metrics page's ranges. `custom` switches its controls to explicit from and to inputs. */
+export const METRICS_RANGES = [
+  { value: '1h', label: 'Last 1 hour', seconds: 3600 },
+  { value: '6h', label: 'Last 6 hours', seconds: 6 * 3600 },
+  { value: '24h', label: 'Last 24 hours', seconds: 24 * 3600 },
+  { value: '7d', label: 'Last 7 days', seconds: 7 * 86400 },
+  { value: '30d', label: 'Last 30 days', seconds: 30 * 86400 },
+  { value: 'custom', label: 'Custom range', seconds: 0 },
+] as const
+
+export type MetricsRange = (typeof METRICS_RANGES)[number]['value']
+
+export const DEFAULT_METRICS_RANGE: MetricsRange = '24h'

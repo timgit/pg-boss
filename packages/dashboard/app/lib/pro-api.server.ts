@@ -10,6 +10,7 @@ export { publishedJobsHref, publishFailure } from '~/lib/publish.server'
 export {
   getInstanceRegistry,
   getJobById,
+  getQueue,
   getLatencyWindows,
   getPausedQueues,
   getQueueNames,
@@ -24,4 +25,5 @@ export {
   resolveAggregate,
 } from '~/lib/queries.server'
 export { loadQueueList, QUEUE_PAGE_SIZE } from '~/lib/queue-list.server'
-export { loadQueuePage } from '~/lib/queue-page.server'
+export { loadQueueMetrics, type QueueMetricsData } from '~/lib/queue-metrics.server'
+export { loadBacklog, loadQueuePage } from '~/lib/queue-page.server'

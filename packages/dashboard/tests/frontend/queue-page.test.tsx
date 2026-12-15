@@ -1,5 +1,6 @@
 import { describe, it, expect, vi, afterEach } from "vitest";
 import { render, screen, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { MemoryRouter, useRouteLoaderData } from "react-router";
 import { QueueConfig, QueueCounts, QueuePageHeader, QueueUpkeep } from "~/components/queue-page";
 import type { QueuePageData } from "~/lib/queue-page.server";
@@ -52,6 +53,13 @@ describe("QueueCounts", () => {
     expect(screen.getByText("stored in this queue")).toBeInTheDocument();
   });
 
+  it("opens each count's chart on the metrics page", () => {
+    inRouter(<QueueCounts queue={queue} />);
+
+    expect(screen.getByRole("link", { name: /^Ready/ })).toHaveAttribute("href", "/queues/payments/metrics#waiting");
+    expect(screen.getByRole("link", { name: /^Total Jobs/ })).toHaveAttribute("href", "/queues/payments/metrics?total=1#active");
+  });
+
   it("says nothing of the warning size while the queue is under it", () => {
     inRouter(<QueueCounts queue={{ ...queue, queuedCount: 3, deferredCount: 0, blockedCount: 0, readyCount: 3 }} />);
 
@@ -101,17 +109,41 @@ describe("QueuePageHeader", () => {
     expect(screen.queryByText("Paused")).toBeNull();
   });
 
-  it("puts Pause queue first, View metrics next and Send job last", () => {
+  it("offers an Actions menu, then Send job", () => {
     header(false, false);
     const actions = screen.getByRole("link", { name: "Send job" }).parentElement!;
-    expect([...actions.children].map((el) => el.textContent)).toEqual(["Pause queue", "View metrics", "Send job"]);
+    expect([...actions.children].map((el) => el.textContent)).toEqual(["Actions", "Send job"]);
   });
 
-  it("leaves only View metrics in read-only mode", () => {
-    vi.mocked(useRouteLoaderData).mockReturnValue({ readOnly: true });
+  it("puts Pause queue in the Actions menu of a running queue", async () => {
+    const user = userEvent.setup();
     header(false, false);
-    const actions = screen.getByRole("link", { name: "View metrics" }).parentElement!;
-    expect([...actions.children].map((el) => el.textContent)).toEqual(["View metrics"]);
+    await user.click(screen.getByRole("button", { name: "Actions" }));
+    expect(await screen.findByRole("menuitem", { name: "Pause queue" })).toBeInTheDocument();
+  });
+
+  it("offers Resume queue in the Actions menu and in a strip under the header of a paused queue", async () => {
+    const user = userEvent.setup();
+    header(true, false);
+    expect(screen.getByText(/Workers take no jobs from payments until it resumes\./)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Resume queue" })).toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: "Actions" }));
+    expect(await screen.findByRole("menuitem", { name: "Resume queue" })).toBeInTheDocument();
+  });
+
+  it("shows no strip on a running queue", () => {
+    header(false, false);
+    expect(screen.queryByText(/Workers take no jobs/)).toBeNull();
+  });
+
+  it("leaves out every action in read-only mode, and keeps the strip without its button", () => {
+    vi.mocked(useRouteLoaderData).mockReturnValue({ readOnly: true });
+    header(true, false);
+    expect(screen.queryByRole("button", { name: "Actions" })).toBeNull();
+    expect(screen.queryByRole("link", { name: "Send job" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Resume queue" })).toBeNull();
+    expect(screen.getByText(/Workers take no jobs/)).toBeInTheDocument();
   });
 });
 

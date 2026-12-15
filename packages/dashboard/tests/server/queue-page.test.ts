@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest'
-import { ctx, createTestQueue, getBoss, makeContext } from './helpers'
+import { ctx, createTestQueue, getBoss, insertQueueStatsHistory, makeContext } from './helpers'
 import { isDeadLetterQueue } from '~/lib/queries.server'
 import { action, loader } from '~/routes/queues.$name'
 import { loader as metricsLoader } from '~/routes/queues.$name.metrics'
@@ -48,6 +48,24 @@ describe('queue page loader', () => {
 
     expect((await loadQueue('test-dlq')).isDeadLetter).toBe(true)
     expect((await loadQueue('test-queue')).isDeadLetter).toBe(false)
+  })
+})
+
+describe('queue page loader, backlog', () => {
+  // The backlog chart's hour, and nothing from before it.
+  it('reads the last hour of the queue\'s stats', async () => {
+    await createTestQueue('test-queue')
+    const ago = (minutes: number) => new Date(Date.now() - minutes * 60_000)
+    await insertQueueStatsHistory(ctx.schema, 'test-queue', [
+      { capturedOn: ago(90), readyCount: 1 },
+      { capturedOn: ago(30), readyCount: 4 },
+      { capturedOn: ago(5), readyCount: 9 },
+    ])
+
+    const { backlog } = await loadQueue('test-queue')
+
+    expect(backlog.history.map((p) => p.readyCount)).toEqual([4, 9])
+    expect(backlog.until).toBeGreaterThanOrEqual(Math.floor(Date.now() / 1000) - 5)
   })
 })
 

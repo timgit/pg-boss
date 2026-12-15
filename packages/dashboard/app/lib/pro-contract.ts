@@ -38,6 +38,10 @@ export interface QueueSlotProps {
     name: string
     /** At least one queue names this one as its `deadLetter`. */
     isDeadLetter: boolean
+    /** `pauseQueue()` holds the queue. */
+    paused: boolean
+    /** The queue's ready jobs, from its cached counts. */
+    readyCount: number
   }
 }
 
@@ -116,13 +120,14 @@ export interface ProSlots {
   topbarEnd?: ComponentType
 
   /**
-   * In a queue page's header, before View metrics. It replaces this package's
-   * Pause queue and Send job buttons.
+   * In a queue page's header, in place of this package's Actions menu and
+   * Send job.
    *
-   * For actions on the queue on screen, such as moving what waits in a dead
-   * letter queue back into work. The component is told which queue, and
-   * whether it is a dead letter queue, so it can offer only what applies
-   * without a request of its own.
+   * For actions on the queue on screen, such as pausing it or moving what
+   * waits in a dead letter queue back into work. The component is told which
+   * queue, whether it is a dead letter queue and whether it is paused, so it
+   * can offer only what applies without a request of its own.
+   * `QueueActionsMenu` and `usePauseQueue` build the menu and its Pause item.
    */
   queueActions?: ComponentType<QueueSlotProps>
 

@@ -27,7 +27,7 @@ const DropdownMenuSubTrigger = forwardRef<
   <Menu.SubmenuTrigger
     ref={ref}
     className={cn(
-      'flex cursor-default select-none items-center rounded-sm px-2 py-1.5 text-sm outline-none',
+      'flex cursor-pointer select-none items-center rounded-sm px-2 py-1.5 text-sm outline-none',
       'focus:bg-[var(--surface-hover)]',
       'data-open:bg-[var(--surface-hover)]',
       inset && 'pl-8',
@@ -100,7 +100,7 @@ const DropdownMenuItem = forwardRef<
   <Menu.Item
     ref={ref}
     className={cn(
-      'relative flex cursor-default select-none items-center rounded-sm px-2 py-1.5 text-sm outline-none transition-colors',
+      'relative flex cursor-pointer select-none items-center rounded-sm px-2 py-1.5 text-sm outline-none transition-colors',
       'data-highlighted:bg-[var(--surface-hover)] data-highlighted:text-[var(--text-primary)]',
       'data-disabled:pointer-events-none data-disabled:opacity-50',
       inset && 'pl-8',
@@ -111,6 +111,23 @@ const DropdownMenuItem = forwardRef<
 ))
 DropdownMenuItem.displayName = 'DropdownMenuItem'
 
+/** A menu item that is a link. Pass the link as `render`, such as a `SchemaLink`. */
+const DropdownMenuLinkItem = forwardRef<
+  ElementRef<typeof Menu.LinkItem>,
+  ComponentPropsWithoutRef<typeof Menu.LinkItem>
+>(({ className, ...props }, ref) => (
+  <Menu.LinkItem
+    ref={ref}
+    className={cn(
+      'relative flex cursor-pointer select-none items-center rounded-sm px-2 py-1.5 text-sm text-[var(--text-primary)] no-underline outline-none transition-colors',
+      'data-highlighted:bg-[var(--surface-hover)]',
+      className
+    )}
+    {...props}
+  />
+))
+DropdownMenuLinkItem.displayName = 'DropdownMenuLinkItem'
+
 const DropdownMenuCheckboxItem = forwardRef<
   ElementRef<typeof Menu.CheckboxItem>,
   ComponentPropsWithoutRef<typeof Menu.CheckboxItem>
@@ -118,7 +135,7 @@ const DropdownMenuCheckboxItem = forwardRef<
   <Menu.CheckboxItem
     ref={ref}
     className={cn(
-      'relative flex cursor-default select-none items-center rounded-sm py-1.5 pl-8 pr-2 text-sm outline-none transition-colors',
+      'relative flex cursor-pointer select-none items-center rounded-sm py-1.5 pl-8 pr-2 text-sm outline-none transition-colors',
       'data-highlighted:bg-[var(--surface-hover)] data-highlighted:text-[var(--text-primary)]',
       'data-disabled:pointer-events-none data-disabled:opacity-50',
       className
@@ -141,7 +158,7 @@ const DropdownMenuRadioItem = forwardRef<
   <Menu.RadioItem
     ref={ref}
     className={cn(
-      'relative flex cursor-default select-none items-center rounded-sm py-1.5 pl-8 pr-2 text-sm outline-none transition-colors',
+      'relative flex cursor-pointer select-none items-center rounded-sm py-1.5 pl-8 pr-2 text-sm outline-none transition-colors',
       'data-highlighted:bg-[var(--surface-hover)] data-highlighted:text-[var(--text-primary)]',
       'data-disabled:pointer-events-none data-disabled:opacity-50',
       className
@@ -204,6 +221,7 @@ export {
   DropdownMenuTrigger,
   DropdownMenuContent,
   DropdownMenuItem,
+  DropdownMenuLinkItem,
   DropdownMenuCheckboxItem,
   DropdownMenuRadioItem,
   DropdownMenuLabel,
