@@ -118,7 +118,8 @@ export function QueueMetricsPage ({ data, extensions = {} }: { data: QueueMetric
   const requested = searchParams.get('chart')
   const tab = tabs.some((t) => t.key === requested) ? requested! : BACKLOG_TAB
 
-  const setParam = (updates: Record<string, string | null>) => {
+  // `replace` for a change the page makes itself, so Back still leaves the page.
+  const setParam = (updates: Record<string, string | null>, replace = false) => {
     const params = new URLSearchParams(searchParams)
     // Left in old links by the series chips this page used to have.
     params.delete('series')
@@ -126,7 +127,7 @@ export function QueueMetricsPage ({ data, extensions = {} }: { data: QueueMetric
       if (value === null) params.delete(key)
       else params.set(key, value)
     }
-    setSearchParams(params, { preventScrollReset: true })
+    setSearchParams(params, { preventScrollReset: true, replace })
   }
 
   useEffect(() => setMounted(true), [])
@@ -136,7 +137,7 @@ export function QueueMetricsPage ({ data, extensions = {} }: { data: QueueMetric
   const currentW = Number(searchParams.get('w')) || DEFAULT_WIDTH
   useEffect(() => {
     if (Math.abs(chartWidth - currentW) <= 8) return
-    const timer = setTimeout(() => setParam({ w: String(chartWidth) }), 250)
+    const timer = setTimeout(() => setParam({ w: String(chartWidth) }, true), 250)
     return () => clearTimeout(timer)
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [chartWidth, currentW])

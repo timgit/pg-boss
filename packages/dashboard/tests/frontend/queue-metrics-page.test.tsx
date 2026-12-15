@@ -1,6 +1,6 @@
 import { useEffect } from "react";
 import { describe, it, expect, vi } from "vitest";
-import { render, screen } from "@testing-library/react";
+import { render, screen, waitFor } from "@testing-library/react";
 import { MemoryRouter, useSearchParams } from "react-router";
 import { QueueMetricsPage } from "~/components/queue-metrics-page";
 import type { QueueMetricsData } from "~/lib/queue-metrics.server";
@@ -86,5 +86,16 @@ describe("QueueMetricsPage", () => {
     at("/queues/payments/metrics", <QueueMetricsPage data={data} />);
 
     expect(screen.getByText("Show total stored").closest("#active")).not.toBeNull();
+  });
+
+  it("records the chart width in place of the current entry, so Back leaves the page", async () => {
+    const setSearchParams = vi.fn();
+    vi.mocked(useSearchParams).mockReturnValue([new URLSearchParams(), setSearchParams]);
+    render(<MemoryRouter><QueueMetricsPage data={data} /></MemoryRouter>);
+
+    await waitFor(() => expect(setSearchParams).toHaveBeenCalled());
+    const [params, options] = setSearchParams.mock.calls[0];
+    expect(params.get("w")).toBe("600");
+    expect(options).toMatchObject({ replace: true });
   });
 });
