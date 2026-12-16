@@ -26,6 +26,16 @@ const SYNC_KEY = 'queue-metrics'
 const DEFAULT_WIDTH = 800
 const CHART_HEIGHT = 280
 
+/**
+ * The series `?focus` can name: its chart, its index there, and its legend label. The queue page's
+ * counts set it. The count clicked then stands out in front of its chart's other series.
+ */
+const FOCUS: Record<string, { chart: 'waiting' | 'active', index: number, label: string }> = {
+  ready: { chart: 'waiting', index: 0, label: 'Ready' },
+  active: { chart: 'active', index: 0, label: 'Active' },
+  failed: { chart: 'active', index: 1, label: 'Failed' },
+}
+
 /** The tab that holds this page's own two charts, when an overlay adds tabs beside it. */
 const BACKLOG_TAB = 'backlog'
 
@@ -116,6 +126,12 @@ export function QueueMetricsPage ({ data, extensions = {} }: { data: QueueMetric
   const tabs = extensions.tabs ?? []
   const requested = searchParams.get('chart')
   const tab = tabs.some((t) => t.key === requested) ? requested! : BACKLOG_TAB
+  const focusParam = searchParams.get('focus')
+  // A click in a chart brings its faded series back. Kept in state, where it reloads nothing, unlike the URL.
+  const [dismissed, setDismissed] = useState<string | null>(null)
+  const focus = focusParam != null && focusParam !== dismissed ? FOCUS[focusParam] ?? null : null
+  const clearFocus = () => setDismissed(focusParam)
+  const focusIn = (chart: 'waiting' | 'active') => (focus?.chart === chart ? focus : null)
 
   // `replace` for a change the page makes itself, so Back still leaves the page.
   const setParam = (updates: Record<string, string | null>, replace = false) => {
@@ -142,7 +158,7 @@ export function QueueMetricsPage ({ data, extensions = {} }: { data: QueueMetric
   }, [chartWidth, currentW])
 
   // Bottom to top: Ready, Blocked, Deferred. Each series' own counts; the chart does the stacking.
-  const { data: waitingData, series: waitingSeries, legend: waitingLegend } = useWaitingChart(history, colors)
+  const { data: waitingData, series: waitingSeries, legend: waitingLegend } = useWaitingChart(history, colors, focusIn('waiting')?.label)
   const x = useMemo(() => history.map((p) => p.capturedOn), [history])
 
   const workData = useMemo<AlignedData>(
@@ -279,7 +295,7 @@ export function QueueMetricsPage ({ data, extensions = {} }: { data: QueueMetric
               description="Every job not started yet, by why it is waiting. Together they are Queued."
               legend={waitingLegend}
             >
-              <div ref={chartWrapRef} className="w-full">
+              <div ref={chartWrapRef} className="w-full" onClick={clearFocus}>
                 {canRenderChart ? (
                   <UplotChart
                     data={waitingData}
@@ -292,6 +308,7 @@ export function QueueMetricsPage ({ data, extensions = {} }: { data: QueueMetric
                     syncKey={SYNC_KEY}
                     xRange={span ?? undefined}
                     onPlotBox={onPlot.waiting}
+                    focus={focusIn('waiting')?.index}
                   />
                 ) : (
                   <ChartPlaceholder>{placeholder}</ChartPlaceholder>
@@ -320,24 +337,28 @@ export function QueueMetricsPage ({ data, extensions = {} }: { data: QueueMetric
                     { label: 'Failed', cssVar: COLOR_VARS.failed, value: latest?.failedCount ?? null },
                     ...(showTotal ? [{ label: 'Total stored', cssVar: COLOR_VARS.total, value: latest?.totalCount ?? null }] : []),
                   ]}
+                  focus={focusIn('active')?.label}
                 />
               }
             >
-              {canRenderChart ? (
-                <UplotChart
-                  data={workData}
-                  series={workSeries}
-                  width={chartWidth}
-                  height={CHART_HEIGHT}
-                  theme={theme}
-                  zeroBased
-                  syncKey={SYNC_KEY}
-                  xRange={span ?? undefined}
-                  onPlotBox={onPlot.active}
-                />
-              ) : (
-                <ChartPlaceholder>{placeholder}</ChartPlaceholder>
-              )}
+              <div onClick={clearFocus}>
+                {canRenderChart ? (
+                  <UplotChart
+                    data={workData}
+                    series={workSeries}
+                    width={chartWidth}
+                    height={CHART_HEIGHT}
+                    theme={theme}
+                    zeroBased
+                    syncKey={SYNC_KEY}
+                    xRange={span ?? undefined}
+                    onPlotBox={onPlot.active}
+                    focus={focusIn('active')?.index}
+                  />
+                ) : (
+                  <ChartPlaceholder>{placeholder}</ChartPlaceholder>
+                )}
+              </div>
               {footer('active')}
             </ChartCard>
 

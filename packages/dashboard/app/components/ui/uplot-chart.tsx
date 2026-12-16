@@ -61,6 +61,8 @@ interface UplotChartProps {
    * over the stack as lines; the legend still reads each series' own value.
    */
   stacked?: boolean | number
+  /** The index in `series` of the one to draw in front, the others faded; none when left out. */
+  focus?: number | null
 }
 
 // Thin React wrapper around uPlot. The instance is created in an effect (uPlot touches the DOM, so
@@ -85,6 +87,7 @@ export function UplotChart ({
   onPlotBox,
   legend = true,
   stacked = false,
+  focus = null,
 }: UplotChartProps) {
   const elRef = useRef<HTMLDivElement>(null)
   const plotRef = useRef<uPlot | null>(null)
@@ -92,6 +95,8 @@ export function UplotChart ({
   const xRangeRef = useRef(xRange)
   xRangeRef.current = xRange
   const fixedX = xRange != null
+  const focusRef = useRef(focus)
+  focusRef.current = focus
   const onPlotBoxRef = useRef(onPlotBox)
   onPlotBoxRef.current = onPlotBox
   // Stacked, the plot draws running sums; the legend reads the caller's own values from here.
@@ -206,6 +211,7 @@ export function UplotChart ({
 
     const plot = new uPlot(opts, plotted, elRef.current)
     plotRef.current = plot
+    if (focusRef.current != null) plot.setSeries(focusRef.current + 1, { focus: true })
     return () => {
       plot.destroy()
       plotRef.current = null
@@ -218,6 +224,11 @@ export function UplotChart ({
   useEffect(() => {
     plotRef.current?.setData(plotted)
   }, [plotted])
+
+  // uPlot counts its x values as series 0; null brings every series back.
+  useEffect(() => {
+    plotRef.current?.setSeries(focus == null ? null : focus + 1, { focus: true })
+  }, [focus])
 
   // Update size in place (container resize) without rebuilding.
   useEffect(() => {

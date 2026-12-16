@@ -106,14 +106,13 @@ function QueueActions ({ queue }: { queue: QueueResult }) {
 
 /**
  * Ready, active, failed and total in one card, as on the overview. Each count opens the chart that
- * holds it on the metrics page, unless `linked` is false. An overlay that knows the queue's workers
- * gives Active its own lines.
+ * holds it on the metrics page, drawn in front of the chart's other series, unless `linked` is false.
+ * An overlay that knows the queue's workers gives Active its own lines.
  */
 export function QueueCounts ({ queue, activeLines = ['processing now'], linked = true }: { queue: QueueResult, activeLines?: ReactNode[], linked?: boolean }) {
   // ready_history is stored newest-first; reverse to chronological (oldest → newest) for the chart.
   const readyTrend = queue.readyHistory ? [...queue.readyHistory].reverse() : []
-  const waitingHref = linked ? `${metricsPath(queue.name)}#waiting` : undefined
-  const activeHref = linked ? `${metricsPath(queue.name)}#active` : undefined
+  const metricsHref = (focus: string, chart: string) => (linked ? `${metricsPath(queue.name)}?focus=${focus}#${chart}` : undefined)
   const warningSize = queue.warningQueueSize ?? 0
   const overWarning = warningSize > 0 && queue.queuedCount > warningSize
   // Total counts the completed and cancelled jobs still kept as well as the live ones.
@@ -128,7 +127,7 @@ export function QueueCounts ({ queue, activeLines = ['processing now'], linked =
           label: 'Ready',
           value: queue.readyCount,
           primary: true,
-          to: waitingHref,
+          to: metricsHref('ready', 'waiting'),
           aside: readyTrend.length > 0 && (
             <Sparkline
               data={readyTrend}
@@ -146,8 +145,8 @@ export function QueueCounts ({ queue, activeLines = ['processing now'], linked =
             <>{queue.deferredCount > 0 ? <><Count value={queue.deferredCount} /> deferred for later</> : 'none deferred'}{queue.blockedCount > 0 && <> · <Count value={queue.blockedCount} /> blocked</>}</>,
           ],
         },
-        { key: 'active', label: 'Active', value: queue.activeCount, primary: true, to: activeHref, lines: activeLines },
-        { key: 'failed', label: 'Failed', value: queue.failedCount, to: activeHref, lines: ['recent failures'] },
+        { key: 'active', label: 'Active', value: queue.activeCount, primary: true, to: metricsHref('active', 'active'), lines: activeLines },
+        { key: 'failed', label: 'Failed', value: queue.failedCount, to: metricsHref('failed', 'active'), lines: ['recent failures'] },
         {
           key: 'total',
           label: 'Total Jobs',

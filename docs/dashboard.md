@@ -82,7 +82,7 @@ One queue's counts over time. Two charts plot what pg-boss records in `queue_sta
 - **Waiting**: every job not started yet, stacked by why it waits (ready, blocked by a flow parent, or deferred). Together they are the queue's queued count. The dashboard works out Blocked as queued less ready and deferred, from the counts pg-boss records.
 - **Active and failed**: jobs being worked, and failures still stored. **Show total stored** adds every job the queue holds.
 
-Choose whether each point is the highest, lowest or average of the samples in its bucket. Pick a range from the last hour to the last 30 days (24 hours by default), or set your own start and end. The queue page's counts open this page at the chart that holds them. The queue page's Backlog chart is this page's Waiting chart over the last hour, with each point the highest of its minute.
+Choose whether each point is the highest, lowest or average of the samples in its bucket. Pick a range from the last hour to the last 30 days (24 hours by default), or set your own start and end. The queue page's counts open this page at the chart that holds them. Ready, Active and Failed fade that chart's other series until a click in the chart. Total Jobs turns on **Show total stored**. The queue page's Backlog chart is this page's Waiting chart over the last hour, with each point the highest of its minute.
 
 ![A queue's metrics page](./images/dashboard-queue-metrics.webp){.light-only}
 ![A queue's metrics page](./images/dashboard-queue-metrics-dark.webp){.dark-only}

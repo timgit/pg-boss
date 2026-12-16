@@ -56,7 +56,9 @@ describe("QueueCounts", () => {
   it("opens each count's chart on the metrics page", () => {
     inRouter(<QueueCounts queue={queue} />);
 
-    expect(screen.getByRole("link", { name: /^Ready/ })).toHaveAttribute("href", "/queues/payments/metrics#waiting");
+    expect(screen.getByRole("link", { name: /^Ready/ })).toHaveAttribute("href", "/queues/payments/metrics?focus=ready#waiting");
+    expect(screen.getByRole("link", { name: /^Active/ })).toHaveAttribute("href", "/queues/payments/metrics?focus=active#active");
+    expect(screen.getByRole("link", { name: /^Failed/ })).toHaveAttribute("href", "/queues/payments/metrics?focus=failed#active");
     expect(screen.getByRole("link", { name: /^Total Jobs/ })).toHaveAttribute("href", "/queues/payments/metrics?total=1#active");
   });
 

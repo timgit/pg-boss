@@ -7,6 +7,7 @@ import { Count } from '~/components/ui/count'
 import { UplotChart, type PlotBox, type UplotSeries } from '~/components/ui/uplot-chart'
 import { useCssColors, useElementWidth, withAlpha } from '~/components/ui/use-chart-frame'
 import { PREVIEW_SECONDS, waitingBreakdown } from '~/lib/queue-metrics'
+import { cn } from '~/lib/utils'
 import type { QueueStatsPoint } from '~/lib/types'
 
 /** The CSS variable behind each series' color, and the axes'. Resolved to concrete colors for the canvas. */
@@ -39,10 +40,16 @@ export interface LegendEntry {
   value: number | null
 }
 
-/** A chart's series beside its title, each with its latest value, then any figure set off after a rule. */
-export function ChartLegend ({ entries, after }: { entries: LegendEntry[], after?: LegendEntry }) {
+/**
+ * A chart's series beside its title, each with its latest value, then any figure set off after a rule.
+ * With `focus`, the series of that label stands out and the others fade, as the chart draws them.
+ */
+export function ChartLegend ({ entries, after, focus }: { entries: LegendEntry[], after?: LegendEntry, focus?: string | null }) {
   const item = (e: LegendEntry) => (
-    <span key={e.label} className="inline-flex items-center gap-1.5">
+    <span
+      key={e.label}
+      className={cn('inline-flex items-center gap-1.5', focus && e.cssVar && (e.label === focus ? 'font-semibold' : 'opacity-40'))}
+    >
       {e.cssVar && <span className="h-2.5 w-2.5 rounded-sm" style={{ background: `var(${e.cssVar})` }} />}
       <span className="text-[var(--text-secondary)]">{e.label}</span>
       <span className="pgb-num text-[var(--text-primary)]">{e.value == null ? '—' : <Count value={e.value} />}</span>
@@ -66,8 +73,9 @@ type Colors = NonNullable<ReturnType<typeof useCssColors<keyof typeof COLOR_VARS
 /**
  * The Waiting chart's data, series and legend: ready, blocked and deferred, stacked bottom to top
  * from each point's own counts. The metrics page and the queue page's backlog chart draw the same.
+ * `focus` names the series the legend picks out.
  */
-export function useWaitingChart (history: QueueStatsPoint[], colors: Colors | null) {
+export function useWaitingChart (history: QueueStatsPoint[], colors: Colors | null, focus?: string | null) {
   const waiting = useMemo(() => waitingBreakdown(history), [history])
   const x = useMemo(() => history.map((p) => p.capturedOn), [history])
   const data = useMemo<AlignedData>(() => [x, waiting.ready, waiting.blocked, waiting.deferred], [x, waiting])
@@ -91,6 +99,7 @@ export function useWaitingChart (history: QueueStatsPoint[], colors: Colors | nu
         { label: 'Deferred', cssVar: COLOR_VARS.deferred, value: latest?.deferredCount ?? null },
       ]}
       after={{ label: 'Queued', value: latest?.queuedCount ?? null }}
+      focus={focus}
     />
   )
   return { data, series, legend }

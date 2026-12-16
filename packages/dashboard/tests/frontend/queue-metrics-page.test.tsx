@@ -1,6 +1,6 @@
 import { useEffect } from "react";
 import { describe, it, expect, vi } from "vitest";
-import { render, screen, waitFor } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { MemoryRouter, useSearchParams } from "react-router";
 import { QueueMetricsPage } from "~/components/queue-metrics-page";
 import type { QueueMetricsData } from "~/lib/queue-metrics.server";
@@ -9,9 +9,9 @@ import type { PlotBox } from "~/components/ui/uplot-chart";
 vi.mock("~pro", () => ({ default: { nav: [], slots: {} } }));
 // uPlot draws on a canvas, which jsdom lacks. The stand-in reports a plot box as the chart does once drawn.
 vi.mock("~/components/ui/uplot-chart", () => ({
-  UplotChart: ({ xRange, onPlotBox }: { xRange?: [number, number], onPlotBox?: (box: PlotBox) => void }) => {
+  UplotChart: ({ xRange, onPlotBox, focus }: { xRange?: [number, number], onPlotBox?: (box: PlotBox) => void, focus?: number | null }) => {
     useEffect(() => onPlotBox?.({ left: 40, width: 500 }), [onPlotBox]);
-    return <div data-testid="chart" data-range={xRange?.join("-")} />;
+    return <div data-testid="chart" data-range={xRange?.join("-")} data-focus={focus ?? ""} />;
   },
 }));
 vi.mock("~/components/ui/use-chart-frame", async (importOriginal) => ({
@@ -48,6 +48,19 @@ const extensions = {
 };
 
 describe("QueueMetricsPage", () => {
+  it("draws the series ?focus names in front of its chart's others until a click in that chart", async () => {
+    at("/queues/payments/metrics?focus=failed", <QueueMetricsPage data={data} />);
+
+    const charts = () => screen.getAllByTestId("chart").map((c) => c.getAttribute("data-focus"));
+    expect(charts()).toEqual(["", "1"]);
+    expect(screen.getByText("Failed").parentElement).toHaveClass("font-semibold");
+    expect(screen.getByText("Active").parentElement).toHaveClass("opacity-40");
+
+    fireEvent.click(screen.getAllByTestId("chart")[1]);
+    await waitFor(() => expect(charts()).toEqual(["", ""]));
+    expect(screen.getByText("Active").parentElement).not.toHaveClass("opacity-40");
+  });
+
   it("draws a gray chart with a note on how to record stats, in place of the charts, without stats", () => {
     at("/queues/payments/metrics", <QueueMetricsPage data={{ ...data, statsAvailable: false }} extensions={extensions} />);
 
