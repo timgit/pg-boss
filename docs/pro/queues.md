@@ -73,6 +73,9 @@ The backlog chart is the Waiting chart from the dashboard's [metrics page](../da
 
 Pro's metrics page is the dashboard's, with the range's rates and p95 wait and run times above the charts, and **Throughput**, **Wait time** and **Run time** as tabs after **Backlog**. The range switch in its header runs from 1h to 30d, as on the queue list. A range is measured against the one before it when pg-boss keeps stats for twice its length.
 
+![A queue's metrics page](../images/pro/queue-metrics.webp){.light-only}
+![A queue's metrics page](../images/pro/queue-metrics-dark.webp){.dark-only}
+
 Under the charts, a row of changes marks users' changes through the Pro Console (from the audit log) and events from the instances working the queue. An instance mark shows the time the instance started, stopped, went quiet, or started on a new pg-boss version. A bar marks each time the queue was paused, from `pauseQueue()` to `resumeQueue()`, whoever paused it. Pro's evaluator records a pause when its once-a-minute pass sees it. A pause that started and ended while Pro was stopped isn't recorded.
 
 ![A queue's page](../images/pro/queue.webp){.light-only}
