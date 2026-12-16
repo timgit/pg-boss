@@ -136,7 +136,12 @@ class Navigator extends EventEmitter implements types.EventsMixin {
   }
 
   async #resolve (): Promise<number> {
-    const queues = await this.#manager.getQueues()
+    // One statement finds the queues with work. An audit statement per queue table is planned across
+    // every partition of job, which is too expensive to repeat for each table when nothing waits.
+    const { rows } = await this.#db.executeSql(plans.getQueuesToResolve(this.#config.schema))
+    if (rows.length === 0) return 0
+
+    const queues = await this.#manager.getQueues(rows.map((row: { name: string }) => row.name))
     let total = 0
 
     // Group queues by partition table so each audit statement targets a single table and prunes to
