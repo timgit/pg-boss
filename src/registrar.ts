@@ -49,6 +49,7 @@ class Registrar extends EventEmitter implements types.EventsMixin {
   #startedOn: Date | null = null
   #nurse = new Nurse()
   #recount: types.ClockTimer | undefined
+  #recounting: Promise<void> | null = null
   #active = false
   #startAttempt = 1
 
@@ -93,7 +94,9 @@ class Registrar extends EventEmitter implements types.EventsMixin {
       this.#recount = undefined
     }
 
-    await this.#beating
+    // A running recount still has a query to send. The pool can close once this returns.
+    // With no error listener, a failure in either one rejects. The pool still has to close.
+    await Promise.allSettled([this.#recounting, this.#beating])
     this.#nurse.stop()
 
     // Best effort and silent: a stop that cannot reach the database leaves a row that goes quiet
@@ -149,7 +152,15 @@ class Registrar extends EventEmitter implements types.EventsMixin {
 
     this.#recount = clock.setTimeout(() => {
       this.#recount = undefined
-      this.#countCrashRestarts().catch(err => this.emit(events.error, err))
+      this.#recounting = (async () => {
+        try {
+          await this.#countCrashRestarts()
+        } catch (err) {
+          this.emit(events.error, err)
+        } finally {
+          this.#recounting = null
+        }
+      })()
     }, Math.max(1000, at - clock.now() + 1000))
   }
 

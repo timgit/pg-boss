@@ -118,6 +118,75 @@ describe('registrar', function () {
     expect(count('countCrashRestarts')).toBe(1)
   })
 
+  it('waits for a crash recount already running when it stops', async function () {
+    let recounts = 0
+    let release!: () => void
+    const { registrar, clock, errors, count } = setup(clock => ({
+      countCrashRestarts: async () => {
+        if (recounts++ > 0) await new Promise<void>(resolve => { release = resolve })
+        return { rows: [] }
+      },
+      crashRecountAt: async () => ({ rows: [{ recountAt: new Date(clock.now() + 5000) }] })
+    }))
+
+    await registrar.start()
+    await clock.tick(6_000)
+    expect(count('countCrashRestarts')).toBe(2)
+    expect(count('crashRecountAt')).toBe(1)
+
+    const stopping = registrar.stop()
+    await clock.tick(0)
+    expect(count('stop')).toBe(0)
+
+    // The recount sends its second query before stop() returns. It does not schedule another.
+    release()
+    await stopping
+    expect(count('crashRecountAt')).toBe(2)
+    expect(count('stop')).toBe(1)
+    await clock.tick(60_000)
+    expect(count('countCrashRestarts')).toBe(2)
+    expect(errors).toEqual([])
+  })
+
+  it('stops when a running crash recount fails and nothing listens for errors', async function () {
+    let recounts = 0
+    let fail!: (err: Error) => void
+    const { registrar, clock, count } = setup(clock => ({
+      countCrashRestarts: async () => {
+        if (recounts++ > 0) await new Promise<void>((resolve, reject) => { fail = reject })
+        return { rows: [] }
+      },
+      crashRecountAt: async () => ({ rows: [{ recountAt: new Date(clock.now() + 5000) }] })
+    }))
+    registrar.removeAllListeners('error')
+
+    await registrar.start()
+    await clock.tick(6_000)
+    expect(count('countCrashRestarts')).toBe(2)
+
+    const stopping = registrar.stop()
+    fail(new Error('recount boom'))
+    await stopping
+    expect(count('stop')).toBe(1)
+  })
+
+  it('stops when a running heartbeat fails and nothing listens for errors', async function () {
+    let fail!: (err: Error) => void
+    const { registrar, clock, count } = setup(() => ({
+      heartbeat: () => new Promise((resolve, reject) => { fail = reject })
+    }))
+    registrar.removeAllListeners('error')
+
+    await registrar.start()
+    await clock.tick(HEARTBEAT_SECONDS * 1000)
+    await helper.until(() => count('heartbeat') === 1)
+
+    const stopping = registrar.stop()
+    fail(new Error('heartbeat boom'))
+    await stopping
+    expect(count('stop')).toBe(1)
+  })
+
   it('emits a crash recount that fails', async function () {
     let recounts = 0
     const { registrar, clock, errors } = setup(clock => ({
