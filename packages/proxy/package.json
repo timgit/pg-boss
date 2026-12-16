@@ -36,19 +36,19 @@
     "prepublishOnly": "npm run typecheck && npm run build && npm test"
   },
   "dependencies": {
-    "@hono/node-server": "^2.1.11",
-    "@hono/swagger-ui": "^0.6.2",
-    "@hono/zod-openapi": "^1.6.3",
-    "@logtape/hono": "^2.4.2",
-    "@logtape/logtape": "^2.4.2",
-    "hono": "^4.13.22",
+    "@hono/node-server": "^2.1.13",
+    "@hono/swagger-ui": "^0.6.3",
+    "@hono/zod-openapi": "^1.6.4",
+    "@logtape/hono": "^2.4.3",
+    "@logtape/logtape": "^2.4.3",
+    "hono": "^4.13.27",
     "pg-boss": "^12.40.0",
     "zod": "^4.6.7"
   },
   "devDependencies": {
-    "@types/node": "^22.20.7",
+    "@types/node": "^22.20.8",
     "cross-env": "^10.1.0",
-    "tsx": "^4.23.15",
+    "tsx": "^4.23.16",
     "typescript": "^6.0.3",
     "vitest": "^5.1.2"
   },

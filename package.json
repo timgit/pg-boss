@@ -14,7 +14,7 @@
   "dependencies": {
     "cron-parser": "^5.10.7",
     "pg": "^8.23.1",
-    "rrule-temporal": "^2.3.1",
+    "rrule-temporal": "^2.3.2",
     "serialize-error": "^13.1.0"
   },
   "peerDependencies": {
@@ -47,7 +47,7 @@
     "prisma": "^7.10.1",
     "tsx": "^4.23.16",
     "typescript": "^6.0.3",
-    "vite": "^8.4.2",
+    "vite": "^8.4.4",
     "vitest": "^5.1.2"
   },
   "scripts": {
