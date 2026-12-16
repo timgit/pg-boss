@@ -1451,10 +1451,10 @@ export async function getLatencyWindows (
   }
 }
 
-// Whether queue stats are being collected. The queue_stats table is always created at schema v35;
-// only the inserts are gated by persistQueueStats. So "collecting" means the table exists AND holds
-// at least one row — which also reads a just-enabled-but-no-snapshot-yet instance as not-yet-active.
-// 42P01 → schema predates v35 → unavailable. Drives the StatsDisabledBanner.
+// Whether queue stats are being collected. Schema v35 creates the queue_stats table, and only its
+// inserts wait on persistQueueStats. Collecting means the table exists and holds at least one row,
+// which also reads an instance just switched on, with no snapshot yet, as not collecting. A 42P01
+// means the schema predates v35. Without stats the queue and metrics pages draw gray charts.
 export async function getQueueStatsCollectionStatus (
   dbUrl: string,
   schema: string

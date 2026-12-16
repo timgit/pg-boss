@@ -157,16 +157,57 @@ export function BacklogChart ({ name, history, until, height = PREVIEW_HEIGHT, f
   )
 }
 
-/** The link from a queue page's charts to the queue's metrics page, for other ranges. */
-export function ViewMetricsLink ({ to }: { to: string }) {
+/**
+ * The link from a queue page's charts to the queue's metrics page, for other ranges. Disabled, it is
+ * plain text, where a schema records no stats and the page would have nothing to chart.
+ */
+export function ViewMetricsLink ({ to, disabled = false }: { to: string, disabled?: boolean }) {
+  const content = (
+    <>
+      <LineChart className="h-3.5 w-3.5" aria-hidden="true" />
+      View metrics
+    </>
+  )
+  if (disabled) {
+    return <span className="inline-flex items-center gap-1.5 text-sm font-medium text-[var(--text-tertiary)]">{content}</span>
+  }
   return (
     <SchemaLink
       to={to}
       className="inline-flex items-center gap-1.5 text-sm font-medium text-primary-600 hover:text-primary-700 dark:text-primary-400 dark:hover:text-primary-300"
     >
-      <LineChart className="h-3.5 w-3.5" aria-hidden="true" />
-      View metrics
+      {content}
     </SchemaLink>
+  )
+}
+
+/**
+ * Where a chart goes when the schema records no stats: a fixed gray shape, never data, under a note
+ * that says what needs stats and how to record them.
+ */
+export function StatsPlaceholder ({ needs, height = PREVIEW_HEIGHT }: { needs: ReactNode, height?: number }) {
+  return (
+    <div className="relative" style={{ height }}>
+      <svg viewBox="0 0 500 100" preserveAspectRatio="none" className="absolute inset-0 h-full w-full" aria-hidden="true">
+        {[20, 50, 80].map((y) => (
+          <line key={y} x1="0" x2="500" y1={y} y2={y} stroke="var(--border-default)" vectorEffect="non-scaling-stroke" />
+        ))}
+        <path d="M0 100 L0 52 C60 46 110 34 180 32 S300 36 340 46 S440 58 500 60 L500 100 Z" fill="var(--text-tertiary)" fillOpacity={0.1} />
+        <path d="M0 100 L0 74 C60 68 110 56 180 54 S300 58 340 66 S440 76 500 78 L500 100 Z" fill="var(--text-tertiary)" fillOpacity={0.16} />
+      </svg>
+      <div className="absolute inset-0 flex items-center justify-center p-4">
+        <div role="note" className="max-w-md rounded-lg border border-[var(--border-default)] bg-[var(--surface-card)] px-4 py-3 text-center text-sm text-[var(--text-secondary)] shadow-sm">
+          <p className="font-medium text-[var(--text-primary)]">No stats recorded</p>
+          <p className="mt-0.5">
+            {needs} Construct <span className="whitespace-nowrap">pg-boss</span> with{' '}
+            <a href="https://pgboss.io/api/constructor#persistqueuestats" className="text-[var(--text-link)] hover:underline">
+              <code className="whitespace-nowrap font-mono text-[0.85em]">persistQueueStats: true</code>
+            </a>{' '}
+            to record them.
+          </p>
+        </div>
+      </div>
+    </div>
   )
 }
 
@@ -183,6 +224,24 @@ export function BacklogPreview ({ name, history, until }: { name: string, histor
       </CardHeader>
       <CardContent className="py-4">
         <BacklogChart name={name} history={history} until={until} />
+      </CardContent>
+    </Card>
+  )
+}
+
+/** The queue page's Backlog card where the schema records no stats: the chart in gray, and how to record them. */
+export function BacklogPlaceholder ({ name }: { name: string }) {
+  return (
+    <Card id="backlog">
+      <CardHeader className="flex-wrap items-center gap-x-4 gap-y-2">
+        <CardTitle className="flex items-baseline gap-2">
+          Backlog
+          <span className="text-xs font-normal text-[var(--text-tertiary)]">Last hour</span>
+        </CardTitle>
+        <ViewMetricsLink to={metricsPath(name)} disabled />
+      </CardHeader>
+      <CardContent className="py-4">
+        <StatsPlaceholder needs="The Backlog chart needs queue stats." />
       </CardContent>
     </Card>
   )

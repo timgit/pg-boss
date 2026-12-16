@@ -62,7 +62,7 @@ A refresh or a change of range recolors each queue where it is. The order change
 
 ## Queue detail
 
-A queue's page adds its arrival and finishing rates and p95 wait and run times over the last hour against the hour before, time to drain, and its health with the reasons for it. One chart panel switches between **Backlog**, **Throughput**, **Wait time** and **Run time** over the last hour. The throughput chart shades **Arrivals ahead** where more arrived than finished.
+A queue's page adds its arrival and finishing rates and p95 wait and run times over the last hour against the hour before, time to drain, and its health with the reasons for it. One chart panel switches between **Backlog**, **Throughput**, **Wait time** and **Run time** over the last hour. The throughput chart shades **Arrivals ahead** where more arrived than finished. Without `persistQueueStats` the figures read as dashes and the chart panel is gray, with a note on how to record stats.
 
 The sidebar lists each `work()` call on the queue, with its instance and its busy slots, from the [instance registry](./instances.md). A pill beside the instance names the first of the instance's own checks that fails (event loop, then CPU, then memory, as on the [instances page](./instances.md)), or reads **Healthy** when every check passes. An instance started with `registerInstance: false`, or on a pg-boss version before 12.36, can work the queue without appearing there.
 

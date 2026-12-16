@@ -48,6 +48,15 @@ const extensions = {
 };
 
 describe("QueueMetricsPage", () => {
+  it("draws a gray chart with a note on how to record stats, in place of the charts, without stats", () => {
+    at("/queues/payments/metrics", <QueueMetricsPage data={{ ...data, statsAvailable: false }} extensions={extensions} />);
+
+    expect(screen.queryByTestId("chart")).toBeNull();
+    expect(screen.queryByText("Range figures")).toBeNull();
+    expect(screen.getByRole("note")).toHaveTextContent("This page's charts need queue stats. Construct pg-boss with persistQueueStats: true to record them.");
+    expect(screen.getByRole("link", { name: "persistQueueStats: true" })).toHaveAttribute("href", "https://pgboss.io/api/constructor#persistqueuestats");
+  });
+
   it("draws both charts over the whole range, with no tabs of its own", () => {
     at("/queues/payments/metrics", <QueueMetricsPage data={data} />);
 

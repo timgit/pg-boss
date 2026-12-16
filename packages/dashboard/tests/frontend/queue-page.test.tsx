@@ -60,6 +60,13 @@ describe("QueueCounts", () => {
     expect(screen.getByRole("link", { name: /^Total Jobs/ })).toHaveAttribute("href", "/queues/payments/metrics?total=1#active");
   });
 
+  it("links no count when the schema records no stats", () => {
+    inRouter(<QueueCounts queue={queue} linked={false} />);
+
+    expect(screen.getByText("Ready")).toBeInTheDocument();
+    expect(screen.queryByRole("link")).toBeNull();
+  });
+
   it("says nothing of the warning size while the queue is under it", () => {
     inRouter(<QueueCounts queue={{ ...queue, queuedCount: 3, deferredCount: 0, blockedCount: 0, readyCount: 3 }} />);
 

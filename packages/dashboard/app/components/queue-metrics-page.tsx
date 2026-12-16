@@ -7,10 +7,9 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '~/com
 import { Checkbox } from '~/components/ui/checkbox'
 import { FilterSelect } from '~/components/ui/filter-select'
 import { ToggleGroup, ToggleGroupItem } from '~/components/ui/toggle-group'
-import { StatsDisabledBanner } from '~/components/stats-disabled-banner'
 import { UplotChart, type PlotBox, type UplotSeries } from '~/components/ui/uplot-chart'
 import { useCssColors, useElementWidth } from '~/components/ui/use-chart-frame'
-import { COLOR_VARS, ChartLegend, useWaitingChart } from '~/components/queue-backlog'
+import { COLOR_VARS, ChartLegend, StatsPlaceholder, useWaitingChart } from '~/components/queue-backlog'
 import { METRICS_RANGES } from '~/lib/queue-metrics'
 import type { QueueMetricsData } from '~/lib/queue-metrics.server'
 import { cn } from '~/lib/utils'
@@ -204,7 +203,11 @@ export function QueueMetricsPage ({ data, extensions = {} }: { data: QueueMetric
       />
 
       {!statsAvailable ? (
-        <StatsDisabledBanner />
+        <Card>
+          <CardContent className="py-4">
+            <StatsPlaceholder height={CHART_HEIGHT} needs="This page's charts need queue stats." />
+          </CardContent>
+        </Card>
       ) : (
         <>
           {!extensions.rangeControl && (

@@ -1,7 +1,7 @@
 import { describe, it, expect, vi } from "vitest";
 import { render, screen } from "@testing-library/react";
 import { MemoryRouter } from "react-router";
-import { BacklogPreview } from "~/components/queue-backlog";
+import { BacklogPlaceholder, BacklogPreview } from "~/components/queue-backlog";
 import type { QueueStatsPoint } from "~/lib/types";
 
 vi.mock("~pro", () => ({ default: { nav: [], slots: {} } }));
@@ -58,5 +58,18 @@ describe("BacklogPreview", () => {
 
     expect(screen.getByText("Nothing recorded in the last hour.")).toBeInTheDocument();
     expect(screen.queryByTestId("chart")).toBeNull();
+  });
+});
+
+describe("BacklogPlaceholder", () => {
+  it("draws no chart, says how to record stats, and leaves View metrics unlinked", () => {
+    inRouter(<BacklogPlaceholder name="payments" />);
+
+    expect(screen.getByText("Backlog")).toBeInTheDocument();
+    expect(screen.queryByTestId("chart")).toBeNull();
+    expect(screen.getByRole("note")).toHaveTextContent("The Backlog chart needs queue stats. Construct pg-boss with persistQueueStats: true to record them.");
+    expect(screen.getByRole("link", { name: "persistQueueStats: true" })).toHaveAttribute("href", "https://pgboss.io/api/constructor#persistqueuestats");
+    expect(screen.getByText("View metrics")).toBeInTheDocument();
+    expect(screen.queryByRole("link", { name: "View metrics" })).toBeNull();
   });
 });
