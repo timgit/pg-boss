@@ -4354,6 +4354,19 @@ export function decrementDependents (schema: string): string {
 // lock footprint and per-statement cost.
 export const FLOW_BATCH_SIZE = 1000
 
+// The queues with a completed parent the flow resolver still has to release. It reads the job_i9
+// partial index, which is empty when no flow is waiting. The check is on the jobs because
+// job_dependency can be empty while a parent is still marked `blocking`: the cleanup deletes the
+// rows of a deleted child. Retention keeps that parent until the resolver clears the flag.
+export function getQueuesToResolve (schema: string): string {
+  return `
+    SELECT DISTINCT name
+    FROM ${schema}.job
+    WHERE blocking
+      AND state = '${JOB_STATES.completed}'
+  `
+}
+
 // Standard (multi-mutation CTE) flow audit. Locks a batch of completed blocking parents in the
 // given partition table, decrements their children's pending_dependencies (reusing the shared
 // unblock fragments, which reach across partitions via the parent job table), unblocks children
