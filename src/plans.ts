@@ -4356,16 +4356,63 @@ export function decrementDependents (schema: string): string {
 // lock footprint and per-statement cost.
 export const FLOW_BATCH_SIZE = 1000
 
-// The queues with a completed parent the flow resolver still has to release. It reads the job_i9
-// partial index, which is empty when no flow is waiting. The check is on the jobs because
-// job_dependency can be empty while a parent is still marked `blocking`: the cleanup deletes the
-// rows of a deleted child. Retention keeps that parent until the resolver clears the flag.
-export function getQueuesToResolve (schema: string): string {
+// The queues with jobs that are flow parents. It reads queue and job_dependency and no job table. A
+// pass with no flows opens no partition. A dependency row stays until retention deletes a job on
+// either side, and a queue stays on this list after its parents are resolved.
+export function getFlowParentQueues (schema: string): string {
   return `
-    SELECT DISTINCT name
-    FROM ${schema}.job
-    WHERE blocking
-      AND state = '${JOB_STATES.completed}'
+    SELECT q.name
+    FROM ${schema}.queue q
+    WHERE EXISTS (SELECT 1 FROM ${schema}.job_dependency d WHERE d.parent_name = q.name)
+  `
+}
+
+// Which of the given queues have a completed parent the flow resolver still has to release. Each
+// branch reads one table's job_i9 partial index. The statement opens only the tables it names and
+// never every partition through job. $n holds the queue names in the nth table.
+export function getQueuesToResolve (schema: string, groups: Array<{ table: string, names: string[] }>): SqlQuery {
+  return {
+    text: groups.map((group, i) => `(
+      SELECT DISTINCT name
+      FROM ${schema}.${group.table}
+      WHERE blocking
+        AND state = '${JOB_STATES.completed}'
+        AND name = ANY($${i + 1}::text[])
+    )`).join(' UNION ALL '),
+    values: groups.map(group => group.names)
+  }
+}
+
+export const CLEAR_EDGELESS_BATCH_SIZE = 1000
+
+// A completed parent still marked blocking after the dependency cleanup deleted its rows, because
+// every child was deleted. The resolver reads only queues with dependency rows, and retention keeps
+// a blocking parent. Maintenance clears the flag here. A flow inserts its dependency rows with its
+// jobs, and a blocking parent with none has lost them. One batch; returns how many it cleared.
+export function clearEdgelessBlocking (schema: string, table: string): string {
+  return `
+    WITH cleared AS (
+      UPDATE ${schema}.${table} j
+      SET blocking = false
+      WHERE j.name = $1
+        AND j.id IN (
+          SELECT p.id
+          FROM ${schema}.${table} p
+          WHERE p.name = $1
+            AND p.blocking
+            AND p.state = '${JOB_STATES.completed}'
+            AND NOT EXISTS (
+              SELECT 1 FROM ${schema}.job_dependency d
+              WHERE d.parent_name = p.name
+                AND d.parent_id = p.id
+            )
+          LIMIT ${CLEAR_EDGELESS_BATCH_SIZE}
+        )
+        AND j.blocking
+        AND j.state = '${JOB_STATES.completed}'
+      RETURNING 1
+    )
+    SELECT COUNT(*)::int AS cleared FROM cleared
   `
 }
 

@@ -650,6 +650,13 @@ class Boss extends EventEmitter implements types.EventsMixin {
     const children = await this.#walk((after) => plans.cleanupDependencies(schema, table, name, 'child', { after, batchSize, backend, noAdvisoryLocks }))
     const parents = await this.#walk((after) => plans.cleanupDependencies(schema, table, name, 'parent', { after, batchSize, backend, noAdvisoryLocks }))
 
+    // The flow resolver reads only queues with dependency rows. A parent whose rows are all gone is
+    // released here. CockroachDB returns the count as a string.
+    await this.#repeatWhileFull(plans.CLEAR_EDGELESS_BATCH_SIZE, async () => {
+      const { rows } = await this.#executeQuery({ text: plans.clearEdgelessBlocking(schema, table), values: [name] })
+      return Number(rows[0]?.cleared ?? 0)
+    })
+
     return done && children && parents
   }
 

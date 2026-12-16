@@ -147,10 +147,13 @@ describe('flows', function () {
       }
 
       const audits = () => statements.filter(text => text.includes('FOR UPDATE') && text.includes('blocking')).length
+      const probes = () => statements.filter(text => text.includes('blocking') && !text.includes('FOR UPDATE'))
 
+      // No flow: the pass reads no job table.
       statements.length = 0
       await ctx.boss.resolveFlow()
       expect(audits()).toBe(0)
+      expect(probes()).toHaveLength(0)
 
       const flow = await ctx.boss.flow([
         { ref: 'parent', name: queues[0] },
@@ -165,6 +168,17 @@ describe('flows', function () {
 
       const [child] = await ctx.boss.fetch(queues[1])
       expect(child?.id).toBe(flow.child)
+
+      // Resolved, with the dependency rows still there: the pass reads only the parent's table.
+      const tables = await Promise.all(queues.map(async queue => (await ctx.boss!.getQueue(queue))!.table))
+      statements.length = 0
+      await ctx.boss.resolveFlow()
+      expect(audits()).toBe(0)
+      expect(probes()).toHaveLength(1)
+      expect(probes()[0]).toContain(tables[0])
+      expect(probes()[0]).not.toContain(tables[1])
+      expect(probes()[0]).not.toContain(tables[2])
+      expect(probes()[0]).not.toMatch(/\.job\b/)
     } finally {
       await ctx.boss?.stop({ graceful: false })
       await db.close()
@@ -172,7 +186,8 @@ describe('flows', function () {
   })
 
   // Deleting the child removes the dependency rows, but the parent is still marked as blocking.
-  // Retention skips it until the resolver clears the flag.
+  // Retention skips it until maintenance clears the flag, since the resolver reads only queues with
+  // dependency rows.
   it('should release a completed parent whose dependency rows are gone', async function () {
     ctx.boss = await helper.start(ctx.bossConfig)
 
@@ -182,12 +197,12 @@ describe('flows', function () {
     ])
 
     await ctx.boss.deleteJob(ctx.schema, flow.child)
-    await ctx.boss.supervise(ctx.schema)
-    expect(await helper.countJobs(ctx.schema, 'job_dependency', 'true')).toBe(0)
-
     await ctx.boss.fetch(ctx.schema)
     await ctx.boss.complete(ctx.schema, flow.parent)
-    await ctx.boss.resolveFlow()
+
+    // One maintenance pass deletes the dependency row, then clears the flag.
+    await ctx.boss.supervise(ctx.schema)
+    expect(await helper.countJobs(ctx.schema, 'job_dependency', 'true')).toBe(0)
 
     const parent = await ctx.boss.getJobById(ctx.schema, flow.parent)
     expect(parent?.blocking).toBe(false)
