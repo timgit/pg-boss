@@ -1370,10 +1370,12 @@ export function getDeadLetterReferrer (schema: string) {
 // Dropping a queue's own table (partition: true) needs ACCESS EXCLUSIVE on it, on job and on job_common,
 // and an insert into job_common or a query through job takes those in other orders. So the locks are
 // taken first, all with NOWAIT: the transaction never waits holding one, so it can never be part of a
-// deadlock, and the caller tries again when one is busy. The table is read in the same transaction, so
-// a stale cache cannot name the wrong one, and a queue already gone is left alone. The table's BAM
-// commands that have not completed go with it: run against a dropped table they would fail on every
-// poll, and hold the commands queued after them on that table.
+// deadlock, and the caller tries again when one is busy. The lock on job names ONLY: without it the
+// lock reaches every other queue's table, and a worker on any of them would keep the delete from
+// running. The table is read in the same transaction, so a stale cache cannot name the wrong one, and
+// a queue already gone is left alone. The table's BAM commands that have not completed go with it: run
+// against a dropped table they would fail on every poll, and hold the commands queued after them on
+// that table.
 export function deleteQueue (schema: string, name: string, noAdvisoryLocks?: boolean, partitioned = false) {
   const sql = partitioned
     ? `
@@ -1388,7 +1390,7 @@ export function deleteQueue (schema: string, name: string, noAdvisoryLocks?: boo
         END IF;
 
         IF v_partition AND to_regclass(format('${schema}.%I', v_table)) IS NOT NULL THEN
-          EXECUTE format('LOCK TABLE ${schema}.${COMMON_JOB_TABLE}, ${schema}.%I, ${schema}.${BASE_JOB_TABLE} IN ACCESS EXCLUSIVE MODE NOWAIT', v_table);
+          EXECUTE format('LOCK TABLE ${schema}.${COMMON_JOB_TABLE}, ${schema}.%I, ONLY ${schema}.${BASE_JOB_TABLE} IN ACCESS EXCLUSIVE MODE NOWAIT', v_table);
         END IF;
 
         PERFORM ${schema}.delete_queue('${name}');

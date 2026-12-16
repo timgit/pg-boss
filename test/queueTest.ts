@@ -290,6 +290,26 @@ describe('queues', function () {
       expect(await tableExists(table)).toBe(false)
     })
 
+    it('deletes while another partitioned queue is in use', async function () {
+      const table = await partitioned()
+      const other = ctx.schema + '-other'
+      await ctx.boss!.createQueue(other, { partition: true })
+      const otherQueue = await ctx.boss!.getQueue(other)
+      assertTruthy(otherQueue)
+      // What a fetch on the other queue holds while it runs.
+      const release = await holdLock(`LOCK TABLE ${ctx.schema}.${otherQueue.table} IN ROW EXCLUSIVE MODE`)
+
+      try {
+        await ctx.boss!.deleteQueue(ctx.schema)
+        expect(await ctx.boss!.getQueue(ctx.schema)).toBeNull()
+        expect(await tableExists(table)).toBe(false)
+      } finally {
+        await release()
+      }
+
+      expect(await tableExists(otherQueue.table)).toBe(true)
+    })
+
     it('gives up when its tables stay locked, and leaves the queue in place', async function () {
       const table = await partitioned()
       const release = await holdLock(`LOCK TABLE ${ctx.schema}.job_common IN ROW EXCLUSIVE MODE`)

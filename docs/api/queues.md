@@ -207,7 +207,7 @@ await boss.deleteQueue('email-send')
 
 For a queue in the shared job table, `deleteQueue()` first deletes its jobs in batches, as [`deleteAllJobs()`](./jobs.md#deletealljobs-name) does, and then deletes the queue. If it fails partway, the jobs already deleted stay deleted and the queue remains. While another queue, or a job in another queue, names the queue as its dead letter queue, `deleteQueue()` rejects before it deletes anything.
 
-A queue created with `partition: true` has its own table. Dropping that table needs brief exclusive locks on the job tables. Because `deleteQueue()` takes the locks without waiting, it doesn't deadlock with work in flight. While the locks are busy, `deleteQueue()` tries again for about 3 seconds, then rejects with `Queue <name> was not deleted` and leaves the queue as it was.
+A queue created with `partition: true` has its own table. Dropping that table needs brief exclusive locks on it and on the shared job table, but not on other partitioned queues' tables. Because `deleteQueue()` takes the locks without waiting, it doesn't deadlock with work in flight. While the locks are busy, `deleteQueue()` tries again for about 3 seconds, then rejects with `Queue <name> was not deleted` and leaves the queue as it was.
 
 Other instances find out on their next write to the deleted queue. Their `send()`, `insert()`, `upsert()` and `flow()` calls reject with `Queue <name> does not exist`, as for a queue that wasn't created. A job naming the deleted queue as its `deadLetter` rejects with `Dead letter queue <name> does not exist`.
 
