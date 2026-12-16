@@ -84,7 +84,13 @@ Each policy except `standard` has a unique index on the queue name and `singleto
   When true, pg-boss creates a dedicated table for the queue in the partition scheme. By default every queue's jobs share one table. A queue that grows large or builds an unexpected backlog can slow that table down for the other queues. A dedicated table keeps a large queue from being that "noisy neighbor".
 
   > [!NOTE]
-  > pg-boss keeps jobs in one logical `job` table using Postgres's declarative list partitioning. Each queue created with `partition` gets a partition of its own. According to [the Postgres docs](https://www.postgresql.org/docs/current/ddl-partitioning.html#DDL-PARTITIONING-DECLARATIVE-BEST-PRACTICES), a partitioning hierarchy handles thousands of partitions well. Choose how many dedicated tables to use based on your own needs. If a database outgrows thousands of partitions, consider putting queues in separate schemas.
+  > Each partitioned queue has its own table with its own indexes. Sending, fetching and completing jobs read only that table. The number of partitioned queues doesn't slow them down, but it does raise the memory each database connection uses and the number of locks some statements take.
+  >
+  > Every database connection keeps the definitions of the tables and indexes it has used in memory until it closes. Behind a pooler such as PgBouncer, each server connection ends up using every queue's table. Memory use then grows with the number of partitioned queues multiplied by the number of server connections.
+  >
+  > Some statements read every queue's table at once, such as `deleteQueue()`, `uninstall` and the flow resolver. The flow resolver runs in the background whenever [`supervise`](./constructor.md#supervise) is enabled, even if you never call [`flow()`](./jobs.md#flow-jobs-options). Postgres locks each table and index the statement reads. When its lock table is full, the statement fails with `out of shared memory`. The lock table's size is set by `max_locks_per_transaction` and `max_connections`. With their default values, a statement that reads every queue's table fails past about 1,000 partitioned queues.
+  >
+  > Give a partition to a queue that handles high volume or can build a large backlog, and keep other queues in the shared table. Up to about 100 partitioned queues needs no tuning. For more, raise `max_locks_per_transaction` and allow for the memory each pooled connection uses. To separate many tenants, use one queue with `groupConcurrency` ([`work()`](./workers.md#work-name-options-handler)) and give a queue of its own only to a tenant that needs one.
 
 * **deadLetter**, string
 
