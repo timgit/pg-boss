@@ -153,14 +153,19 @@ class Navigator extends EventEmitter implements types.EventsMixin {
     if (parents.length === 0) return 0
 
     const candidates = await this.#manager.getQueues(parents.map((row: { name: string }) => row.name))
-    const waiting = new Set<string>()
+    // Each queue with a completed parent waiting, and the queues of that parent's children.
+    const waiting = new Map<string, Set<string>>()
     const tables = Object.values(groupByTable(candidates))
 
     // A chunk of tables per probe bounds the locks one statement takes.
     for (let i = 0; i < tables.length; i += PROBE_TABLES) {
       const query = plans.getQueuesToResolve(this.#config.schema, tables.slice(i, i + PROBE_TABLES))
       const { rows } = await this.#db.executeSql(query.text, query.values)
-      for (const row of rows) waiting.add(row.name)
+      for (const row of rows) {
+        const children = waiting.get(row.name) ?? new Set<string>()
+        children.add(row.childName)
+        waiting.set(row.name, children)
+      }
     }
 
     if (waiting.size === 0) return 0
@@ -180,6 +185,8 @@ class Navigator extends EventEmitter implements types.EventsMixin {
         if (this.#stopping) return total
 
         const chunk = names.splice(0, 100)
+        // The audit reads only these children's tables.
+        const childNames = [...new Set(chunk.flatMap(name => [...waiting.get(name)!]))]
 
         let batches = 0
         let resolved = 0
@@ -188,8 +195,8 @@ class Navigator extends EventEmitter implements types.EventsMixin {
           if (this.#stopping) return total
 
           resolved = this.#config.noMultiMutationCte
-            ? await this.#manager.resolveFlowJobsDistributed(table, chunk)
-            : await this.#resolveStandard(table, chunk)
+            ? await this.#manager.resolveFlowJobsDistributed(table, chunk, childNames)
+            : await this.#resolveStandard(table, chunk, childNames)
 
           total += resolved
 
@@ -203,8 +210,8 @@ class Navigator extends EventEmitter implements types.EventsMixin {
     return total
   }
 
-  async #resolveStandard (table: string, names: string[]): Promise<number> {
-    const query = plans.resolveFlowJobs(this.#config.schema, table, names)
+  async #resolveStandard (table: string, names: string[], childNames: string[]): Promise<number> {
+    const query = plans.resolveFlowJobs(this.#config.schema, table, names, childNames)
     const { rows } = await this.#db.executeSql(query.text, query.values)
     // CockroachDB returns integer columns as strings; coerce so the drain-loop comparison is numeric.
     return Number(rows[0]?.resolved ?? 0)

@@ -5,6 +5,7 @@ import { assertTruthy } from './testHelper.ts'
 import { delay } from '../src/tools.ts'
 import { ctx } from './hooks.ts'
 import { PgBoss, states } from '../src/index.ts'
+import * as plans from '../src/plans.ts'
 
 describe('flows', function () {
   it('should block a job until its parent completes', async function () {
@@ -183,6 +184,90 @@ describe('flows', function () {
       await ctx.boss?.stop({ graceful: false })
       await db.close()
     }
+  })
+
+  // The audit reads a child's table through job with the child queue names it is given, so Postgres
+  // reads only those tables.
+  helper.itPostgresOnly('should release children in other queues, given only their queue names', async function () {
+    const db = await helper.getDb()
+    const audits: unknown[][] = []
+    const recorder = {
+      async executeSql (text: string, values?: unknown[]) {
+        if (text.includes('FOR UPDATE') && text.includes('blocking')) audits.push(values ?? [])
+        return db.executeSql(text, values)
+      }
+    }
+
+    try {
+      ctx.boss = await helper.start({ ...ctx.bossConfig, db: recorder, supervise: false })
+
+      const parentQueue = `${ctx.schema}_parent`
+      const partitionedChild = `${ctx.schema}_child`
+      const sharedChild = `${ctx.schema}_shared`
+      await ctx.boss.createQueue(parentQueue, { partition: true })
+      await ctx.boss.createQueue(partitionedChild, { partition: true })
+      await ctx.boss.createQueue(sharedChild)
+      await ctx.boss.createQueue(`${ctx.schema}_other`, { partition: true })
+
+      const flow = await ctx.boss.flow([
+        { ref: 'parent', name: parentQueue },
+        { ref: 'a', name: partitionedChild, dependsOn: ['parent'] },
+        { ref: 'b', name: sharedChild, dependsOn: ['parent'] }
+      ])
+      await ctx.boss.fetch(parentQueue)
+      await ctx.boss.complete(parentQueue, flow.parent)
+
+      await ctx.boss.resolveFlow()
+
+      expect(audits).toHaveLength(1)
+      expect([...(audits[0][1] as string[])].sort()).toEqual([partitionedChild, sharedChild].sort())
+
+      const [a] = await ctx.boss.fetch(partitionedChild)
+      const [b] = await ctx.boss.fetch(sharedChild)
+      expect(a?.id).toBe(flow.a)
+      expect(b?.id).toBe(flow.b)
+    } finally {
+      await ctx.boss?.stop({ graceful: false })
+      await db.close()
+    }
+  })
+
+  // A parent that completes after the child queue names were read may have a child in a queue the
+  // audit wasn't given. The audit leaves it blocking for the next pass instead of clearing it with
+  // its child still blocked. Both the standard and the distributed statements are checked.
+  helper.itPostgresOnly('should leave a parent blocking when its child queue is not in the audit', async function () {
+    ctx.boss = await helper.start({ ...ctx.bossConfig, supervise: false })
+    const childQueue = `${ctx.schema}_child`
+    await ctx.boss.createQueue(childQueue)
+
+    const flow = await ctx.boss.flow([
+      { ref: 'parent', name: ctx.schema },
+      { ref: 'child', name: childQueue, dependsOn: ['parent'] }
+    ])
+    await ctx.boss.fetch(ctx.schema)
+    await ctx.boss.complete(ctx.schema, flow.parent)
+
+    const queue = await ctx.boss.getQueue(ctx.schema)
+    assertTruthy(queue)
+    const db = await helper.getDb()
+
+    try {
+      const select = plans.selectBlockingParents(ctx.schema, queue.table, [ctx.schema], [ctx.schema])
+      expect((await db.executeSql(select.text, select.values)).rows).toHaveLength(0)
+
+      const audit = plans.resolveFlowJobs(ctx.schema, queue.table, [ctx.schema], [ctx.schema])
+      expect(Number((await db.executeSql(audit.text, audit.values)).rows[0].resolved)).toBe(0)
+    } finally {
+      await db.close()
+    }
+
+    expect((await ctx.boss.getJobById(ctx.schema, flow.parent))?.blocking).toBe(true)
+    expect((await ctx.boss.getJobById(childQueue, flow.child))?.blocked).toBe(true)
+
+    await ctx.boss.resolveFlow()
+
+    expect((await ctx.boss.getJobById(ctx.schema, flow.parent))?.blocking).toBe(false)
+    expect((await ctx.boss.getJobById(childQueue, flow.child))?.blocked).toBe(false)
   })
 
   // Deleting the child removes the dependency rows, but the parent is still marked as blocking.

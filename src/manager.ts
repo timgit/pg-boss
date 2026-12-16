@@ -3035,8 +3035,8 @@ class Manager extends EventEmitter implements types.EventsMixin {
   // batch of completed blocking parents, then decrement their children and clear blocking per
   // parent queue (decrementDependents and clearBlocking are each keyed by a single name). Returns
   // the number of parents resolved so the resolver can loop until a batch drains.
-  async resolveFlowJobsDistributed (table: string, names: string[]): Promise<number> {
-    const select = plans.selectBlockingParents(this.config.schema, table, names, this.config.noSkipLocked)
+  async resolveFlowJobsDistributed (table: string, names: string[], childNames: string[]): Promise<number> {
+    const select = plans.selectBlockingParents(this.config.schema, table, names, childNames, this.config.noSkipLocked)
 
     return this.ensureTransaction(this.db, async (tx) => {
       const { rows } = await tx.executeSql(select.text, select.values)
@@ -3056,7 +3056,7 @@ class Manager extends EventEmitter implements types.EventsMixin {
       const clearSql = plans.clearBlocking(this.config.schema)
 
       for (const [name, ids] of idsByName) {
-        await tx.executeSql(decrementSql, [name, ids])
+        await tx.executeSql(decrementSql, [name, ids, childNames])
         await tx.executeSql(clearSql, [name, ids])
       }
 

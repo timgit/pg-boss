@@ -3385,23 +3385,39 @@ function completeJobsUpdate (schema: string, table: string, includeQueued?: bool
 
 // Shared dependency-unblocking fragments. Both consume a `decremented` CTE
 // (child_name, child_id, n) that the caller defines, and are reused by the standard
-// completeJobs() and the distributed decrementDependents().
-function lockedChildrenCte (schema: string): string {
+// resolveFlowJobs() and the distributed decrementDependents(). `childNames` is the parameter
+// holding the child queue names: a child can be in any queue, and without the names the
+// references to job are planned across every partition.
+function lockedChildrenCte (schema: string, childNames: string): string {
   return `locked_children AS (
       SELECT j.name, j.id, d.n
       FROM ${schema}.job j
       JOIN decremented d ON d.child_name = j.name
         AND d.child_id = j.id
       WHERE j.blocked
+        AND j.name = ANY(${childNames}::text[])
       ORDER BY j.name, j.id
       FOR UPDATE OF j
     )`
 }
 
+// Keeps a parent out of the batch when it has a child outside the given child queue names. A parent
+// that completed after the names were read waits for the next pass, rather than being cleared
+// while its child in an unlisted queue stays blocked. A flow's dependency rows are inserted with
+// its jobs, and a parent's children can't change once the names are read.
+function childrenListed (schema: string, parent: string, childNames: string): string {
+  return `NOT EXISTS (
+        SELECT 1 FROM ${schema}.job_dependency d
+        WHERE d.parent_name = ${parent}.name
+          AND d.parent_id = ${parent}.id
+          AND d.child_name <> ALL(${childNames}::text[])
+      )`
+}
+
 // A child released by its last parent has its start_after moved up to the release, so its wait (in
 // the monitor's histograms and ready_oldest_seconds) counts from when it could first run rather than
 // from when the flow was sent. A start_after still in the future is kept.
-function unblockChildrenUpdate (schema: string): string {
+function unblockChildrenUpdate (schema: string, childNames: string): string {
   return `UPDATE ${schema}.job j
       SET pending_dependencies = GREATEST(j.pending_dependencies - lc.n, 0),
           blocked = GREATEST(j.pending_dependencies - lc.n, 0) > 0,
@@ -3410,7 +3426,8 @@ function unblockChildrenUpdate (schema: string): string {
             ELSE j.start_after END
       FROM locked_children lc
       WHERE j.name = lc.name
-        AND j.id = lc.id`
+        AND j.id = lc.id
+        AND j.name = ANY(${childNames}::text[])`
 }
 
 // Dependency unblocking is intentionally NOT done here. Completion is the hot path; chasing
@@ -4336,7 +4353,7 @@ export function completeJobsDistributed (schema: string, table: string, includeQ
 // Decrement pending_dependencies for children of the given completed parent jobs, unblocking
 // any that reach zero. Only the final UPDATE mutates job, so this is a single mutation acceptable
 // to CockroachDB. Used by the distributed flow resolver path. $1 is the parent queue name, $2 the
-// list of resolved parent ids for that queue.
+// list of resolved parent ids for that queue, $3 the child queue names (see lockedChildrenCte).
 export function decrementDependents (schema: string): string {
   return `
     WITH decremented AS (
@@ -4346,8 +4363,8 @@ export function decrementDependents (schema: string): string {
         AND d.parent_id = ANY($2::uuid[])
       GROUP BY d.child_name, d.child_id
     ),
-    ${lockedChildrenCte(schema)}
-    ${unblockChildrenUpdate(schema)}
+    ${lockedChildrenCte(schema, '$3')}
+    ${unblockChildrenUpdate(schema, '$3')}
   `
 }
 
@@ -4367,17 +4384,21 @@ export function getFlowParentQueues (schema: string): string {
   `
 }
 
-// Which of the given queues have a completed parent the flow resolver still has to release. Each
-// branch reads one table's job_i9 partial index. The statement opens only the tables it names and
-// never every partition through job. $n holds the queue names in the nth table.
+// Which of the given queues have a completed parent the flow resolver still has to release, with
+// the queues of that parent's children. Each branch reads one table's job_i9 partial index and the
+// parents' dependency rows. The statement opens only the tables it names and never every partition
+// through job. $n holds the queue names in the nth table. A parent with no dependency rows left is
+// released by maintenance (clearEdgelessBlocking).
 export function getQueuesToResolve (schema: string, groups: Array<{ table: string, names: string[] }>): SqlQuery {
   return {
     text: groups.map((group, i) => `(
-      SELECT DISTINCT name
-      FROM ${schema}.${group.table}
-      WHERE blocking
-        AND state = '${JOB_STATES.completed}'
-        AND name = ANY($${i + 1}::text[])
+      SELECT DISTINCT p.name, d.child_name AS "childName"
+      FROM ${schema}.${group.table} p
+      JOIN ${schema}.job_dependency d ON d.parent_name = p.name
+        AND d.parent_id = p.id
+      WHERE p.blocking
+        AND p.state = '${JOB_STATES.completed}'
+        AND p.name = ANY($${i + 1}::text[])
     )`).join(' UNION ALL '),
     values: groups.map(group => group.names)
   }
@@ -4420,9 +4441,10 @@ export function clearEdgelessBlocking (schema: string, table: string): string {
 // given partition table, decrements their children's pending_dependencies (reusing the shared
 // unblock fragments, which reach across partitions via the parent job table), unblocks children
 // that reach zero, and clears `blocking` on the resolved parents so they leave the job_i9 index
-// and are never reprocessed. $1 is the chunk of queue names (for partition pruning). Returns the
-// number of parents resolved so the caller can loop until a batch drains.
-export function resolveFlowJobs (schema: string, table: string, names: string[]): SqlQuery {
+// and are never reprocessed. $1 is the chunk of queue names (for partition pruning), $2 the queue
+// names of their children (see lockedChildrenCte and childrenListed). Returns the number of parents
+// resolved so the caller can loop until a batch drains.
+export function resolveFlowJobs (schema: string, table: string, names: string[], childNames: string[]): SqlQuery {
   return {
     text: `
     WITH locked_parents AS (
@@ -4431,6 +4453,7 @@ export function resolveFlowJobs (schema: string, table: string, names: string[])
       WHERE j.blocking
         AND j.state = '${JOB_STATES.completed}'
         AND j.name = ANY($1::text[])
+        AND ${childrenListed(schema, 'j', '$2')}
       ORDER BY j.name, j.id
       FOR UPDATE OF j SKIP LOCKED
       LIMIT ${FLOW_BATCH_SIZE}
@@ -4442,9 +4465,9 @@ export function resolveFlowJobs (schema: string, table: string, names: string[])
         AND d.parent_id = p.id
       GROUP BY d.child_name, d.child_id
     ),
-    ${lockedChildrenCte(schema)},
+    ${lockedChildrenCte(schema, '$2')},
     unblocked AS (
-      ${unblockChildrenUpdate(schema)}
+      ${unblockChildrenUpdate(schema, '$2')}
       RETURNING 1
     ),
     cleared AS (
@@ -4457,27 +4480,28 @@ export function resolveFlowJobs (schema: string, table: string, names: string[])
     )
     SELECT COUNT(*)::int AS resolved FROM cleared
   `,
-    values: [names]
+    values: [names, childNames]
   }
 }
 
 // Distributed flow audit (CockroachDB / noMultiMutationCte). Locks a batch of completed blocking
 // parents without mutating, so the caller can run the single-mutation decrementDependents() and
-// clearBlocking() separately within one transaction. $1 is the chunk of queue names; SKIP LOCKED
-// is omitted under noSkipLocked.
-export function selectBlockingParents (schema: string, table: string, names: string[], noSkipLocked?: boolean): SqlQuery {
+// clearBlocking() separately within one transaction. $1 is the chunk of queue names, $2 the queue
+// names of their children (see childrenListed); SKIP LOCKED is omitted under noSkipLocked.
+export function selectBlockingParents (schema: string, table: string, names: string[], childNames: string[], noSkipLocked?: boolean): SqlQuery {
   return {
     text: `
-      SELECT name, id
-      FROM ${schema}.${table}
-      WHERE blocking
-        AND state = '${JOB_STATES.completed}'
-        AND name = ANY($1::text[])
-      ORDER BY name, id
+      SELECT j.name, j.id
+      FROM ${schema}.${table} j
+      WHERE j.blocking
+        AND j.state = '${JOB_STATES.completed}'
+        AND j.name = ANY($1::text[])
+        AND ${childrenListed(schema, 'j', '$2')}
+      ORDER BY j.name, j.id
       FOR UPDATE${noSkipLocked ? '' : ' SKIP LOCKED'}
       LIMIT ${FLOW_BATCH_SIZE}
     `,
-    values: [names]
+    values: [names, childNames]
   }
 }
 
