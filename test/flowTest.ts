@@ -128,7 +128,7 @@ describe('flows', function () {
     expect(await ctx.boss.getJobById(ctx.schema, flow.parent)).toBeFalsy()
   })
 
-  it('should only audit the queue tables that have a completed parent', async function () {
+  helper.itPostgresOnly('should only audit the queue tables that have a completed parent', async function () {
     const db = await helper.getDb()
     const statements: string[] = []
     const recorder = {
@@ -138,35 +138,37 @@ describe('flows', function () {
       }
     }
 
-    ctx.boss = await helper.start({ ...ctx.bossConfig, db: recorder, supervise: false })
+    try {
+      ctx.boss = await helper.start({ ...ctx.bossConfig, db: recorder, supervise: false })
 
-    const queues = ['a', 'b', 'c'].map(suffix => `${ctx.schema}_${suffix}`)
-    for (const queue of queues) {
-      await ctx.boss.createQueue(queue, { partition: true })
+      const queues = ['a', 'b', 'c'].map(suffix => `${ctx.schema}_${suffix}`)
+      for (const queue of queues) {
+        await ctx.boss.createQueue(queue, { partition: true })
+      }
+
+      const audits = () => statements.filter(text => text.includes('FOR UPDATE') && text.includes('blocking')).length
+
+      statements.length = 0
+      await ctx.boss.resolveFlow()
+      expect(audits()).toBe(0)
+
+      const flow = await ctx.boss.flow([
+        { ref: 'parent', name: queues[0] },
+        { ref: 'child', name: queues[1], dependsOn: ['parent'] }
+      ])
+      await ctx.boss.fetch(queues[0])
+      await ctx.boss.complete(queues[0], flow.parent)
+
+      statements.length = 0
+      await ctx.boss.resolveFlow()
+      expect(audits()).toBe(1)
+
+      const [child] = await ctx.boss.fetch(queues[1])
+      expect(child?.id).toBe(flow.child)
+    } finally {
+      await ctx.boss?.stop({ graceful: false })
+      await db.close()
     }
-
-    const audits = () => statements.filter(text => text.includes('FOR UPDATE') && text.includes('blocking')).length
-
-    statements.length = 0
-    await ctx.boss.resolveFlow()
-    expect(audits()).toBe(0)
-
-    const flow = await ctx.boss.flow([
-      { ref: 'parent', name: queues[0] },
-      { ref: 'child', name: queues[1], dependsOn: ['parent'] }
-    ])
-    await ctx.boss.fetch(queues[0])
-    await ctx.boss.complete(queues[0], flow.parent)
-
-    statements.length = 0
-    await ctx.boss.resolveFlow()
-    expect(audits()).toBe(1)
-
-    const [child] = await ctx.boss.fetch(queues[1])
-    expect(child?.id).toBe(flow.child)
-
-    await ctx.boss.stop({ graceful: false })
-    await db.close()
   })
 
   // Deleting the child removes the dependency rows, but the parent is still marked as blocking.
