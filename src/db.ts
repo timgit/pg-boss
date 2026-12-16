@@ -376,6 +376,9 @@ class Db extends EventEmitter implements types.IDatabase, types.EventsMixin {
     const client = await this.pool.connect()
 
     let released = false
+    // Set before COMMIT or ROLLBACK is sent. Statements queue per connection, and one issued while
+    // either is in flight would run after it, outside the transaction.
+    let settled = false
     // Why the connection died, when it died on its own rather than through commit() or rollback().
     // Later calls on the handle report it instead of the generic settled message, which on its own
     // would describe a dropped connection as a caller mistake.
@@ -393,6 +396,7 @@ class Db extends EventEmitter implements types.IDatabase, types.EventsMixin {
     const release = (err?: Error) => {
       if (released) return
       released = true
+      settled = true
       client.removeListener('error', onClientError)
       client.release(err)
     }
@@ -413,13 +417,15 @@ class Db extends EventEmitter implements types.IDatabase, types.EventsMixin {
         // Refuses to run once the transaction is settled. Without this, a statement issued late by
         // a handler that outlived its timeout would land on a client the pool has already handed
         // to someone else, running outside any transaction and inside a stranger's session.
-        executeSql: (text: string, values?: unknown[]) => released
+        executeSql: (text: string, values?: unknown[]) => settled
           ? Promise.reject(settledError())
           : client.query(text, values)
       },
       commit: async () => {
-        // A second settle would otherwise send COMMIT down a client the pool has already reused.
-        if (released) throw settledError()
+        // A second settle would otherwise send COMMIT down a client that is already settling, or one
+        // the pool has already reused.
+        if (settled) throw settledError()
+        settled = true
 
         try {
           await client.query('COMMIT')
@@ -437,9 +443,11 @@ class Db extends EventEmitter implements types.IDatabase, types.EventsMixin {
       // statement is still in flight (a handler abandoned at its expiration, say) waits exactly as
       // long as that statement does, which is unbounded. Past the deadline the client is released
       // with the error instead: that drops the connection, and the server aborts the transaction
-      // with it.
+      // with it. Checks released rather than settled, because a COMMIT that is stuck needs the same
+      // deadline. The server may still finish that COMMIT after the connection is dropped.
       rollback: async () => {
         if (released) return
+        settled = true
 
         const rollback = client.query('ROLLBACK')
         const deadline = delay(TRANSACTION_ROLLBACK_TIMEOUT_MS, 'ROLLBACK did not complete in time')

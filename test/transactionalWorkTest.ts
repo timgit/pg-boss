@@ -392,9 +392,9 @@ describeTransactional('transactional work', function () {
 
     await ctx.boss.stop({ graceful: false, close: false })
 
-    // The transaction refusing statements is the worker having settled it, which is what the
-    // assertions below are waiting on: an uncommitted insert is invisible from another connection
-    // either way, so an empty table only means anything once the transaction is over.
+    // stop() waits for the batch to settle, and a settled transaction refuses statements. The check
+    // matters because an uncommitted insert is invisible from another connection, and an empty table
+    // only means anything once the transaction is over.
     await until(async () => {
       try {
         await handlerTx!.executeSql('SELECT 1')
@@ -411,6 +411,38 @@ describeTransactional('transactional work', function () {
     const job = await ctx.boss.getJobById(ctx.schema, jobId)
     helper.assertTruthy(job)
     expect(job.state).toBe('failed')
+  })
+
+  it('should refuse a write from a handler abandoned at its expiration', async function () {
+    ctx.boss = await helper.start(ctx.bossConfig)
+
+    const sideEffects = `${ctx.schema}.side_effect`
+    const db = ctx.boss.getDb()
+
+    await db.executeSql(`CREATE TABLE ${sideEffects} (job_id uuid primary key)`)
+
+    const jobId = await ctx.boss.send(ctx.schema, null, { expireInSeconds: 1, retryLimit: 0 })
+    helper.assertTruthy(jobId)
+
+    const { promise: lateWrite, resolve } = Promise.withResolvers<unknown>()
+
+    // The sleep outlives the expiration. The ROLLBACK is queued behind it, and the insert is issued
+    // as soon as the sleep returns.
+    await ctx.boss.work(ctx.schema, { transactional: true }, async (jobs, tx) => {
+      await tx.executeSql('SELECT pg_sleep(2)')
+      await tx.executeSql(`INSERT INTO ${sideEffects} (job_id) VALUES ($1)`, [jobs[0].id]).then(resolve, resolve)
+    })
+
+    const lateResult = await lateWrite
+
+    await until(async () => {
+      const job = await ctx.boss!.getJobById(ctx.schema, jobId)
+      return job?.state === 'failed'
+    })
+
+    const { rows } = await db.executeSql(`SELECT job_id FROM ${sideEffects}`)
+    expect(rows).toHaveLength(0)
+    expect(lateResult).toMatchObject({ message: 'Transaction is already settled' })
   })
 
   it('should roll back when the claim is lost while the handler runs', async function () {
@@ -1013,6 +1045,24 @@ describeTransactional('transaction handle', function () {
     await expect(async () => await tx.db.executeSql('SELECT 1')).rejects.toThrow(/already settled/)
     await expect(async () => await tx.commit()).rejects.toThrow(/already settled/)
   })
+
+  it.each(['commit', 'rollback'] as const)('should refuse a statement issued while %s() is in flight', async function (settle) {
+    ctx.boss = await helper.start(ctx.bossConfig)
+
+    const sideEffects = `${ctx.schema}.side_effect`
+    const db = ctx.boss.getDb()
+
+    await db.executeSql(`CREATE TABLE ${sideEffects} (id int)`)
+
+    const tx = await db.beginTransaction!()
+    const settling = tx[settle]()
+    const late = await tx.db.executeSql(`INSERT INTO ${sideEffects} VALUES (1)`).catch((err: Error) => err)
+    await settling
+
+    const { rows } = await db.executeSql(`SELECT id FROM ${sideEffects}`)
+    expect(rows).toHaveLength(0)
+    expect(late).toMatchObject({ message: 'Transaction is already settled' })
+  })
 })
 
 helper.describeMultiConnectionOnly('transaction handle (connection loss)', function () {
@@ -1035,6 +1085,42 @@ helper.describeMultiConnectionOnly('transaction handle (connection loss)', funct
     } finally {
       // The server does not notice the closed socket while the sleep runs. Ending the backend here
       // keeps its open snapshot from stalling other files' concurrent index builds.
+      const other = await helper.getDb()
+
+      try {
+        await other.executeSql('SELECT pg_terminate_backend($1::integer)', [rows[0].pid])
+      } finally {
+        await other.close()
+      }
+    }
+  })
+
+  // YugabyteDB does not support CREATE CONSTRAINT TRIGGER.
+  it.skipIf(helper.isYugabyteDb)('should drop the connection when rollback() gives up on a stuck COMMIT', { timeout: 30000 }, async function () {
+    ctx.boss = await helper.start(ctx.bossConfig)
+
+    const db = ctx.boss.getDb()
+    const slow = `${ctx.schema}.slow_commit`
+
+    // A deferred constraint trigger runs inside COMMIT, so its sleep holds the COMMIT itself.
+    await db.executeSql(`CREATE TABLE ${slow} (id int)`)
+    await db.executeSql(`CREATE FUNCTION ${slow}() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN PERFORM pg_sleep(7); RETURN NULL; END'`)
+    await db.executeSql(`CREATE CONSTRAINT TRIGGER slow AFTER INSERT ON ${slow} DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION ${slow}()`)
+
+    const tx = await db.beginTransaction!()
+    const { rows } = await tx.db.executeSql('SELECT pg_backend_pid() AS pid')
+    await tx.db.executeSql(`INSERT INTO ${slow} VALUES (1)`)
+
+    const committing = tx.commit().then(() => null, (err: Error) => err)
+
+    try {
+      const started = Date.now()
+      await tx.rollback()
+
+      expect(Date.now() - started).toBeGreaterThanOrEqual(TRANSACTION_ROLLBACK_TIMEOUT_MS - 50)
+      // Dropping the connection fails the COMMIT still running on it.
+      expect(await committing).toBeInstanceOf(Error)
+    } finally {
       const other = await helper.getDb()
 
       try {
