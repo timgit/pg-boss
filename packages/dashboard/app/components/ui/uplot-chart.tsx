@@ -224,5 +224,7 @@ export function UplotChart ({
     plotRef.current?.setSize({ width, height })
   }, [width, height])
 
-  return <div ref={elRef} />
+  // Holds the chart's height until uPlot draws into it. Otherwise the page shrinks for a frame and
+  // loses a scroll to an anchor below.
+  return <div ref={elRef} style={{ minHeight: height }} />
 }
