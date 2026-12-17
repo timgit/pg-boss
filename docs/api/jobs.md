@@ -928,9 +928,10 @@ Finds jobs in a queue. Returns jobs with all metadata in creation order, oldest 
 
 * **orderBy**, object
 
-  Set one field, `createdOn` or `startedOn`, to `asc` or `desc`.
+  Set one field, `createdOn`, `startedOn` or `completedOn`, to `asc` or `desc`.
   Defaults to `{ createdOn: 'asc' }`. Ties use the job id in the same direction.
   When ordering by start time, jobs without one come last in either direction.
+  Ordering by completion time returns only finished jobs, which are those in the `completed`, `failed` or `cancelled` state.
 
 * **limit**, int, *default: 1000*
 
@@ -939,7 +940,7 @@ Finds jobs in a queue. Returns jobs with all metadata in creation order, oldest 
 * **after**, string
 
   The id of the last job of the previous page. Keep `where` and `orderBy` the same on each page.
-  Rejects if the job no longer exists.
+  Rejects if the job no longer exists. With `completedOn`, it also rejects if the job has no completion time, which happens when the job was retried or resumed after the previous page.
 
   A job's start time is set each time a worker fetches it, retries included. Paging by `startedOn` through a queue that workers are fetching from can return a job twice or skip it.
 
@@ -956,6 +957,7 @@ Each call reads jobs from the queue's table. A [partitioned queue](./queues.md#c
 | `state` or `data` | Jobs in creation order through the same index, until `limit` of them match. A filter few jobs match can read the whole table. |
 | Top-level `key` with `queued: true` | Only the queued jobs with that key, through an index. |
 | `singletonKey` in `where` | The whole table. |
+| `orderBy: { completedOn }` | Finished jobs in completion order, through an index on completion time, until `limit` of them match the filters. |
 | `orderBy: { startedOn }` | The whole table, sorted on every page. |
 
 **Examples**
@@ -981,6 +983,13 @@ const [lastRun] = await boss.findJobs('sync', {
   where: { state: 'completed', data: { schedule: 'hourly' } },
   orderBy: { startedOn: 'desc' },
   limit: 1
+})
+
+// The 20 most recent failures
+const failures = await boss.findJobs('my-queue', {
+  where: { state: 'failed' },
+  orderBy: { completedOn: 'desc' },
+  limit: 20
 })
 
 // Every job, 500 at a time
