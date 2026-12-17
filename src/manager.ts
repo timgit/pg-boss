@@ -313,13 +313,9 @@ class Manager extends EventEmitter implements types.EventsMixin {
   queues: Record<string, types.QueueResult> | null
   pendingOffWorkCleanups: Set<Promise<any>>
   #spies: Map<string, JobSpy>
-  // Job ids a transactional handler settled itself through the transaction it was handed, keyed on
-  // that transaction's db. #processJobs reads it to interpret its own completion; see the check
-  // there. Weak because the key is the transaction, so an entry goes away with it.
-  #handlerSettledJobs: WeakMap<types.IDatabase, Set<string>>
-  // The retryCount each job of a transactional batch was claimed at, keyed by the transaction the
-  // handler was handed, so the handler's own settles through it can be fenced (#handlerAttempts).
-  #handlerClaims: WeakMap<types.IDatabase, Map<string, number>>
+  // Job ids are unique within a queue. Each transaction tracks the retryCount of each claim
+  // and the ids the handler settled in that queue. The weak keys let the batch go with the transaction.
+  #handlerClaims: WeakMap<types.IDatabase, { name: string, attempts: Map<string, number>, settled: Set<string> }>
   // Which GUC this server bounds a transaction with, resolved on the first transactional batch and
   // kept for the life of the process. Resolving to null means neither is recognised, or the probe
   // itself failed; a failed probe clears the memo and sets the instant before which no batch asks
@@ -360,7 +356,6 @@ class Manager extends EventEmitter implements types.EventsMixin {
     this.queues = {}
     this.pendingOffWorkCleanups = new Set()
     this.#spies = new Map()
-    this.#handlerSettledJobs = new WeakMap()
     this.#handlerClaims = new WeakMap()
     this.#transactionTimeoutGuc = null
     this.#transactionTimeoutProbeRetryAt = 0
@@ -866,11 +861,13 @@ class Manager extends EventEmitter implements types.EventsMixin {
         const timeoutGuc = timeoutMs > 0 ? await this.#resolveTransactionTimeoutGuc() : null
 
         transaction = await this.db.beginTransaction!()
-        // The handler's view shares these, so a settle it runs on { db: tx } is still recognized and fenced.
-        const settled = new Set<string>()
-        const claims = new Map(jobs.map(job => [job.id, job.retryCount]))
+        const claims = {
+          name,
+          attempts: new Map(jobs.map(job => [job.id, job.retryCount])),
+          settled: new Set<string>()
+        }
+        // The handler gets the untracked view. Settlements on { db: tx } must use the same claims.
         for (const db of [transaction.db, untracked(transaction.db)]) {
-          this.#handlerSettledJobs.set(db, settled)
           this.#handlerClaims.set(db, claims)
         }
 
@@ -1214,48 +1211,38 @@ class Manager extends EventEmitter implements types.EventsMixin {
   // The ids the handler settled through its transaction. Taken rather than read, so the completion
   // pg-boss runs next on the same transaction does not add itself to the set.
   #takeHandlerSettles (transaction: types.TransactionHandle): Set<string> {
-    const settled = this.#handlerSettledJobs.get(transaction.db) ?? new Set<string>()
-    this.#handlerSettledJobs.delete(transaction.db)
-    this.#handlerSettledJobs.delete(untracked(transaction.db))
+    const settled = this.#handlerClaims.get(transaction.db)?.settled ?? new Set<string>()
+    this.#handlerClaims.delete(transaction.db)
+    this.#handlerClaims.delete(untracked(transaction.db))
     return settled
   }
 
-  // Records a settle a transactional handler ran through the transaction it was handed. A no-op for
-  // every other caller: only a transaction #processJobs opened is in the map.
-  //
-  // Records the ids the statement touched rather than the ids it was asked about, because the two
-  // differ in both directions. complete() on a job a peer already moved out of `active` updates no
-  // rows, and recording that as the handler's settle would account for a job nobody settled and let
-  // the batch commit, which is the duplicate #assertClaimHeld exists to stop. A handler that
-  // settles part of its own batch first then asks about all of it lands short for the opposite
-  // reason, and reading that as a lost claim would throw away a batch that did what it was asked.
-  // The count alone cannot tell those apart; the ids can, and the statement already returns them.
-  #trackHandlerSettle (options: types.ConnectionOptions, response: types.CommandResponse) {
-    const settled = options.db && this.#handlerSettledJobs.get(options.db)
+  // A short count can mean a peer took a claim or the handler already settled part of the batch.
+  // Only the returned ids tell us which jobs this statement settled. Counting every requested id
+  // could hide a lost claim from #assertClaimHeld and let the handler commit duplicate writes.
+  #trackHandlerSettle (name: string, options: types.ConnectionOptions, response: types.CommandResponse) {
+    const claims = options.db && this.#handlerClaims.get(options.db)
 
-    if (!settled) return
+    if (claims?.name !== name) return
 
-    // Without the ids there is no way to attribute a short count, so fall back to the all-or-nothing
-    // reading: a full settle is the handler's, anything less is left for #assertClaimHeld to judge.
+    // Without returned ids, only a full count accounts for every requested job.
+    // Leave a partial result for #assertClaimHeld to check.
     const landed = response.settled ?? (response.affected < response.requested ? [] : response.jobs)
 
     for (const id of landed) {
-      settled.add(id)
+      claims.settled.add(id)
     }
   }
 
-  // The attempt fence for a transactional handler settling its own batch through the transaction it
-  // was handed. Those settles go through the public complete(), fail(), cancel() and deleteJob(),
-  // which carry no fence of their own, and #assertClaimHeld counts whatever they touch as the
-  // handler's: unfenced, a handler whose claim lapsed would settle the newer attempt, the counts would
-  // agree, and the transaction would commit. Only when every id is one of the batch's; a settle that
-  // reaches beyond the batch is not a claim this worker holds, so there is nothing to fence it to.
-  #handlerAttempts (options: types.ConnectionOptions, ids: string[]): number[] | undefined {
+  // A stale handler could settle a newer attempt by id and pass #assertClaimHeld.
+  // Supply the claimed retry counts only when every id belongs to this batch.
+  // The same id in another queue has its own retry count.
+  #handlerAttempts (name: string, options: types.ConnectionOptions, ids: string[]): number[] | undefined {
     const claims = options.db && this.#handlerClaims.get(options.db)
 
-    if (!claims || !ids.every(id => claims.has(id))) return undefined
+    if (claims?.name !== name || !ids.every(id => claims.attempts.has(id))) return undefined
 
-    return ids.map(id => claims.get(id)!)
+    return ids.map(id => claims.attempts.get(id)!)
   }
 
   async start () {
@@ -2922,7 +2909,7 @@ class Manager extends EventEmitter implements types.EventsMixin {
     Attorney.assertQueueName(name)
     const db = this.assertDb(options)
     const { ids, attempts: fetched } = this.mapAttemptArg(id, 'complete')
-    const attempts = fetched ?? this.#handlerAttempts(options, ids)
+    const attempts = fetched ?? this.#handlerAttempts(name, options, ids)
 
     return this.#telemetry.settle('complete', name, ids, async () => {
       const { table } = await this.getQueueCache(name)
@@ -2940,7 +2927,7 @@ class Manager extends EventEmitter implements types.EventsMixin {
         response = this.mapCommandResponse(ids, result)
       }
 
-      this.#trackHandlerSettle(options, response)
+      this.#trackHandlerSettle(name, options, response)
 
       return response
     })
@@ -2971,7 +2958,7 @@ class Manager extends EventEmitter implements types.EventsMixin {
     Attorney.assertQueueName(name)
     const db = this.assertDb(options)
     const { ids, attempts: fetched } = this.mapAttemptArg(id, 'fail')
-    const attempts = fetched ?? this.#handlerAttempts(options, ids)
+    const attempts = fetched ?? this.#handlerAttempts(name, options, ids)
 
     return this.#telemetry.settle('fail', name, ids, async () => {
       const { table } = await this.getQueueCache(name)
@@ -2990,7 +2977,7 @@ class Manager extends EventEmitter implements types.EventsMixin {
         response = this.mapCommandResponse(ids, result)
       }
 
-      this.#trackHandlerSettle(options, response)
+      this.#trackHandlerSettle(name, options, response)
 
       return response
     })
@@ -3194,7 +3181,7 @@ class Manager extends EventEmitter implements types.EventsMixin {
     Attorney.assertQueueName(name)
     const db = this.assertDb(options)
     const { ids, attempts: fetched } = this.mapAttemptArg(id, 'deleteJob')
-    const attempts = fetched ?? this.#handlerAttempts(options, ids)
+    const attempts = fetched ?? this.#handlerAttempts(name, options, ids)
 
     return this.#telemetry.settle('delete', name, ids, async () => {
       const { table } = await this.getQueueCache(name)
@@ -3204,7 +3191,7 @@ class Manager extends EventEmitter implements types.EventsMixin {
       await this.#reduceRetained(options, name, result, true)
       const response = this.mapCommandResponse(ids, result)
 
-      this.#trackHandlerSettle(options, response)
+      this.#trackHandlerSettle(name, options, response)
 
       return response
     })
@@ -3322,7 +3309,7 @@ class Manager extends EventEmitter implements types.EventsMixin {
     Attorney.assertQueueName(name)
     const db = this.assertDb(options)
     const { ids, attempts: fetched } = this.mapAttemptArg(id, 'cancel')
-    const attempts = fetched ?? this.#handlerAttempts(options, ids)
+    const attempts = fetched ?? this.#handlerAttempts(name, options, ids)
 
     return this.#telemetry.settle('cancel', name, ids, async () => {
       const { table } = await this.getQueueCache(name)
@@ -3331,7 +3318,7 @@ class Manager extends EventEmitter implements types.EventsMixin {
       const result = await db.executeSql(sql, attempts ? [name, ids, plans.attemptPairs(ids, attempts)] : [name, ids])
       const response = this.mapCommandResponse(ids, result)
 
-      this.#trackHandlerSettle(options, response)
+      this.#trackHandlerSettle(name, options, response)
 
       return response
     })

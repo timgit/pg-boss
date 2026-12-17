@@ -453,6 +453,39 @@ describeTransactional('transactional work', function () {
     expect(rows.length).toBe(1)
   })
 
+  it('should roll back a lost claim even when the handler completes the same id in another queue', async function () {
+    ctx.boss = await helper.start(ctx.bossConfig)
+    const boss = ctx.boss
+    const other = `${ctx.schema}_other`
+    const ledger = `${ctx.schema}.ledger`
+    const db = boss.getDb()
+
+    await db.executeSql(`CREATE TABLE ${ledger} (attempt int4)`)
+    await boss.createQueue(other)
+    const id = await boss.send(ctx.schema, {}, { retryLimit: 1, retryDelay: 0 })
+    helper.assertTruthy(id)
+    await boss.send(other, {}, { id })
+    await boss.fetch(other)
+
+    const affected: number[] = []
+    await boss.work(ctx.schema, { transactional: true, pollingIntervalSeconds: 0.5 }, async ([job], tx) => {
+      await tx.executeSql(`INSERT INTO ${ledger} VALUES ($1)`, [job.retryCount])
+      const result = await boss.complete(other, id, null, { db: tx })
+      affected.push(result.affected)
+
+      if (job.retryCount === 0) {
+        await boss.fail(ctx.schema, id)
+      }
+    })
+
+    await until(async () => (await boss.getJobById(ctx.schema, id))?.state === 'completed')
+
+    const { rows } = await db.executeSql(`SELECT attempt FROM ${ledger}`)
+    expect(rows).toEqual([{ attempt: 1 }])
+    expect(affected).toEqual([1, 1])
+    expect((await boss.getJobById(other, id))?.state).toBe('completed')
+  })
+
   it('should roll back when the handler settles a claim it no longer holds', async function () {
     ctx.boss = await helper.start(ctx.bossConfig)
 
