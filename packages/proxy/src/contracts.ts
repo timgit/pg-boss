@@ -118,11 +118,12 @@ export const UUID_INPUT = /^(?:\{[0-9a-fA-F]{4}(?:-?[0-9a-fA-F]{4}){7}\}|[0-9a-f
 
 export const findJobsStateSchema = z.enum(states)
 
-export const findJobsSortFieldSchema = z.enum(['createdOn', 'startedOn'])
+export const findJobsSortFieldSchema = z.enum(['createdOn', 'startedOn', 'completedOn'])
 export const findJobsSortDirectionSchema = z.enum(['asc', 'desc'])
 export const findJobsOrderSchema = z.union([
   z.strictObject({ createdOn: findJobsSortDirectionSchema }),
-  z.strictObject({ startedOn: findJobsSortDirectionSchema })
+  z.strictObject({ startedOn: findJobsSortDirectionSchema }),
+  z.strictObject({ completedOn: findJobsSortDirectionSchema })
 ])
 
 // Strict, because core throws on an unknown where key, and stripping one would widen the result.

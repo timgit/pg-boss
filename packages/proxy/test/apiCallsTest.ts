@@ -626,7 +626,8 @@ describe('proxy api routes', () => {
         where: { state: 'completed', data: { schedule: 'hourly' } }, orderBy: { startedOn: 'desc' }, limit: 1
       }],
       ['state=failed&id=1&key=k', { where: { state: 'failed', id: '1', singletonKey: 'k' } }],
-      ['key=k&queued=true', { key: 'k', queued: true }]
+      ['key=k&queued=true', { key: 'k', queued: true }],
+      ['state=failed&orderByField=completedOn&orderByDirection=desc', { where: { state: 'failed' }, orderBy: { completedOn: 'desc' } }]
     ]
 
     for (const [query, options] of cases) {
@@ -644,7 +645,7 @@ describe('proxy api routes', () => {
       'state=running',
       'orderByField=startedOn',
       'orderByDirection=desc',
-      'orderByField=completedOn&orderByDirection=desc',
+      'orderByField=retainedOn&orderByDirection=desc',
       'orderByField=startedOn&orderByDirection=sideways',
       'state=created&queued=true'
     ]) {
@@ -662,7 +663,7 @@ describe('proxy api routes', () => {
 
     expect(params).toEqual(expect.arrayContaining([
       expect.objectContaining({ name: 'state', in: 'query', required: false, schema: { type: 'string', enum: ['created', 'retry', 'active', 'completed', 'cancelled', 'failed'] } }),
-      expect.objectContaining({ name: 'orderByField', in: 'query', required: false, schema: { type: 'string', enum: ['createdOn', 'startedOn'] } }),
+      expect.objectContaining({ name: 'orderByField', in: 'query', required: false, schema: { type: 'string', enum: ['createdOn', 'startedOn', 'completedOn'] } }),
       expect.objectContaining({ name: 'orderByDirection', in: 'query', required: false, schema: { type: 'string', enum: ['asc', 'desc'] } })
     ]))
   })
@@ -766,6 +767,7 @@ describe('proxy api routes', () => {
     expect(findJobsOptionsSchema.safeParse({ where: { state: 'running' } }).success).toBe(false)
     expect(findJobsOptionsSchema.safeParse({ orderBy: { createdOn: 'asc', startedOn: 'desc' } }).success).toBe(false)
     expect(findJobsOptionsSchema.safeParse({ orderBy: {} }).success).toBe(false)
+    expect(findJobsOptionsSchema.safeParse({ orderBy: { completedOn: 'desc' } }).success).toBe(true)
   })
 
   it('findJobsOptionsSchema takes the limit and after core accepts', () => {
