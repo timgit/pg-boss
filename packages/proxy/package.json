@@ -42,7 +42,7 @@
     "@logtape/hono": "^2.4.3",
     "@logtape/logtape": "^2.4.3",
     "hono": "^4.13.27",
-    "pg-boss": "^12.40.0",
+    "pg-boss": "^12.43.0",
     "zod": "^4.6.7"
   },
   "devDependencies": {
