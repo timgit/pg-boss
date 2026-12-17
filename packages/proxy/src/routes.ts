@@ -411,7 +411,7 @@ export const getMethods: RouteEntry[] = [
     } else {
       options.where = { ...filters, state: q.state }
     }
-    if (q.orderByField !== undefined) {
+    if (q.orderByField === 'createdOn' || q.orderByField === 'startedOn' || q.orderByField === 'completedOn') {
       options.orderBy = { [q.orderByField]: q.orderByDirection }
     }
     if (q.limit !== undefined) options.limit = q.limit
