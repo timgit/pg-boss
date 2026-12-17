@@ -579,10 +579,6 @@ class Timekeeper extends EventEmitter implements types.EventsMixin {
   }
 
   async start () {
-    // As bam and the navigator do. Without it a second start takes a second reading and arms a
-    // second cron timer and a second skew chain over the fields holding the first, which stop()
-    // then cannot reach: the orphans keep polling until the process ends. The flag is set before
-    // the first await below, so two concurrent calls cannot both get through.
     if (!this.stopped) return
 
     this.stopped = false
@@ -591,20 +587,22 @@ class Timekeeper extends EventEmitter implements types.EventsMixin {
     this.sendWarned.clear()
     this.cursorHint.clear()
 
-    await this.cacheClockSkew()
+    try {
+      await this.cacheClockSkew()
 
-    // Kept until v13 without a worker. Releases before 12.40 queue occurrences on it during a
-    // rolling upgrade, the cron statement files completed rows on it, and the pass drains it.
-    await this.manager.createQueue(QUEUES.SEND_IT)
+      // Releases before 12.40 queue occurrences here during a rolling upgrade.
+      // Keep the queue until v13. The cron pass drains it without a worker.
+      await this.manager.createQueue(QUEUES.SEND_IT)
 
-    setImmediate(() => this.onCron())
-
-    this.cronMonitorTimer = new ClaimTimer(this.config.clock, this.config.cronMonitorIntervalSeconds!, () => this.onCron())
-    this.cronMonitorTimer.start()
-    this.scheduleSkewMonitor()
-
-    // The grid the per-second evaluation ticks on, armed by a won claim.
-    this.secondTickOrigin = this.config.clock.now()
+      this.cronMonitorTimer = new ClaimTimer(this.config.clock, this.config.cronMonitorIntervalSeconds!, () => this.onCron())
+      this.cronMonitorTimer.start()
+      this.scheduleSkewMonitor()
+      this.secondTickOrigin = this.config.clock.now()
+      setImmediate(() => this.onCron())
+    } catch (error) {
+      await this.stop()
+      throw error
+    }
   }
 
   async stop () {
