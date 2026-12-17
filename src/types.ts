@@ -882,12 +882,21 @@ export type FindJobsOrder =
   | { createdOn: FindJobsSortDirection; startedOn?: never }
   | { startedOn: FindJobsSortDirection; createdOn?: never }
 
+/**
+ * Conditions on the returned job's own properties. Every condition must match, and an unknown key throws.
+ * @see https://pgboss.io/api/jobs#findjobs-name-options
+ */
 export interface FindJobsWhere {
+  /** Only return the job with this id. */
   id?: string;
-  key?: string;
+  /** Only return jobs with this singleton key. */
+  singletonKey?: string;
+  /** Only return jobs whose payload contains this object. */
   data?: object;
-  queued?: boolean;
-  /** Only return jobs in this state. */
+  /**
+   * Only return jobs in this state.
+   * @see https://pgboss.io/api/jobs#findjobs-name-options
+   */
   state?: keyof JobStates;
 }
 
@@ -896,7 +905,10 @@ export interface FindJobsOptions extends ConnectionOptions {
   key?: string;
   data?: object;
   queued?: boolean;
-  /** Filter jobs. A nested filter takes precedence over the same top-level filter. */
+  /**
+   * Filter jobs by their own properties. Throws when combined with the top-level `id`, `key`, `data` or `queued`.
+   * @see https://pgboss.io/api/jobs#findjobs-name-options
+   */
   where?: FindJobsWhere;
   /**
    * Order by creation or start time. Defaults to creation time ascending.

@@ -42,6 +42,11 @@ const DELETE_QUEUE_MAX_DELAY_MS = 400
 // much room it actually has, since each handler in flight holds a connection of its own.
 const DEFAULT_POOL_MAX = 10
 
+// A where key the method doesn't read would widen the result to the whole queue, which a caller
+// deleting or redriving the found jobs wouldn't notice. Unknown keys throw instead.
+const FIND_JOBS_WHERE_FIELDS: string[] = ['id', 'singletonKey', 'data', 'state'] satisfies Array<keyof types.FindJobsWhere>
+const FIND_JOBS_TOP_LEVEL_FILTERS = ['id', 'key', 'data', 'queued'] as const
+
 const WARNING_TYPES = {
   TRANSACTIONAL_POOL_HEADROOM: 'transactional_pool_headroom',
   TRANSACTION_TIMEOUT_PROBE: 'transaction_timeout_probe',
@@ -3831,14 +3836,21 @@ class Manager extends EventEmitter implements types.EventsMixin {
 
     const { where, after, orderBy } = options
     assert(where === undefined || (where !== null && typeof where === 'object' && !Array.isArray(where)), 'findJobs: where must be an object')
-    const id = where?.id ?? options.id
-    const key = where?.key ?? options.key
-    const data = where?.data ?? options.data
-    const queued = where?.queued ?? options.queued ?? false
+    if (where !== undefined) {
+      for (const field of Object.keys(where)) {
+        assert(FIND_JOBS_WHERE_FIELDS.includes(field), `findJobs: unknown where key ${field} (accepted: ${FIND_JOBS_WHERE_FIELDS.join(', ')})`)
+      }
+      const mixed = FIND_JOBS_TOP_LEVEL_FILTERS.filter(option => options[option] !== undefined)
+      assert(mixed.length === 0, `findJobs: where can't be combined with the top-level ${mixed.join(', ')}`)
+    }
+    const id = where ? where.id : options.id
+    const key = where ? where.singletonKey : options.key
+    const data = where ? where.data : options.data
+    const queued = where ? false : options.queued ?? false
     const state = where?.state
     const limit = Attorney.assertListLimit('findJobs', options.limit)
     Attorney.assertListAfter('findJobs', after, true)
-    assert(state === undefined || Object.hasOwn(plans.JOB_STATES, state), 'findJobs: invalid job state')
+    assert(state === undefined || Object.hasOwn(plans.JOB_STATES, state), `findJobs: invalid job state (accepted: ${Object.keys(plans.JOB_STATES).join(', ')})`)
 
     let orderField: types.FindJobsSortField | undefined
     let orderDirection: types.FindJobsSortDirection | undefined

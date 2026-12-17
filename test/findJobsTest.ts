@@ -290,23 +290,54 @@ describe('findJobs', function () {
     expect((await ctx.boss.findJobs(ctx.schema, { orderBy, after: second })).map(job => job.id)).toEqual([first])
   })
 
-  it('takes nested filters first and falls back to the other top-level filters', async function () {
+  it('should filter by where on id, singletonKey, data and state together', async function () {
     ctx.boss = await helper.start(ctx.bossConfig)
 
     const job = (await ctx.boss.send(ctx.schema, { source: 'nested' }, { singletonKey: 'kept' }))!
-    const other = (await ctx.boss.send(ctx.schema, { source: 'nested' }, { singletonKey: 'other' }))!
+    await ctx.boss.send(ctx.schema, { source: 'nested' }, { singletonKey: 'other' })
     await ctx.boss.fetch(ctx.schema, { batchSize: 2 })
-    const options = {
-      id: other,
-      key: 'kept',
-      data: { source: 'legacy' },
-      queued: true,
-      where: { id: job, data: { source: 'nested' }, queued: false, state: 'active' }
-    } as const
+    const where = { id: job, singletonKey: 'kept', data: { source: 'nested' }, state: 'active' } as const
 
-    expect((await ctx.boss.findJobs(ctx.schema, options)).map(job => job.id)).toEqual([job])
-    expect(await ctx.boss.findJobs(ctx.schema, { ...options, key: 'other' })).toEqual([])
-    expect(await ctx.boss.findJobs(ctx.schema, { ...options, where: { ...options.where, queued: true } })).toEqual([])
+    expect((await ctx.boss.findJobs(ctx.schema, { where })).map(job => job.id)).toEqual([job])
+    expect(await ctx.boss.findJobs(ctx.schema, { where: { ...where, singletonKey: 'other' } })).toEqual([])
+    expect(await ctx.boss.findJobs(ctx.schema, { where: { ...where, state: 'created' } })).toEqual([])
+  })
+
+  it('should match an active job by singletonKey in where, which the top-level key with queued would not', async function () {
+    ctx.boss = await helper.start(ctx.bossConfig)
+
+    const job = (await ctx.boss.send(ctx.schema, null, { singletonKey: 'k' }))!
+    await ctx.boss.fetch(ctx.schema)
+
+    expect((await ctx.boss.findJobs(ctx.schema, { where: { singletonKey: 'k' } })).map(job => job.id)).toEqual([job])
+    expect(await ctx.boss.findJobs(ctx.schema, { key: 'k', queued: true })).toEqual([])
+  })
+
+  it('should ignore where keys whose value is undefined', async function () {
+    ctx.boss = await helper.start(ctx.bossConfig)
+
+    const job = (await ctx.boss.send(ctx.schema))!
+
+    expect((await ctx.boss.findJobs(ctx.schema, { where: { id: undefined, singletonKey: undefined } })).map(job => job.id)).toEqual([job])
+  })
+
+  it('should reject an unknown where key and name it', async function () {
+    ctx.boss = await helper.start(ctx.bossConfig)
+
+    await ctx.boss.send(ctx.schema, null, { singletonKey: 'k' })
+
+    for (const key of ['key', 'queued', 'singleton_key', 'completedOn']) {
+      await expect(ctx.boss.findJobs(ctx.schema, { where: { [key]: 'k' } as never })).rejects.toThrow(`findJobs: unknown where key ${key}`)
+    }
+  })
+
+  it('should reject where combined with a top-level filter', async function () {
+    ctx.boss = await helper.start(ctx.bossConfig)
+
+    for (const options of [{ key: 'k' }, { id: '00000000-0000-4000-8000-000000000000' }, { data: {} }, { queued: false }, { queued: true, key: 'k' }]) {
+      await expect(ctx.boss.findJobs(ctx.schema, { ...options, where: {} })).rejects.toThrow('findJobs: where can\'t be combined with the top-level')
+    }
+    await expect(ctx.boss.findJobs(ctx.schema, { queued: true, key: 'k', where: {} })).rejects.toThrow('top-level key, queued')
   })
 
   it('rejects invalid nested filters and sort orders', async function () {
@@ -316,7 +347,7 @@ describe('findJobs', function () {
       await expect(ctx.boss.findJobs(ctx.schema, { orderBy: orderBy as never })).rejects.toThrow('findJobs: orderBy')
     }
     await expect(ctx.boss.findJobs(ctx.schema, { where: [] as never })).rejects.toThrow('findJobs: where')
-    await expect(ctx.boss.findJobs(ctx.schema, { where: { state: 'unknown' as never } })).rejects.toThrow('findJobs: invalid job state')
+    await expect(ctx.boss.findJobs(ctx.schema, { where: { state: 'unknown' as never } })).rejects.toThrow('findJobs: invalid job state (accepted: created, retry')
   })
 
   it('should combine all filters together', async function () {
