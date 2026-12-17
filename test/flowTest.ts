@@ -6,6 +6,8 @@ import { delay } from '../src/tools.ts'
 import { ctx } from './hooks.ts'
 import { PgBoss, states } from '../src/index.ts'
 import * as plans from '../src/plans.ts'
+import Manager from '../src/manager.ts'
+import * as Attorney from '../src/attorney.ts'
 
 describe('flows', function () {
   it('should block a job until its parent completes', async function () {
@@ -252,8 +254,8 @@ describe('flows', function () {
     const db = await helper.getDb()
 
     try {
-      const select = plans.selectBlockingParents(ctx.schema, queue.table, [ctx.schema], [ctx.schema])
-      expect((await db.executeSql(select.text, select.values)).rows).toHaveLength(0)
+      const manager = new Manager(db, Attorney.getConfig({ ...ctx.bossConfig, supervise: false }))
+      expect(await manager.resolveFlowJobsDistributed(queue.table, [ctx.schema], [ctx.schema])).toBe(0)
 
       const audit = plans.resolveFlowJobs(ctx.schema, queue.table, [ctx.schema], [ctx.schema])
       expect(Number((await db.executeSql(audit.text, audit.values)).rows[0].resolved)).toBe(0)
