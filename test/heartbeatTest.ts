@@ -318,6 +318,53 @@ describe('heartbeat', function () {
     expect(errors.length).toBeGreaterThan(0)
   })
 
+  it('should wait for a heartbeat already running before settling the batch', async function () {
+    ctx.boss = await helper.start({ ...ctx.bossConfig, noDefault: true })
+
+    await ctx.boss.createQueue(ctx.schema, { heartbeatSeconds: 10 })
+
+    const jobId = await ctx.boss.send(ctx.schema)
+    assertTruthy(jobId)
+
+    const boss = ctx.boss
+    const touch = Manager.prototype.touch
+    let touchStarted!: () => void
+    const started = new Promise<void>(resolve => { touchStarted = resolve })
+    const seen: (string | undefined)[] = []
+    let touchRecorded!: () => void
+    const recorded = new Promise<void>(resolve => { touchRecorded = resolve })
+
+    // Each touch waits up to a second for the job to leave active, then records the state it finds.
+    // A settle that runs beside the touch completes the job inside that window.
+    const spy = vi.spyOn(Manager.prototype, 'touch').mockImplementation(async function (this: Manager, ...args: Parameters<Manager['touch']>) {
+      touchStarted()
+      for (let i = 0; i < 10 && (await boss.getJobById(ctx.schema, jobId))?.state === 'active'; i++) {
+        await delay(100)
+      }
+      seen.push((await boss.getJobById(ctx.schema, jobId))?.state)
+      touchRecorded()
+      return touch.apply(this, args)
+    })
+
+    await ctx.boss.work(ctx.schema, { heartbeatRefreshSeconds: 0.1, perJobResults: true }, async (jobs) => {
+      await started
+      return jobs.map(job => ({ id: job.id, status: 'completed' as const }))
+    })
+
+    for (let i = 0; i < 50 && (await ctx.boss.getJobById(ctx.schema, jobId))?.state !== 'completed'; i++) {
+      await delay(100)
+    }
+
+    await recorded
+    spy.mockRestore()
+
+    const job = await ctx.boss.getJobById(ctx.schema, jobId)
+    assertTruthy(job)
+    expect(job.state).toBe('completed')
+    expect(seen.length).toBeGreaterThan(0)
+    expect(seen.every(state => state === 'active')).toBe(true)
+  })
+
   it('should reject invalid heartbeatSeconds on createQueue', async function () {
     ctx.boss = await helper.start({ ...ctx.bossConfig, noDefault: true })
 
