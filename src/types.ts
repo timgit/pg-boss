@@ -73,7 +73,10 @@ export interface ListenHandle {
 }
 
 export interface TransactionHandle {
-  /** Runs statements inside the transaction. Pass it as the `db` option on any pg-boss call. */
+  /**
+   * Runs statements inside the transaction, and rejects them once `commit()` or `rollback()` has
+   * been called. Pass it as the `db` option on any pg-boss call.
+   */
   db: IDatabase;
   /**
    * Commits and releases the underlying connection. Rejects if the commit fails, or if the
