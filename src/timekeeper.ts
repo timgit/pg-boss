@@ -579,6 +579,10 @@ class Timekeeper extends EventEmitter implements types.EventsMixin {
   }
 
   async start () {
+    // As bam and the navigator do. Without it a second start takes a second reading and arms a
+    // second cron timer and a second skew chain over the fields holding the first, which stop()
+    // then cannot reach. The flag is set before the first await below, which keeps two concurrent
+    // calls from both getting through. A start that fails resets it through stop().
     if (!this.stopped) return
 
     this.stopped = false
@@ -597,6 +601,8 @@ class Timekeeper extends EventEmitter implements types.EventsMixin {
       this.cronMonitorTimer = new ClaimTimer(this.config.clock, this.config.cronMonitorIntervalSeconds!, () => this.onCron())
       this.cronMonitorTimer.start()
       this.scheduleSkewMonitor()
+
+      // The grid the per-second evaluation ticks on, armed by a won claim.
       this.secondTickOrigin = this.config.clock.now()
       setImmediate(() => this.onCron())
     } catch (error) {
