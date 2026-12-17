@@ -19,13 +19,18 @@ import { JobSpy, type JobSpyInterface } from './spy.ts'
 import { persistWarning } from './warning.ts'
 import Telemetry, { type TraceCarrier } from './telemetry.ts'
 
-// The waits before each retry of a worker's complete() or fail() that lost its connection.
+// The waits before each retry of a worker's complete() or fail() that lost its connection or a deadlock.
 const SETTLE_RETRY_DELAYS_MS = [250, 1000]
 
 const INTERNAL_QUEUES = Object.values(timekeeper.QUEUES).reduce<Record<string, string | undefined>>((acc, i) => ({ ...acc, [i]: i }), {})
 
 // postgres: current transaction is aborted, commands ignored until end of transaction block
 const TRANSACTION_ABORTED = '25P02'
+
+// Bun.SQL reports the SQLSTATE in errno, and its own code in code.
+function isDeadlock (err: any): boolean {
+  return err?.code === plans.PG_ERROR.deadlockDetected || err?.errno === plans.PG_ERROR.deadlockDetected
+}
 
 // serialization_failure, which CockroachDB raises for a transaction it has to restart.
 const SERIALIZATION_FAILURE = '40001'
@@ -533,16 +538,17 @@ class Manager extends EventEmitter implements types.EventsMixin {
     }
   }
 
-  // Runs a worker's complete() or fail() again when the connection it ran on went away. A retry
-  // checks out a connection the same way the first run did. Each one is fenced to the fetched
-  // attempt. A retry after a statement that landed before the drop therefore settles nothing. Any
+  // Runs a worker's complete() or fail() again when the connection it ran on went away, or when
+  // Postgres chose the statement as a deadlock victim. A retry checks out a connection the same way
+  // the first run did. Each one is fenced to the fetched attempt. A retry after a statement that
+  // landed before the drop therefore settles nothing, and a deadlock victim landed nothing. Any
   // other error, or the last retry's, is thrown.
   async #settleRetrying<R> (settle: () => Promise<R>): Promise<R> {
     for (let attempt = 0; ; attempt++) {
       try {
         return await settle()
       } catch (err) {
-        if (attempt >= SETTLE_RETRY_DELAYS_MS.length || !isConnectionError(err)) throw err
+        if (attempt >= SETTLE_RETRY_DELAYS_MS.length || !(isConnectionError(err) || isDeadlock(err))) throw err
 
         await delay(SETTLE_RETRY_DELAYS_MS[attempt])
       }

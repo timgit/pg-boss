@@ -22,7 +22,8 @@ export const PG_ERROR = {
   lockNotAvailable: '55P03',
   foreignKeyViolation: '23503',
   undefinedTable: '42P01',
-  checkViolation: '23514'
+  checkViolation: '23514',
+  deadlockDetected: '40P01'
 }
 
 export const DEFAULT_SCHEMA = 'pgboss'
