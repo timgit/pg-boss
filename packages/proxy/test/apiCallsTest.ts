@@ -623,8 +623,10 @@ describe('proxy api routes', () => {
       ['state=completed', { where: { state: 'completed' } }],
       ['orderByField=createdOn&orderByDirection=asc', { orderBy: { createdOn: 'asc' } }],
       ['state=completed&orderByField=startedOn&orderByDirection=desc&limit=1&dataKey=schedule&dataValue=hourly', {
-        where: { state: 'completed' }, data: { schedule: 'hourly' }, orderBy: { startedOn: 'desc' }, limit: 1
-      }]
+        where: { state: 'completed', data: { schedule: 'hourly' } }, orderBy: { startedOn: 'desc' }, limit: 1
+      }],
+      ['state=failed&id=1&key=k', { where: { state: 'failed', id: '1', singletonKey: 'k' } }],
+      ['key=k&queued=true', { key: 'k', queued: true }]
     ]
 
     for (const [query, options] of cases) {
@@ -643,7 +645,8 @@ describe('proxy api routes', () => {
       'orderByField=startedOn',
       'orderByDirection=desc',
       'orderByField=completedOn&orderByDirection=desc',
-      'orderByField=startedOn&orderByDirection=sideways'
+      'orderByField=startedOn&orderByDirection=sideways',
+      'state=created&queued=true'
     ]) {
       const res = await app.fetch(new Request(`http://local/api/findJobs?name=queue&${query}`))
       expect(res.status, query).toBe(400)
@@ -754,10 +757,12 @@ describe('proxy api routes', () => {
 
   it('validates nested findJobs options and a single sort field', () => {
     expect(findJobsOptionsSchema.safeParse({
-      data: { source: 'legacy' },
-      where: { state: 'completed', data: { schedule: 'hourly' } },
+      where: { state: 'completed', singletonKey: 'k', data: { schedule: 'hourly' } },
       orderBy: { startedOn: 'desc' }
     }).success).toBe(true)
+    expect(findJobsOptionsSchema.safeParse({ where: { key: 'k' } }).success).toBe(false)
+    expect(findJobsOptionsSchema.safeParse({ where: { queued: true } }).success).toBe(false)
+    expect(findJobsOptionsSchema.safeParse({ data: { source: 'legacy' }, where: { state: 'completed' } }).success).toBe(false)
     expect(findJobsOptionsSchema.safeParse({ where: { state: 'running' } }).success).toBe(false)
     expect(findJobsOptionsSchema.safeParse({ orderBy: { createdOn: 'asc', startedOn: 'desc' } }).success).toBe(false)
     expect(findJobsOptionsSchema.safeParse({ orderBy: {} }).success).toBe(false)

@@ -125,20 +125,26 @@ export const findJobsOrderSchema = z.union([
   z.strictObject({ startedOn: findJobsSortDirectionSchema })
 ])
 
-const findJobsFilterShape = {
+// Strict, because core throws on an unknown where key, and stripping one would widen the result.
+export const findJobsWhereSchema = z.strictObject({
+  id: z.string().optional(),
+  singletonKey: z.string().optional(),
+  data: jsonRecordSchema.optional(),
+  state: findJobsStateSchema.optional()
+})
+
+// These bounds and the where rule match the core checks.
+export const findJobsOptionsSchema = z.object({
   id: z.string().optional(),
   key: z.string().optional(),
   data: jsonRecordSchema.optional(),
-  queued: z.boolean().optional()
-}
-
-// These bounds match the core checks for limit and after.
-export const findJobsOptionsSchema = z.object({
-  ...findJobsFilterShape,
-  where: z.object({ ...findJobsFilterShape, state: findJobsStateSchema.optional() }).optional(),
+  queued: z.boolean().optional(),
+  where: findJobsWhereSchema.optional(),
   orderBy: findJobsOrderSchema.optional(),
   limit: z.number().int().min(1).max(100000).optional(),
   after: z.string().regex(UUID_INPUT, 'must be a uuid').optional(),
+}).refine((o) => o.where === undefined || [o.id, o.key, o.data, o.queued].every((v) => v === undefined), {
+  message: 'where cannot be combined with the top-level id, key, data or queued'
 }) satisfies z.ZodType<types.HttpFindJobsOptions>
 
 // Shared by redrive and previewRedrive, which take the same filter and a limit. createdBefore
