@@ -907,6 +907,31 @@ describe('proxy api routes', () => {
     expect(body.ok).toBe(false)
   })
 
+  it('rejects an oversized chunked body, which has no content-length', async () => {
+    const { boss, calls } = createBossMock()
+    const { app } = await createProxyService({ options: {}, bossFactory: () => boss as any, bodyLimit: 100 })
+
+    const jsonBody = new TextEncoder().encode(JSON.stringify({ name: 'queue', data: { payload: 'x'.repeat(200) } }))
+    const body = new ReadableStream({
+      start (controller) {
+        controller.enqueue(jsonBody)
+        controller.close()
+      }
+    })
+    const request = new Request('http://local/api/send', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body,
+      duplex: 'half'
+    } as RequestInit)
+
+    expect(request.headers.get('content-length')).toBeNull()
+
+    const response = await app.fetch(request)
+    expect(response.status).toBe(413)
+    expect(calls.get('send')).toHaveLength(0)
+  })
+
   it('returns 400 for malformed POST body', async () => {
     const { boss } = createBossMock()
     const { app } = await createProxyService({ options: {}, bossFactory: () => boss as any })

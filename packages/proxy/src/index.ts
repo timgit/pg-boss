@@ -11,6 +11,7 @@ import {
   type ConstructorOptions
 } from 'pg-boss'
 import type { Context, MiddlewareHandler } from 'hono'
+import { bodyLimit } from 'hono/body-limit'
 import { basePath } from 'hono/route'
 import type { ContentfulStatusCode } from 'hono/utils/http-status'
 import {
@@ -240,15 +241,10 @@ export async function createProxyService (options: ProxyOptions): Promise<ProxyS
   }
 
   const maxBodySize = config.bodyLimit ?? 1024 * 1024
-  app.use(`${prefix}/*`, async (context, next) => {
-    if (context.req.method === 'POST') {
-      const contentLength = context.req.header('content-length')
-      if (contentLength && parseInt(contentLength, 10) > maxBodySize) {
-        return context.json({ ok: false, error: { message: `Request body too large (max ${maxBodySize} bytes)` } }, 413)
-      }
-    }
-    await next()
-  })
+  app.use(`${prefix}/*`, bodyLimit({
+    maxSize: maxBodySize,
+    onError: (context) => context.json({ ok: false, error: { message: `Request body too large (max ${maxBodySize} bytes)` } }, 413)
+  }))
 
   if (options.middleware) {
     const middlewares = Array.isArray(options.middleware) ? options.middleware : [options.middleware]
