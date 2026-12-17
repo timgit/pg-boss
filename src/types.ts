@@ -875,13 +875,37 @@ export interface GetWarningsOptions extends ListOptions {
   type?: WarningType;
 }
 
+export type FindJobsSortField = 'createdOn' | 'startedOn'
+export type FindJobsSortDirection = 'asc' | 'desc'
+
+export type FindJobsOrder =
+  | { createdOn: FindJobsSortDirection; startedOn?: never }
+  | { startedOn: FindJobsSortDirection; createdOn?: never }
+
+export interface FindJobsWhere {
+  id?: string;
+  key?: string;
+  data?: object;
+  queued?: boolean;
+  /** Only return jobs in this state. */
+  state?: keyof JobStates;
+}
+
 export interface FindJobsOptions extends ConnectionOptions {
   id?: string;
   key?: string;
   data?: object;
   queued?: boolean;
+  /** Filter jobs. A nested filter takes precedence over the same top-level filter. */
+  where?: FindJobsWhere;
   /**
-   * Most jobs to return, oldest first, from 1 to 100,000. Defaults to 1000.
+   * Order by creation or start time. Defaults to creation time ascending.
+   * Jobs without a start time sort last when ordering by start time.
+   * @see https://pgboss.io/api/jobs#findjobs-name-options
+   */
+  orderBy?: FindJobsOrder;
+  /**
+   * Most jobs to return, from 1 to 100,000. Defaults to 1000.
    * @see https://pgboss.io/api/jobs#findjobs-name-options
    */
   limit?: number;

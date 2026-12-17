@@ -904,7 +904,7 @@ Retrieves a job with all metadata by name and id.
 
 ### `findJobs(name, options)`
 
-Finds jobs in a queue by id, singleton key, data, or any combination of these. Returns an array of jobs with all metadata, oldest first.
+Finds jobs in a queue. Returns jobs with all metadata in creation order, oldest first, by default.
 
 **Arguments**
 - `name`: string, *required*
@@ -912,21 +912,22 @@ Finds jobs in a queue by id, singleton key, data, or any combination of these. R
 
 **options**
 
-* **id**, string
+* **where**, object
 
-  Finds a job by its id.
+  Combine these filters:
+  - `id`: The job ID.
+  - `key`: The singleton key.
+  - `data`: Match key-value pairs in the job payload.
+  - `queued`: Set to `true` to include only created or retry jobs. Defaults to `false`.
+  - `state`: Match one of `created`, `retry`, `active`, `completed`, `cancelled`, or `failed`.
 
-* **key**, string
+  The top-level `id`, `key`, `data`, and `queued` options still work. A filter in `where` takes precedence over the same top-level option.
 
-  Finds jobs by their singletonKey.
+* **orderBy**, object
 
-* **data**, object
-
-  Finds jobs whose data contains these key-value pairs (top-level matching only).
-
-* **queued**, bool, *default: false*
-
-  If `true`, returns only queued jobs (created or retry). If `false`, returns jobs in any state.
+  Set one field, `createdOn` or `startedOn`, to `asc` or `desc`.
+  Defaults to creation time ascending. Ties use job ID in the same direction.
+  When ordering by start time, jobs without one come last in either direction.
 
 * **limit**, int, *default: 1000*
 
@@ -934,8 +935,8 @@ Finds jobs in a queue by id, singleton key, data, or any combination of these. R
 
 * **after**, string
 
-  The id of the last job of the previous page, to read the next page. Rejects if that job no
-  longer exists.
+  The ID of the last job of the previous page. Keep the same filters and order on each page.
+  Rejects if the job no longer exists.
 
 * **db**, object, see notes in `send()`
 
@@ -943,19 +944,26 @@ Finds jobs in a queue by id, singleton key, data, or any combination of these. R
 
 ```js
 // Find by id
-const jobs = await boss.findJobs('my-queue', { id: 'abc-123' })
+const jobs = await boss.findJobs('my-queue', { where: { id: 'abc-123' } })
 
 // Find by singletonKey
-const jobs = await boss.findJobs('my-queue', { key: 'user-123' })
+const jobs = await boss.findJobs('my-queue', { where: { key: 'user-123' } })
 
 // Find by data
-const jobs = await boss.findJobs('my-queue', { data: { type: 'email' } })
+const jobs = await boss.findJobs('my-queue', { where: { data: { type: 'email' } } })
 
 // Find queued jobs only
-const jobs = await boss.findJobs('my-queue', { key: 'user-123', queued: true })
+const jobs = await boss.findJobs('my-queue', { where: { key: 'user-123', queued: true } })
 
 // At most 100 jobs from a large queue
-const jobs = await boss.findJobs('my-queue', { data: { type: 'email' }, limit: 100 })
+const jobs = await boss.findJobs('my-queue', { where: { data: { type: 'email' } }, limit: 100 })
+
+// Most recently started successful job for one recurring sync
+const [lastRun] = await boss.findJobs('sync', {
+  where: { state: 'completed', data: { schedule: 'hourly' } },
+  orderBy: { startedOn: 'desc' },
+  limit: 1
+})
 
 // Every job, 500 at a time
 let after
@@ -967,9 +975,7 @@ for (;;) {
 
 // Combine filters
 const jobs = await boss.findJobs('my-queue', {
-  key: 'user-123',
-  data: { type: 'email' },
-  queued: true
+  where: { key: 'user-123', data: { type: 'email' }, queued: true }
 })
 ```
 

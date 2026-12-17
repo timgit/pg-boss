@@ -3829,33 +3829,59 @@ class Manager extends EventEmitter implements types.EventsMixin {
   async findJobs<T>(name: string, options: types.FindJobsOptions = {}): Promise<types.JobWithMetadata<T>[]> {
     Attorney.assertQueueName(name)
 
-    const { id, key, data, queued = false, after } = options
+    const { where, after, orderBy } = options
+    assert(where === undefined || (where !== null && typeof where === 'object' && !Array.isArray(where)), 'findJobs: where must be an object')
+    const id = where?.id ?? options.id
+    const key = where?.key ?? options.key
+    const data = where?.data ?? options.data
+    const queued = where?.queued ?? options.queued ?? false
+    const state = where?.state
     const limit = Attorney.assertListLimit('findJobs', options.limit)
     Attorney.assertListAfter('findJobs', after, true)
+    assert(state === undefined || Object.hasOwn(plans.JOB_STATES, state), 'findJobs: invalid job state')
+
+    let orderField: types.FindJobsSortField | undefined
+    let orderDirection: types.FindJobsSortDirection | undefined
+    if (orderBy !== undefined) {
+      const entries = orderBy && typeof orderBy === 'object' ? Object.entries(orderBy) : []
+      const [field, direction] = entries[0] ?? []
+      assert(entries.length === 1 && (field === 'createdOn' || field === 'startedOn') &&
+        (direction === 'asc' || direction === 'desc'),
+      'findJobs: orderBy must specify one field (createdOn or startedOn) with direction asc or desc')
+      orderField = field
+      orderDirection = direction
+    }
 
     const db = this.assertDb(options)
 
     const { table } = await this.getQueueCache(name)
 
-    const sql = plans.findJobs(this.config.schema, table, {
-      byId: id !== undefined,
-      byKey: key !== undefined,
-      byData: data !== undefined,
-      queued,
-      after: after !== undefined
-    })
-
     const values: unknown[] = [name]
     if (id !== undefined) values.push(id)
     if (key !== undefined) values.push(key)
     if (data !== undefined) values.push(JSON.stringify(data))
+    if (state !== undefined) values.push(state)
 
+    let cursor: 'timed' | 'unstarted' | undefined
     if (after !== undefined) {
       // A job deleted since the previous page would otherwise end the list early without saying so.
-      const { rows: [anchor] } = await db.executeSql(plans.findJobsAnchor(this.config.schema, table), [name, after])
+      const { rows: [anchor] } = await db.executeSql(plans.findJobsAnchor(this.config.schema, table, orderField), [name, after])
       assert(anchor, 'findJobs: after names a row that no longer exists')
-      values.push(anchor.createdOn, after)
+      cursor = anchor.orderedAt === null ? 'unstarted' : 'timed'
+      if (cursor === 'timed') values.push(anchor.orderedAt)
+      values.push(after)
     }
+
+    const sql = plans.findJobs(this.config.schema, table, {
+      byId: id !== undefined,
+      byKey: key !== undefined,
+      byData: data !== undefined,
+      byState: state !== undefined,
+      queued,
+      orderField,
+      orderDirection,
+      cursor
+    })
 
     values.push(limit)
 

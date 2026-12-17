@@ -1,5 +1,5 @@
 import type * as types from './types.js'
-import { scheduleKinds, scheduleMissedPolicies, schedulePrecisions } from 'pg-boss'
+import { scheduleKinds, scheduleMissedPolicies, schedulePrecisions, states } from 'pg-boss'
 import { z } from 'zod'
 
 // ============== Base Types ==============
@@ -116,12 +116,27 @@ export const fetchOptionsSchema = z.object({
 // document would keep it as text after the `$`, and that pattern matches nothing.
 export const UUID_INPUT = /^(?:\{[0-9a-fA-F]{4}(?:-?[0-9a-fA-F]{4}){7}\}|[0-9a-fA-F]{4}(?:-?[0-9a-fA-F]{4}){7})$/
 
-// The bounds core asserts on limit and after.
-export const findJobsOptionsSchema = z.object({
+export const findJobsStateSchema = z.enum(states)
+
+export const findJobsSortFieldSchema = z.enum(['createdOn', 'startedOn'])
+export const findJobsSortDirectionSchema = z.enum(['asc', 'desc'])
+export const findJobsOrderSchema = z.union([
+  z.strictObject({ createdOn: findJobsSortDirectionSchema }),
+  z.strictObject({ startedOn: findJobsSortDirectionSchema })
+])
+
+const findJobsFilterShape = {
   id: z.string().optional(),
   key: z.string().optional(),
   data: jsonRecordSchema.optional(),
-  queued: z.boolean().optional(),
+  queued: z.boolean().optional()
+}
+
+// These bounds match the core checks for limit and after.
+export const findJobsOptionsSchema = z.object({
+  ...findJobsFilterShape,
+  where: z.object({ ...findJobsFilterShape, state: findJobsStateSchema.optional() }).optional(),
+  orderBy: findJobsOrderSchema.optional(),
   limit: z.number().int().min(1).max(100000).optional(),
   after: z.string().regex(UUID_INPUT, 'must be a uuid').optional(),
 }) satisfies z.ZodType<types.HttpFindJobsOptions>

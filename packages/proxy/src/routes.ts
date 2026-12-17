@@ -23,7 +23,10 @@ import {
   fetchResponseSchema,
   flowRequestSchema,
   flowResponseSchema,
+  findJobsSortDirectionSchema,
+  findJobsSortFieldSchema,
   findJobsResponseSchema,
+  findJobsStateSchema,
   getBamStatusResponseSchema,
   getReindexCommandsResponseSchema,
   getBlockedKeysResponseSchema,
@@ -240,10 +243,15 @@ const findJobsQuerySchema = z.object({
   queued: z.enum(['true', 'false']).transform((v) => v === 'true').optional(),
   dataKey: z.string().optional(),
   dataValue: z.string().optional(),
+  state: findJobsStateSchema.optional(),
+  orderByField: findJobsSortFieldSchema.optional(),
+  orderByDirection: findJobsSortDirectionSchema.optional(),
   limit: limitQuery,
   after: afterIdQuery
 }).refine((q) => !q.dataValue || q.dataKey, {
   message: 'dataKey is required when dataValue is provided'
+}).refine((q) => (q.orderByField === undefined) === (q.orderByDirection === undefined), {
+  message: 'orderByField and orderByDirection go together'
 })
 
 const blockedKeysQuerySchema = z.object({
@@ -393,6 +401,10 @@ export const getMethods: RouteEntry[] = [
     if (q.id) options.id = q.id
     if (q.key) options.key = q.key
     if (q.queued !== undefined) options.queued = q.queued
+    if (q.state !== undefined) options.where = { state: q.state }
+    if (q.orderByField === 'createdOn' || q.orderByField === 'startedOn') {
+      options.orderBy = { [q.orderByField]: q.orderByDirection }
+    }
     if (q.dataKey) options.data = { [q.dataKey as string]: q.dataValue ?? null }
     if (q.limit !== undefined) options.limit = q.limit
     if (q.after !== undefined) options.after = q.after

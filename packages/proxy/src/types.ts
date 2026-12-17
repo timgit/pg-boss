@@ -35,8 +35,9 @@ export type HttpScheduleOptions = Omit<types.ScheduleOptions, 'db'>
 
 export type HttpFetchOptions = Omit<types.FetchOptions, 'db'>
 
-export type HttpFindJobsOptions = Omit<types.FindJobsOptions, 'db' | 'data'> & {
+export type HttpFindJobsOptions = Omit<types.FindJobsOptions, 'db' | 'data' | 'where'> & {
   data?: HttpJsonRecord
+  where?: Omit<NonNullable<types.FindJobsOptions['where']>, 'data'> & { data?: HttpJsonRecord }
 }
 
 export type HttpRedrivePreviewOptions = Omit<types.RedrivePreviewOptions, 'db' | 'data'> & {
