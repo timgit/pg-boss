@@ -914,19 +914,22 @@ Finds jobs in a queue. Returns jobs with all metadata in creation order, oldest 
 
 * **where**, object
 
-  Combine these filters:
-  - `id`: The job ID.
-  - `key`: The singleton key.
-  - `data`: Match key-value pairs in the job payload.
-  - `queued`: Set to `true` to include only created or retry jobs. Defaults to `false`.
-  - `state`: Match one of `created`, `retry`, `active`, `completed`, `cancelled`, or `failed`.
+  Conditions on the job's own properties. Every condition must match.
+  - `id`: The job id.
+  - `singletonKey`: The singleton key.
+  - `data`: An object the job's payload must contain.
+  - `state`: One of `created`, `retry`, `active`, `completed`, `cancelled` or `failed`.
 
-  The top-level `id`, `key`, `data`, and `queued` options still work. A filter in `where` takes precedence over the same top-level option.
+  An unknown key throws, and so does passing `where` together with the top-level `id`, `key`, `data` or `queued` options.
+
+* **id**, **key**, **data**, **queued**
+
+  Top-level filters, used without `where`. `key` matches the singleton key. Set `queued` to `true` to include only `created` and `retry` jobs. `queued` defaults to `false`.
 
 * **orderBy**, object
 
   Set one field, `createdOn` or `startedOn`, to `asc` or `desc`.
-  Defaults to creation time ascending. Ties use job ID in the same direction.
+  Defaults to `{ createdOn: 'asc' }`. Ties use the job id in the same direction.
   When ordering by start time, jobs without one come last in either direction.
 
 * **limit**, int, *default: 1000*
@@ -935,10 +938,25 @@ Finds jobs in a queue. Returns jobs with all metadata in creation order, oldest 
 
 * **after**, string
 
-  The ID of the last job of the previous page. Keep the same filters and order on each page.
+  The id of the last job of the previous page. Keep `where` and `orderBy` the same on each page.
   Rejects if the job no longer exists.
 
+  A job's start time is set each time a worker fetches it, retries included. Paging by `startedOn` through a queue that workers are fetching from can return a job twice or skip it.
+
 * **db**, object, see notes in `send()`
+
+**Cost**
+
+Each call reads jobs from the queue's table. A [partitioned queue](./queues.md#createqueue-name-queue) has a table of its own. Every other queue's jobs share one table. A read of that whole table reads the jobs of every queue in it.
+
+| Filter or order | Rows read |
+|---|---|
+| No filter, in either creation order | Only the jobs returned, through an index on creation time. |
+| `id` | Only that job, through the primary key. |
+| `state` or `data` | Jobs in creation order through the same index, until `limit` of them match. A filter few jobs match can read the whole table. |
+| Top-level `key` with `queued: true` | Only the queued jobs with that key, through an index. |
+| `singletonKey` in `where` | The whole table. |
+| `orderBy: { startedOn }` | The whole table, sorted on every page. |
 
 **Examples**
 
@@ -947,13 +965,13 @@ Finds jobs in a queue. Returns jobs with all metadata in creation order, oldest 
 const jobs = await boss.findJobs('my-queue', { where: { id: 'abc-123' } })
 
 // Find by singletonKey
-const jobs = await boss.findJobs('my-queue', { where: { key: 'user-123' } })
+const jobs = await boss.findJobs('my-queue', { where: { singletonKey: 'user-123' } })
 
 // Find by data
 const jobs = await boss.findJobs('my-queue', { where: { data: { type: 'email' } } })
 
 // Find queued jobs only
-const jobs = await boss.findJobs('my-queue', { where: { key: 'user-123', queued: true } })
+const jobs = await boss.findJobs('my-queue', { key: 'user-123', queued: true })
 
 // At most 100 jobs from a large queue
 const jobs = await boss.findJobs('my-queue', { where: { data: { type: 'email' } }, limit: 100 })
@@ -975,7 +993,7 @@ for (;;) {
 
 // Combine filters
 const jobs = await boss.findJobs('my-queue', {
-  where: { key: 'user-123', data: { type: 'email' }, queued: true }
+  where: { singletonKey: 'user-123', data: { type: 'email' }, state: 'failed' }
 })
 ```
 

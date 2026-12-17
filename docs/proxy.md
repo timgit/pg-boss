@@ -70,7 +70,7 @@ To get the latest started job in the `completed` state, send:
 curl 'http://localhost:3000/api/findJobs?name=my-queue&state=completed&orderByField=startedOn&orderByDirection=desc&limit=1'
 ```
 
-Send `orderByField` and `orderByDirection` together. See [findJobs](./api/jobs.md#findjobs-name-options) for the accepted values and pagination rules.
+Send `orderByField` and `orderByDirection` together. `state` can't be combined with `queued`. See [findJobs](./api/jobs.md#findjobs-name-options) for the accepted values and pagination rules.
 
 ## Response format
 
