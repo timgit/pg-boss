@@ -278,6 +278,60 @@ describe('findJobs', function () {
     }
   })
 
+  it('should page through completion times with ties and microseconds, and leave out unfinished jobs', async function () {
+    ctx.boss = await helper.start(ctx.bossConfig)
+
+    const ids = Array.from({ length: 5 }, (_, i) => `20000000-0000-4000-8000-${String(i).padStart(12, '0')}`)
+    await ctx.boss.insert(ctx.schema, ids.map(id => ({ id })))
+    const db = ctx.boss.getDb()
+    const { table } = (await ctx.boss.getQueue(ctx.schema))!
+    for (const [id, time] of [
+      [ids[0], '2026-01-01T01:00:00.000001Z'],
+      [ids[1], '2026-01-01T01:00:00.000002Z'],
+      [ids[2], '2026-01-01T01:00:00.000002Z'],
+      [ids[3], '2026-01-01T01:00:00.000003Z']
+    ]) {
+      await db.executeSql(`update ${ctx.schema}.${table} set completed_on = $3::timestamptz, state = 'completed' where name = $1 and id = $2`, [ctx.schema, id, time])
+    }
+
+    for (const [direction, indexes] of [
+      ['asc', [0, 1, 2, 3]],
+      ['desc', [3, 2, 1, 0]]
+    ] as const) {
+      const orderBy = { completedOn: direction }
+      let after: string | undefined
+      for (const expectedIndex of indexes) {
+        const page = await ctx.boss.findJobs(ctx.schema, { orderBy, limit: 1, after })
+        expect(page.map(job => job.id)).toEqual([ids[expectedIndex]])
+        after = page[0].id
+      }
+      expect(await ctx.boss.findJobs(ctx.schema, { orderBy, limit: 1, after })).toEqual([])
+    }
+  })
+
+  it('should order completed, failed and cancelled jobs by completion time, and leave out retrying, resumed and queued jobs', async function () {
+    ctx.boss = await helper.start(ctx.bossConfig)
+
+    const completed = (await ctx.boss.send(ctx.schema))!
+    const failed = (await ctx.boss.send(ctx.schema, null, { retryLimit: 0 }))!
+    const retrying = (await ctx.boss.send(ctx.schema, null, { retryLimit: 1 }))!
+    const cancelled = (await ctx.boss.send(ctx.schema))!
+    const resumed = (await ctx.boss.send(ctx.schema))!
+    await ctx.boss.send(ctx.schema)
+    await ctx.boss.fetch(ctx.schema, { batchSize: 3 })
+    await ctx.boss.complete(ctx.schema, completed)
+    await ctx.boss.fail(ctx.schema, failed)
+    await ctx.boss.fail(ctx.schema, retrying)
+    await ctx.boss.cancel(ctx.schema, cancelled)
+    await ctx.boss.cancel(ctx.schema, resumed)
+    await ctx.boss.resume(ctx.schema, resumed)
+
+    const jobs = await ctx.boss.findJobs(ctx.schema, { orderBy: { completedOn: 'desc' } })
+    expect(jobs.map(job => job.id)).toEqual([cancelled, failed, completed])
+    await expect(ctx.boss.findJobs(ctx.schema, { orderBy: { completedOn: 'desc' }, after: resumed }))
+      .rejects.toThrow('findJobs: after names a job that has no completion time')
+  })
+
   it('should page by creation time in descending order', async function () {
     ctx.boss = await helper.start(ctx.bossConfig)
 
@@ -343,7 +397,7 @@ describe('findJobs', function () {
   it('rejects invalid nested filters and sort orders', async function () {
     ctx.boss = await helper.start(ctx.bossConfig)
 
-    for (const orderBy of [null, {}, { startedOn: 'asc', createdOn: 'desc' }, { createdOn: 'sideways' }, { completedOn: 'desc' }]) {
+    for (const orderBy of [null, {}, { startedOn: 'asc', createdOn: 'desc' }, { createdOn: 'sideways' }, { retainedOn: 'desc' }]) {
       await expect(ctx.boss.findJobs(ctx.schema, { orderBy: orderBy as never })).rejects.toThrow('findJobs: orderBy')
     }
     await expect(ctx.boss.findJobs(ctx.schema, { where: [] as never })).rejects.toThrow('findJobs: where')

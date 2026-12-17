@@ -5813,13 +5813,16 @@ export function assertMigration (schema: string, version: number) {
   return `SELECT version::int/(version::int-${version}) from ${schema}.version`
 }
 
-function findJobsOrderColumn (field?: FindJobsSortField): 'created_on' | 'started_on' {
-  return field === 'startedOn' ? 'started_on' : 'created_on'
+const FIND_JOBS_ORDER_COLUMNS = { createdOn: 'created_on', startedOn: 'started_on', completedOn: 'completed_on' } as const
+
+function findJobsOrderColumn (field?: FindJobsSortField) {
+  return FIND_JOBS_ORDER_COLUMNS[field ?? 'createdOn']
 }
 
-// The ID makes timestamp ties stable across pages. The default creation-time query can use
-// job_i15, or job_i17 for queued jobs by key. The extra bound on created_on lets CockroachDB
-// start the scan at the cursor. Start-time order sorts jobs with no start time last.
+// The id makes timestamp ties stable across pages. Creation-time order can use job_i15, or job_i17
+// for queued jobs by key. Completion-time order returns finished jobs only, which job_i16 holds.
+// The extra bound on the order column lets CockroachDB start the scan at the cursor. Start-time
+// order has no index, and sorts jobs with no start time last.
 export function findJobs (schema: string, table: string, options: {
   queued: boolean
   byKey: boolean
@@ -5863,14 +5866,18 @@ export function findJobs (schema: string, table: string, options: {
     whereConditions.push(`AND state = $${++paramIndex}::${schema}.job_state`)
   }
 
+  if (column === 'completed_on') {
+    whereConditions.push('AND completed_on IS NOT NULL')
+  }
+
   if (cursor === 'timed') {
     const timestamp = `$${++paramIndex}::timestamptz`
     const id = `$${++paramIndex}::uuid`
     if (started) {
       whereConditions.push(`AND ((started_on, id) ${comparison} (${timestamp}, ${id}) OR started_on IS NULL)`)
     } else {
-      whereConditions.push(`AND created_on ${comparison}= ${timestamp}`)
-      whereConditions.push(`AND (created_on, id) ${comparison} (${timestamp}, ${id})`)
+      whereConditions.push(`AND ${column} ${comparison}= ${timestamp}`)
+      whereConditions.push(`AND (${column}, id) ${comparison} (${timestamp}, ${id})`)
     }
   } else if (cursor === 'unstarted') {
     whereConditions.push(`AND started_on IS NULL AND id ${comparison} $${++paramIndex}::uuid`)

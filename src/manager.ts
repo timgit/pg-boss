@@ -3857,9 +3857,9 @@ class Manager extends EventEmitter implements types.EventsMixin {
     if (orderBy !== undefined) {
       const entries = orderBy && typeof orderBy === 'object' ? Object.entries(orderBy) : []
       const [field, direction] = entries[0] ?? []
-      assert(entries.length === 1 && (field === 'createdOn' || field === 'startedOn') &&
+      assert(entries.length === 1 && (field === 'createdOn' || field === 'startedOn' || field === 'completedOn') &&
         (direction === 'asc' || direction === 'desc'),
-      'findJobs: orderBy must specify one field (createdOn or startedOn) with direction asc or desc')
+      'findJobs: orderBy must specify one field (createdOn, startedOn or completedOn) with direction asc or desc')
       orderField = field
       orderDirection = direction
     }
@@ -3879,6 +3879,8 @@ class Manager extends EventEmitter implements types.EventsMixin {
       // A job deleted since the previous page would otherwise end the list early without saying so.
       const { rows: [anchor] } = await db.executeSql(plans.findJobsAnchor(this.config.schema, table, orderField), [name, after])
       assert(anchor, 'findJobs: after names a row that no longer exists')
+      // Completion-time order lists finished jobs only. A job retried or resumed since the previous page isn't in it.
+      assert(orderField !== 'completedOn' || anchor.orderedAt !== null, 'findJobs: after names a job that has no completion time')
       cursor = anchor.orderedAt === null ? 'unstarted' : 'timed'
       if (cursor === 'timed') values.push(anchor.orderedAt)
       values.push(after)

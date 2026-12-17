@@ -875,12 +875,13 @@ export interface GetWarningsOptions extends ListOptions {
   type?: WarningType;
 }
 
-export type FindJobsSortField = 'createdOn' | 'startedOn'
+export type FindJobsSortField = 'createdOn' | 'startedOn' | 'completedOn'
 export type FindJobsSortDirection = 'asc' | 'desc'
 
 export type FindJobsOrder =
-  | { createdOn: FindJobsSortDirection; startedOn?: never }
-  | { startedOn: FindJobsSortDirection; createdOn?: never }
+  | { createdOn: FindJobsSortDirection; startedOn?: never; completedOn?: never }
+  | { startedOn: FindJobsSortDirection; createdOn?: never; completedOn?: never }
+  | { completedOn: FindJobsSortDirection; createdOn?: never; startedOn?: never }
 
 /**
  * Conditions on the returned job's own properties. Every condition must match, and an unknown key throws.
@@ -911,8 +912,8 @@ export interface FindJobsOptions extends ConnectionOptions {
    */
   where?: FindJobsWhere;
   /**
-   * Order by creation or start time. Defaults to creation time ascending.
-   * Jobs without a start time sort last when ordering by start time.
+   * Order by creation, start or completion time. Defaults to creation time ascending.
+   * Completion time returns finished jobs only, and start time sorts unstarted jobs last.
    * @see https://pgboss.io/api/jobs#findjobs-name-options
    */
   orderBy?: FindJobsOrder;
