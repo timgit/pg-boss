@@ -794,11 +794,21 @@ class Manager extends EventEmitter implements types.EventsMixin {
     }
 
     let heartbeatTimer: types.ClockTimer | null = null
+    // Touches the timer started that have not finished yet.
+    const touching = new Set<Promise<void>>()
+
+    // A touch and a settle update the batch's rows in their own order and can deadlock. The settle
+    // stops the timer and waits for a touch already running first.
+    const stopHeartbeat = async () => {
+      if (heartbeatTimer) this.config.clock.clearInterval(heartbeatTimer)
+      heartbeatTimer = null
+      await Promise.allSettled(touching)
+    }
 
     if (heartbeatSeconds > 0) {
       const refreshSeconds = heartbeatRefreshSeconds ?? (heartbeatSeconds / 2)
       const intervalMs = refreshSeconds * 1000
-      heartbeatTimer = this.config.clock.setInterval(async () => {
+      const heartbeat = async () => {
         const held = jobs.filter(job => !claims.get(job.id)!.signal.aborted)
 
         if (held.length === 0) return
@@ -827,6 +837,11 @@ class Manager extends EventEmitter implements types.EventsMixin {
             claims.get(job.id)!.abort(new Error(`job ${job.id} is no longer active under this worker's claim`))
           }
         }
+      }
+
+      heartbeatTimer = this.config.clock.setInterval(() => {
+        const beat: Promise<void> = heartbeat().finally(() => touching.delete(beat))
+        touching.add(beat)
       }, intervalMs)
     }
 
@@ -905,6 +920,10 @@ class Manager extends EventEmitter implements types.EventsMixin {
         throw new Error('pg-boss shut down while the handler was still running')
       }
 
+      // A touch can be waiting on rows the handler's transaction holds. That settle goes ahead
+      // without the wait.
+      if (!transaction) await stopHeartbeat()
+
       if (perJobResults) {
         // #settlePerJob settles each job individually and does its own (synchronous,
         // lookup-free) spy tracking via #trackJobsSettled, so the deferred tracker below
@@ -946,6 +965,8 @@ class Manager extends EventEmitter implements types.EventsMixin {
           err.message = `${err.message} (the handler left its transaction aborted: let a SQL error raised through tx propagate out of the handler, or isolate the statement with a SAVEPOINT)`
         }
       }
+
+      await stopHeartbeat()
 
       outcome.failed = jobs.length
       await this.#settleRetrying(() => this.fail(name, jobs, err))
