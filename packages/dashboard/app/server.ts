@@ -244,7 +244,9 @@ export function createHonoApp ({
     }
     const search = params.toString()
 
-    return c.redirect(`${url.pathname}${search ? `?${search}` : ''}`, 301)
+    // Leading slashes collapse to one. A path that starts with `//` makes a protocol-relative
+    // Location, which a browser follows to another host.
+    return c.redirect(`${url.pathname.replace(/^\/+/, '/')}${search ? `?${search}` : ''}`, 301)
   })
 
   const productionHandler = typeof build === 'function' ? undefined : createRequestHandler(build, mode)
