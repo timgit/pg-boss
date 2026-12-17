@@ -1,9 +1,10 @@
 import { delay } from '../src/tools.ts'
-import { expect } from 'vitest'
+import { expect, vi } from 'vitest'
+import Manager from '../src/manager.ts'
 import { DateTime } from 'luxon'
 import * as helper from './testHelper.ts'
 import { PgBoss, TestClock } from '../src/index.ts'
-import Timekeeper from '../src/timekeeper.ts'
+import Timekeeper, { QUEUES } from '../src/timekeeper.ts'
 import { systemClock } from '../src/clock.ts'
 import { ctx } from './hooks.ts'
 import { cursorManager } from './cursorManager.ts'
@@ -38,6 +39,27 @@ describe('schedule', function () {
 
     const [job] = await ctx.boss.fetch(ctx.schema)
 
+    expect(job).toBeTruthy()
+  })
+
+  it('runs scheduled jobs after retrying a failed scheduler start', async function () {
+    const config = cronConfig()
+    ctx.boss = new PgBoss(config)
+    const spy = vi.spyOn(Manager.prototype, 'createQueue').mockRejectedValueOnce(new Error('queue creation failed'))
+
+    try {
+      await ctx.boss.start({ attempts: 2 })
+      expect(spy).toHaveBeenNthCalledWith(1, QUEUES.SEND_IT)
+      expect(spy).toHaveBeenNthCalledWith(2, QUEUES.SEND_IT)
+    } finally {
+      spy.mockRestore()
+    }
+
+    await ctx.boss.createQueue(ctx.schema)
+    await ctx.boss.schedule(ctx.schema, '* * * * *')
+    await runCronCycle(config.clock)
+
+    const [job] = await ctx.boss.fetch(ctx.schema)
     expect(job).toBeTruthy()
   })
 
