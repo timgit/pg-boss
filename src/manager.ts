@@ -38,6 +38,9 @@ const UPSERT_ATTEMPTS = 3
 
 const QUEUE_NOT_FOUND = 'PGBOSS_QUEUE_NOT_FOUND'
 
+// retry_count is always non-negative. This sentinel never matches a row in SQL.
+const CONFLICTING_ATTEMPT = -1
+
 // How long deleteQueue() keeps trying for the locks a queue with its own table needs: 25 ms doubling
 // to 400 ms between tries, about 3 seconds in all.
 const DELETE_QUEUE_ATTEMPTS = 12
@@ -1275,7 +1278,7 @@ class Manager extends EventEmitter implements types.EventsMixin {
     const attempts = ids.map((id, i) => {
       const claimed = claims.attempts.get(plans.canonicalUuid(id))
       if (claimed === undefined) return fetched?.[i]
-      if (fetched !== undefined && fetched[i] !== claimed) return -1
+      if (fetched !== undefined && fetched[i] !== claimed) return CONFLICTING_ATTEMPT
       return claimed
     })
 
@@ -2892,7 +2895,7 @@ class Manager extends EventEmitter implements types.EventsMixin {
     assert(items.length, `${funcName}() requires an id`)
 
     if (items.every(item => typeof item === 'string')) {
-      return { ids: items.slice() as string[] }
+      return { ids: (Array.isArray(id) ? items.slice() : items) as string[] }
     }
 
     const jobs = items as types.JobAttempt[]
