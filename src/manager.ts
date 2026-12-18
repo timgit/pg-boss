@@ -309,6 +309,7 @@ class Manager extends EventEmitter implements types.EventsMixin {
   config: types.ResolvedConstructorOptions
   wipTs: number
   workers: Map<string, Worker>
+  #pendingRegistrations = new Set<symbol>()
   stopped: boolean | undefined
   queueCacheInterval: types.ClockTimer | undefined
   wipInterval: types.ClockTimer | undefined
@@ -1384,8 +1385,13 @@ class Manager extends EventEmitter implements types.EventsMixin {
     else this.#evictQueueCache(name)
   }
 
+  get hasWorkers (): boolean {
+    return this.workers.size > 0 || this.#pendingRegistrations.size > 0
+  }
+
   async stop () {
     this.stopped = true
+    this.#pendingRegistrations.clear()
 
     this.config.clock.clearInterval(this.queueCacheInterval)
     this.config.clock.clearInterval(this.wipInterval)
@@ -1482,19 +1488,30 @@ class Manager extends EventEmitter implements types.EventsMixin {
       assert(typeof this.db.beginTransaction === 'function',
         'transactional workers require a database connection pg-boss can open a transaction on: the built-in pool, or a db adapter implementing beginTransaction')
 
-      await this.#assertTransactionalHeartbeatSupported(name)
+      // Track this call during the queue checks so stop() sees a pending worker even before
+      // start(). stop() clears pending registrations. Checking this.stopped alone would let
+      // this worker through if start() ran again before the lookup returned.
+      const registration = Symbol(name)
+      this.#pendingRegistrations.add(registration)
+      try {
+        await this.#assertTransactionalHeartbeatSupported(name)
 
-      if (transactionTimeoutSeconds === undefined) {
-        // The queue's expiration is the common source of a multi-day job, and checked here it fails
-        // the call rather than each job's attempts. A job's own expireInSeconds is checked per batch.
-        const queue = await this.getQueue(name).catch(() => null)
+        if (transactionTimeoutSeconds === undefined) {
+          if (!this.#pendingRegistrations.has(registration)) {
+            throw new Error('Workers are disabled. pg-boss is stopped')
+          }
 
-        assert(!((queue?.expireInSeconds ?? 0) > 86400), TRANSACTIONAL_LONG_EXPIRATION)
-      }
+          // The queue's expiration is the common source of a multi-day job, and checked here it fails
+          // the call rather than each job's attempts. A job's own expireInSeconds is checked per batch.
+          const queue = await this.getQueue(name).catch(() => null)
+          assert(!((queue?.expireInSeconds ?? 0) > 86400), TRANSACTIONAL_LONG_EXPIRATION)
+        }
 
-      // A stop() during that await has already looked for workers, and would not see this one.
-      if (this.stopped) {
-        throw new Error('Workers are disabled. pg-boss is stopped')
+        if (!this.#pendingRegistrations.has(registration)) {
+          throw new Error('Workers are disabled. pg-boss is stopped')
+        }
+      } finally {
+        this.#pendingRegistrations.delete(registration)
       }
 
       this.#warnOnTransactionalPoolHeadroom(localConcurrency)

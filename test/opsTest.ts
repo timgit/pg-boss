@@ -145,6 +145,139 @@ describe('ops', function () {
     expect(stoppedCount).toBe(0)
   })
 
+  it('should drain workers registered before start() and leave the adapter usable', async function () {
+    const owner = ctx.boss = await helper.start(ctx.bossConfig)
+    const db = owner.getDb()
+    const boss = new PgBoss({ ...ctx.bossConfig, db: { executeSql: (sql, values) => db.executeSql(sql, values) } })
+    const entered = Promise.withResolvers<void>()
+    const release = Promise.withResolvers<void>()
+    const stopped = vi.fn()
+    boss.on('stopped', stopped)
+
+    try {
+      const id = await owner.send(ctx.schema)
+      helper.assertTruthy(id)
+      await boss.work(ctx.schema, async () => {
+        entered.resolve()
+        await release.promise
+      })
+      await entered.promise
+      const stopping = boss.stop()
+      release.resolve()
+      await stopping
+      await boss.stop()
+
+      expect(boss.getWipData()).toEqual([])
+      expect(stopped).toHaveBeenCalledTimes(1)
+      expect((await owner.getJobById(ctx.schema, id))?.state).toBe('completed')
+
+      const next = await owner.send(ctx.schema)
+      helper.assertTruthy(next)
+      await boss.start()
+      await boss.work(ctx.schema, async () => {})
+      await boss.drain(ctx.schema)
+      expect((await owner.getJobById(ctx.schema, next))?.state).toBe('completed')
+    } finally {
+      release.resolve()
+      await boss.offWork(ctx.schema)
+      await boss.stop()
+    }
+  })
+
+  helper.itPglite('should discard a pre-start registration that finishes after restart', async function () {
+    const owner = ctx.boss = await helper.start(ctx.bossConfig)
+    const db = owner.getDb()
+    const entered = Promise.withResolvers<void>()
+    const release = Promise.withResolvers<void>()
+    let blocked = false
+    const boss = new PgBoss({
+      ...ctx.bossConfig,
+      db: {
+        beginTransaction: () => db.beginTransaction!(),
+        async executeSql (sql, values) {
+          if (!blocked) {
+            blocked = true
+            entered.resolve()
+            await release.promise
+          }
+          return db.executeSql(sql, values)
+        }
+      }
+    })
+
+    try {
+      const registration = boss.work(ctx.schema, { transactional: true }, async () => {})
+      await entered.promise
+      await boss.stop()
+      await boss.start()
+      release.resolve()
+      await expect(registration).rejects.toThrow('Workers are disabled')
+      expect(boss.getWipData()).toEqual([])
+    } finally {
+      release.resolve()
+      await boss.stop()
+    }
+  })
+
+  helper.itPglite('should skip the second queue lookup after stop() cancels a pending registration', async function () {
+    const owner = ctx.boss = await helper.start(ctx.bossConfig)
+    const db = owner.getDb()
+    const entered = Promise.withResolvers<void>()
+    const release = Promise.withResolvers<void>()
+    let sqlCalls = 0
+    const boss = new PgBoss({
+      ...ctx.bossConfig,
+      __test__noTransactionalHeartbeat: true,
+      db: {
+        beginTransaction: () => db.beginTransaction!(),
+        async executeSql (sql, values) {
+          sqlCalls++
+          if (sqlCalls === 1) {
+            entered.resolve()
+            await release.promise
+          }
+          return db.executeSql(sql, values)
+        }
+      }
+    })
+
+    try {
+      const registration = boss.work(ctx.schema, { transactional: true }, async () => {})
+      await entered.promise
+      await boss.stop()
+      release.resolve()
+      await expect(registration).rejects.toThrow('Workers are disabled')
+      expect(sqlCalls).toBe(1)
+    } finally {
+      release.resolve()
+      await boss.stop()
+    }
+  })
+
+  it('should disable work() after stop() on a pre-start instance with no active workers', async function () {
+    const owner = ctx.boss = await helper.start(ctx.bossConfig)
+    const db = owner.getDb()
+    const boss = new PgBoss({ ...ctx.bossConfig, db: { executeSql: (sql, values) => db.executeSql(sql, values) } })
+    const stopped = vi.fn()
+    boss.on('stopped', stopped)
+
+    try {
+      await boss.work(ctx.schema, async () => {})
+      await boss.offWork(ctx.schema)
+      await boss.stop()
+
+      expect(stopped).toHaveBeenCalledTimes(0)
+      await expect(boss.work(ctx.schema, async () => {})).rejects.toThrow('Workers are disabled')
+
+      await boss.start()
+      await boss.work(ctx.schema, async () => {})
+      expect(boss.getWipData().length).toBe(1)
+    } finally {
+      await boss.offWork(ctx.schema)
+      await boss.stop()
+    }
+  })
+
   it('should not close a constructor-provided db on the stop after a close: false stop', async function () {
     const db = await helper.getDb()
 
