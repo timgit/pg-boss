@@ -74,17 +74,12 @@ class Registrar extends EventEmitter implements types.EventsMixin {
     this.#nurse.start()
 
     try {
-      await this.#register()
+      await this.#register().catch(err => { this.emit(events.error, err) })
+      this.#timer = this.#config.clock.setInterval(() => { this.#beat() }, this.#config.instanceHeartbeatSeconds! * 1000)
     } catch (err) {
-      try {
-        this.emit(events.error, err)
-      } catch (error) {
-        await this.#deactivate()
-        throw error
-      }
+      await this.#deactivate()
+      throw err
     }
-
-    this.#timer = this.#config.clock.setInterval(() => { this.#beat() }, this.#config.instanceHeartbeatSeconds! * 1000)
   }
 
   async #deactivate () {

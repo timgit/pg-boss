@@ -1397,8 +1397,8 @@ class Manager extends EventEmitter implements types.EventsMixin {
     }
     this.#telemetry.unobserveQueues()
 
-    // offWork stops every worker on a queue, so iterate queue names rather than workers - otherwise
-    // a localConcurrency of N re-stops all N workers N times and registers N pending cleanups.
+    // offWork stops every worker on a queue. Iterate queue names rather than workers, because a
+    // localConcurrency of N would otherwise re-stop all N workers N times and register N pending cleanups.
     const names = new Set(
       [...this.workers.values()]
         .filter(worker => !INTERNAL_QUEUES[worker.name])

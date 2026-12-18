@@ -118,7 +118,7 @@ describe('registrar', function () {
     expect(count('countCrashRestarts')).toBe(1)
   })
 
-  it.each([1, 2])('cancels pending recounts after %i failed start attempts', async function (attempts) {
+  it.each([['on the first failure', 1], ['across repeated failures', 2]] as const)('cancels a pending recount %s', async function (_, attempts) {
     const { registrar, clock, count } = setup(clock => ({
       crashRecountAt: async () => ({ rows: [{ recountAt: new Date(clock.now() + 5000) }] }),
       prune: async () => { throw new Error('prune boom') }
@@ -137,7 +137,7 @@ describe('registrar', function () {
     expect(count('stop')).toBe(1)
   })
 
-  it.each([false, true])('registers again after a failed start (stop first: %s)', async function (stopFirst) {
+  it.each([['without stopping first', false], ['after stop()', true]] as const)('registers again after a failed start %s', async function (_, stopFirst) {
     let attempts = 0
     const { registrar, clock, count } = setup(clock => ({
       crashRecountAt: async () => ({ rows: [{ recountAt: new Date(clock.now() + 5000) }] }),
