@@ -1,5 +1,17 @@
 # Release notes
 
+## 1.1.1
+
+December 17, 2026
+{.release-date}
+
+Built with pg-boss 12.43.0 and dashboard 2.1.
+
+- Pro makes changes on pg-boss schema version 49, the schema of pg-boss 12.42 and 12.43, and reads 44 to 49. See [pg-boss versions](./versions.md).
+- The Pro API's `findJobs` takes `where` and `orderBy` in a POST body, as `findJobs()` does in pg-boss 12.43. A GET takes `state`, `orderByField` and `orderByDirection`. See the [proxy's API usage](../proxy.md#api-usage).
+- Security: the Pro API counts the bytes of each request body against its 1 MiB limit as they're read. A chunked request without `Content-Length` passed the limit and was read whole. Thanks @qedix. See [GHSA-8f7m-vxv5-8cwj](https://github.com/timgit/pg-boss/security/advisories/GHSA-8f7m-vxv5-8cwj).
+- Security: a link with `?db=` is redirected to the same path with `?schema=`. A path that started with `//` made that redirect point at another host. The redirect now collapses leading slashes to one. Thanks @qedix. See [GHSA-p8h8-62hc-h2v8](https://github.com/timgit/pg-boss/security/advisories/GHSA-p8h8-62hc-h2v8).
+
 ## 1.1.0
 
 December 16, 2026

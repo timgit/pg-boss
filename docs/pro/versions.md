@@ -15,5 +15,5 @@ node -p "require('./node_modules/@pg-boss/pro/package.json').pgBoss.schema"
 
 | Pro | pg-boss | Schemas read | Changes on |
 | - | - | - | - |
-| 1.0.1 | 12.42.x | 44 to 49 | 49 |
+| 1.0.1 to 1.1.1 | 12.42.x to 12.43.x | 44 to 49 | 49 |
 | 1.0.0 | 12.41.x | 44 to 48 | 48 |
