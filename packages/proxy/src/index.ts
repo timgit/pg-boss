@@ -12,6 +12,7 @@ import {
 } from 'pg-boss'
 import type { Context, MiddlewareHandler } from 'hono'
 import { bodyLimit } from 'hono/body-limit'
+import { HTTPException } from 'hono/http-exception'
 import { basePath } from 'hono/route'
 import type { ContentfulStatusCode } from 'hono/utils/http-status'
 import {
@@ -162,8 +163,9 @@ export async function createProxyService (options: ProxyOptions): Promise<ProxyS
     logger.error(error as Error)
   })
 
-  configureAuth(app, config.auth, prefix)
+  // CORS goes first because a browser sends its preflight without credentials.
   configureCors(app, config.cors, prefix)
+  configureAuth(app, config.auth, prefix)
 
   const openapiPath = '/openapi.json'
   const docsPath = '/docs'
@@ -190,7 +192,18 @@ export async function createProxyService (options: ProxyOptions): Promise<ProxyS
     app.get(docsPath, docs)
   }
 
-  app.onError((error, context) => {
+  app.onError(async (error, context) => {
+    // A refusal keeps its status and the headers a client acts on, and gets the JSON envelope.
+    if (error instanceof HTTPException && error.status < 500) {
+      const refusal = error.getResponse()
+      for (const name of ['www-authenticate', 'retry-after']) {
+        const value = refusal.headers.get(name)
+        if (value) context.header(name, value)
+      }
+      for (const cookie of refusal.headers.getSetCookie()) context.header('set-cookie', cookie, { append: true })
+      return errorResponse(context, error.status, error.message || await refusal.text())
+    }
+
     const message = exposeErrors && error instanceof Error
       ? error.message
       : 'Internal server error'
