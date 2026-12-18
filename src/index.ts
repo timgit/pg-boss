@@ -192,7 +192,7 @@ export class PgBoss extends EventEmitter<types.PgBossEventMap> {
 
     // Cleared to false before any subsystem is started (not just on success): if #doStart throws
     // partway through, subsystems already started (e.g. manager's queueCacheInterval/wipInterval)
-    // must still be reachable by stop() for cleanup, and stop() no-ops whenever #stopped is true.
+    // must still be reachable by stop() for cleanup even when no workers have registered.
     this.#stopped = false
 
     this.#startingPromise = this.#startAttempts(attempts)
@@ -355,11 +355,13 @@ export class PgBoss extends EventEmitter<types.PgBossEventMap> {
 
     let { close = true, graceful = true, timeout = 30000 } = options
 
+    const stopped = this.#stopped && !this.#manager.hasWorkers
+
     // stop({ close: false }) marks the instance stopped while leaving the pool open, so a later
     // stop() that asks to close has to be answered before the guard below. Everything else was
     // already shut down by the first stop(). The close is published as #stoppingPromise so a
     // concurrent stop() or start() waits for the pool to drain instead of falling through.
-    if (this.#stopped && close && this.#db._pgbdb && this.#db.opened) {
+    if (stopped && close && this.#db._pgbdb && this.#db.opened) {
       this.#stoppingPromise = this.#closeDb()
 
       try {
@@ -369,7 +371,9 @@ export class PgBoss extends EventEmitter<types.PgBossEventMap> {
       }
     }
 
-    if (this.#stopped) {
+    if (stopped) {
+      // Disable work() after an explicit stop() even when no workers were active to drain.
+      this.#manager.stopped = true
       return
     }
 
