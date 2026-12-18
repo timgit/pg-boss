@@ -118,6 +118,80 @@ describe('registrar', function () {
     expect(count('countCrashRestarts')).toBe(1)
   })
 
+  it.each([1, 2])('cancels pending recounts after %i failed start attempts', async function (attempts) {
+    const { registrar, clock, count } = setup(clock => ({
+      crashRecountAt: async () => ({ rows: [{ recountAt: new Date(clock.now() + 5000) }] }),
+      prune: async () => { throw new Error('prune boom') }
+    }))
+    registrar.removeAllListeners('error')
+
+    for (let attempt = 1; attempt <= attempts; attempt++) {
+      await expect(registrar.start(attempt)).rejects.toThrow('prune boom')
+      await clock.tick(6_000)
+      expect(count('countCrashRestarts')).toBe(attempt)
+    }
+
+    await registrar.stop()
+    await clock.tick(60_000)
+    expect(count('countCrashRestarts')).toBe(attempts)
+    expect(count('stop')).toBe(1)
+  })
+
+  it.each([false, true])('registers again after a failed start (stop first: %s)', async function (stopFirst) {
+    let attempts = 0
+    const { registrar, clock, count } = setup(clock => ({
+      crashRecountAt: async () => ({ rows: [{ recountAt: new Date(clock.now() + 5000) }] }),
+      prune: async () => {
+        if (++attempts === 1) throw new Error('prune boom')
+        return { rows: [] }
+      }
+    }))
+    registrar.removeAllListeners('error')
+
+    await expect(registrar.start()).rejects.toThrow('prune boom')
+    if (stopFirst) await registrar.stop()
+    await registrar.start(stopFirst ? 1 : 2)
+    await clock.tick(6_000)
+    expect(count('countCrashRestarts')).toBe(3)
+    await registrar.stop()
+    await registrar.stop()
+    expect(count('stop')).toBe(stopFirst ? 2 : 1)
+  })
+
+  it('waits for a running recount before rejecting start', async function () {
+    const pruning = Promise.withResolvers<void>()
+    const recount = Promise.withResolvers<void>()
+    let counts = 0
+    const { registrar, clock, count } = setup(clock => ({
+      countCrashRestarts: async () => {
+        if (++counts === 2) await recount.promise
+        return { rows: [] }
+      },
+      crashRecountAt: async () => ({ rows: [{ recountAt: new Date(clock.now() + 5000) }] }),
+      prune: async () => {
+        await clock.tick(6_000)
+        pruning.resolve()
+        throw new Error('prune boom')
+      }
+    }))
+    registrar.removeAllListeners('error')
+
+    let rejected = false
+    const starting = registrar.start().catch(err => {
+      rejected = true
+      return err
+    })
+    await pruning.promise
+    await clock.tick(0)
+    expect(rejected).toBe(false)
+    recount.resolve()
+    expect(await starting).toMatchObject({ message: 'prune boom' })
+    expect(count('crashRecountAt')).toBe(2)
+    await clock.tick(6_000)
+    expect(count('countCrashRestarts')).toBe(2)
+    await registrar.stop()
+  })
+
   it('waits for a crash recount already running when it stops', async function () {
     let recounts = 0
     let release!: () => void

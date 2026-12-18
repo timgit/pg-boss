@@ -1278,8 +1278,8 @@ class Manager extends EventEmitter implements types.EventsMixin {
       const { rows } = await this.db.executeSql(plans.currentDatabase())
       this.#telemetry.setDatabase(rows[0].name)
     }
-    this.queueCacheInterval = this.config.clock.setInterval(() => this.onCacheQueues({ emit: true }), this.config.queueCacheIntervalSeconds! * 1000)
-    this.wipInterval = this.config.clock.setInterval(() => {
+    this.queueCacheInterval ??= this.config.clock.setInterval(() => this.onCacheQueues({ emit: true }), this.config.queueCacheIntervalSeconds! * 1000)
+    this.wipInterval ??= this.config.clock.setInterval(() => {
       const now = this.config.clock.now()
       if ((now - this.wipTs) < 2000) {
         return
@@ -1387,8 +1387,14 @@ class Manager extends EventEmitter implements types.EventsMixin {
   async stop () {
     this.stopped = true
 
-    this.config.clock.clearInterval(this.queueCacheInterval)
-    this.config.clock.clearInterval(this.wipInterval)
+    if (this.queueCacheInterval !== undefined) {
+      this.config.clock.clearInterval(this.queueCacheInterval)
+      this.queueCacheInterval = undefined
+    }
+    if (this.wipInterval !== undefined) {
+      this.config.clock.clearInterval(this.wipInterval)
+      this.wipInterval = undefined
+    }
     this.#telemetry.unobserveQueues()
 
     // offWork stops every worker on a queue, so iterate queue names rather than workers - otherwise

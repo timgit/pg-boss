@@ -76,18 +76,24 @@ class Registrar extends EventEmitter implements types.EventsMixin {
     try {
       await this.#register()
     } catch (err) {
-      this.emit(events.error, err)
+      try {
+        this.emit(events.error, err)
+      } catch (error) {
+        await this.#deactivate()
+        throw error
+      }
     }
 
     this.#timer = this.#config.clock.setInterval(() => { this.#beat() }, this.#config.instanceHeartbeatSeconds! * 1000)
   }
 
-  async stop () {
-    if (!this.#timer) return
-
+  async #deactivate () {
     this.#active = false
-    this.#config.clock.clearInterval(this.#timer)
-    this.#timer = undefined
+
+    if (this.#timer !== undefined) {
+      this.#config.clock.clearInterval(this.#timer)
+      this.#timer = undefined
+    }
 
     if (this.#recount !== undefined) {
       this.#config.clock.clearTimeout(this.#recount)
@@ -98,6 +104,13 @@ class Registrar extends EventEmitter implements types.EventsMixin {
     // With no error listener, a failure in either one rejects. The pool still has to close.
     await Promise.allSettled([this.#recounting, this.#beating])
     this.#nurse.stop()
+  }
+
+  async stop () {
+    if (this.#active) await this.#deactivate()
+    if (this.#startedOn === null) return
+
+    this.#startedOn = null
 
     // Best effort and silent: a stop that cannot reach the database leaves a row that goes quiet
     // after three missed heartbeats, which is the same ending a crash gets, and a host that closed
