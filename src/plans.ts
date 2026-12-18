@@ -1903,13 +1903,13 @@ export function getQueues (schema: string, names?: string[], limit?: number, aft
 // "retained" is how many of the deleted jobs the queue's retained_count holds, the completed and
 // cancelled ones that finished by its retained_on, which the caller takes off it with
 // reduceRetainedCount (see createTableQueue).
-export function deleteJobsById (schema: string, table: string, fenced?: boolean) {
+export function deleteJobsById (schema: string, table: string, attempts?: Attempts) {
   return `
     WITH results as (
       DELETE FROM ${schema}.${table}
       WHERE name = $1
         AND id = ANY($2::uuid[])
-        ${fenced ? attemptFence(3) : ''}
+        ${attempts ? attemptFence(3, attempts) : ''}
       RETURNING id, state, completed_on
     )
     SELECT COUNT(*), COALESCE(array_agg(id), '{}'::uuid[]) AS ids,
@@ -3313,14 +3313,21 @@ function fetchParts (options: FetchJobOptions, noSkipLocked: boolean): FetchPart
   }
 }
 
+export type Attempts = (number | undefined)[]
+
 // The attempt fence (#925). A worker whose claim lapsed (a heartbeat the database stopped seeing, an
 // expiry) keeps running its handler, and by the time it settles, the job can be `active` again under
 // another worker's claim. Matching on id and state alone lets the stale settle land on that newer
 // attempt: its complete() overwrites the newer attempt's outcome, and its fail() deletes the live
-// attempt and re-queues it. Every claim increments retry_count (fetchNextJob), so the value a worker
-// fetched names its attempt. `param` is a text[] of 'id:retry_count' pairs (attemptPairs), and a
-// job whose retry_count has moved on is left alone. Always paired with state = 'active': a job failed
-// back to `retry` still carries the stale attempt's retry_count until it is claimed again.
+// attempt and re-queues it. fetchNextJob increments retry_count on each retry claim. The value a
+// worker fetched names its attempt. `param` is a text[] of 'id:retry_count' pairs (attemptPairs),
+// and a job whose retry_count has moved on is left alone. Always paired with state = 'active': a
+// job failed back to `retry` still carries the stale attempt's retry_count until it is claimed
+// again.
+//
+// A handler can settle its own jobs and others in the same call. When `attempts` has undefined
+// entries, attemptPairs puts bare ids alongside 'id:retry_count' pairs in the same text[]
+// parameter. Only a bare id can match without the attempt check.
 //
 // The pair is matched with = ANY because Postgres hashes that lookup against a parameter array, so a
 // settle costs the same fenced as unfenced. Measured at 5000 jobs: 58ms against 54ms unfenced. Looking
@@ -3331,14 +3338,22 @@ function fetchParts (options: FetchJobOptions, noSkipLocked: boolean): FetchPart
 // restored job's next claim from the one before it. pg-boss itself never restores a job whose handler
 // is still running (the localGroupConcurrency excess is restored before its handler starts), but a
 // caller of the public restore() can.
-function attemptFence (param: number): string {
-  return `AND state = '${JOB_STATES.active}'
+function attemptFence (param: number, attempts: Attempts): string {
+  const claimed = `state = '${JOB_STATES.active}'
         AND (id::text || ':' || retry_count::text) = ANY($${param}::text[])`
+
+  return attempts.includes(undefined)
+    ? `AND (id::text = ANY($${param}::text[]) OR (${claimed}))`
+    : `AND ${claimed}`
 }
 
 // The attemptFence parameter for jobs `ids` fetched at `attempts` (parallel arrays).
-export function attemptPairs (ids: string[], attempts: number[]): string[] {
-  return ids.map((id, i) => `${canonicalUuid(id)}:${attempts[i]}`)
+// An undefined attempt leaves the command's usual state rules in place for that id.
+export function attemptPairs (ids: string[], attempts: Attempts): string[] {
+  return ids.map((id, i) => {
+    const uuid = canonicalUuid(id)
+    return attempts[i] === undefined ? uuid : `${uuid}:${attempts[i]}`
+  })
 }
 
 const CANONICAL_UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
@@ -3348,12 +3363,13 @@ const CANONICAL_UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f
 // (upper case, braces, missing hyphens). A caller building { id, retryCount } from an id stored in
 // another spelling would pass the lookup and silently miss the fence, so the pair is built from the
 // canonical form. Done here rather than in SQL, so the fence stays a hashed = ANY over a parameter.
-// Ids from fetch() and work() are already canonical and take the regex test alone. Anything that is
-// not 32 hex digits is left as it is: it is not a uuid, and the lookup rejects it.
-function canonicalUuid (id: string): string {
+// Ids from fetch() and work() are already canonical and take the regex test alone. CockroachDB also
+// accepts a urn:uuid: prefix. Anything that is not 32 hex digits after stripping is left as it is: it
+// is not a uuid, and the lookup rejects it.
+export function canonicalUuid (id: string): string {
   if (CANONICAL_UUID.test(id)) return id
 
-  const hex = id.replace(/[{}-]/g, '').toLowerCase()
+  const hex = id.replace(/^urn:uuid:/i, '').replace(/[{}-]/g, '').toLowerCase()
 
   if (!/^[0-9a-f]{32}$/.test(hex)) return id
 
@@ -3368,7 +3384,7 @@ function recordsetAttemptFence (alias: string, input: string): string {
 
 // Shared SET/WHERE body for marking jobs completed (no RETURNING). Used by the
 // single-statement completeJobs() and the distributed completeJobsDistributed().
-function completeJobsUpdate (schema: string, table: string, includeQueued?: boolean, fenced?: boolean): string {
+function completeJobsUpdate (schema: string, table: string, includeQueued?: boolean, attempts?: Attempts): string {
   return `UPDATE ${schema}.${table}
       SET completed_on = ${schema}.job_now(),
         state = '${JOB_STATES.completed}',
@@ -3381,7 +3397,7 @@ function completeJobsUpdate (schema: string, table: string, includeQueued?: bool
           ? `state < '${JOB_STATES.completed}'`
           : `state = '${JOB_STATES.active}'`
         }
-        ${fenced ? attemptFence(4) : ''}`
+        ${attempts ? attemptFence(4, attempts) : ''}`
 }
 
 // Shared dependency-unblocking fragments. Both consume a `decremented` CTE
@@ -3435,10 +3451,10 @@ function unblockChildrenUpdate (schema: string, childNames: string): string {
 // dependents inline (joining job_dependency and the partitioned job table) made completion
 // scale with partition count (see issue #824). The background resolver (Navigator) handles
 // unblocking out of band, driven by the job_i9 partial index.
-export function completeJobs (schema: string, table: string, includeQueued?: boolean, fenced?: boolean) {
+export function completeJobs (schema: string, table: string, includeQueued?: boolean, attempts?: Attempts) {
   return `
     WITH results AS (
-      ${completeJobsUpdate(schema, table, includeQueued, fenced)}
+      ${completeJobsUpdate(schema, table, includeQueued, attempts)}
       RETURNING id
     )
     ${settledCountAndIds()}
@@ -3488,7 +3504,7 @@ export function completeJobsWithOutputsDistributed (schema: string, table: strin
   `
 }
 
-export function cancelJobs (schema: string, table: string, fenced?: boolean) {
+export function cancelJobs (schema: string, table: string, attempts?: Attempts) {
   return `
     WITH results as (
       UPDATE ${schema}.${table}
@@ -3497,7 +3513,7 @@ export function cancelJobs (schema: string, table: string, fenced?: boolean) {
       WHERE name = $1
         AND id = ANY($2::uuid[])
         AND state < '${JOB_STATES.completed}'
-        ${fenced ? attemptFence(3) : ''}
+        ${attempts ? attemptFence(3, attempts) : ''}
       RETURNING id
     )
     ${settledCountAndIds()}
@@ -3906,8 +3922,8 @@ export function insertFlowJobs (schema: string, { table, name }: { table: string
   `
 }
 
-export function failJobsById (schema: string, table: string, fenced?: boolean) {
-  const where = `name = $1 AND id = ANY($2::uuid[]) AND state < '${JOB_STATES.completed}' ${fenced ? attemptFence(4) : ''}`
+export function failJobsById (schema: string, table: string, attempts?: Attempts) {
+  const where = `name = $1 AND id = ANY($2::uuid[]) AND state < '${JOB_STATES.completed}' ${attempts ? attemptFence(4, attempts) : ''}`
   const output = '$3::jsonb'
 
   return failJobs(schema, table, where, output)
@@ -3958,7 +3974,7 @@ function expireJobs (schema: string, table: string, predicate: string, output: s
   `
 }
 
-export function touchJobs (schema: string, table: string, fenced?: boolean) {
+export function touchJobs (schema: string, table: string, attempts?: Attempts) {
   return `
     WITH results AS (
       UPDATE ${schema}.${table}
@@ -3966,7 +3982,7 @@ export function touchJobs (schema: string, table: string, fenced?: boolean) {
       WHERE name = $1
         AND id = ANY($2::uuid[])
         AND state = '${JOB_STATES.active}'
-        ${fenced ? attemptFence(3) : ''}
+        ${attempts ? attemptFence(3, attempts) : ''}
       RETURNING id
     )
     ${settledCountAndIds()}
@@ -4292,10 +4308,10 @@ const REBOUND_TIMESTAMPS_AS_TEXT = `started_on::text as started_on_text,
       start_after::text as start_after_text,
       source_created_on::text as source_created_on_text`
 
-export function selectJobsToFailById (schema: string, table: string, fenced?: boolean): SqlQuery {
+export function selectJobsToFailById (schema: string, table: string, attempts?: Attempts): SqlQuery {
   return {
     text: `SELECT *, ${REBOUND_TIMESTAMPS_AS_TEXT}
-      FROM ${schema}.${table} WHERE name = $1 AND id = ANY($2::uuid[]) AND state < '${JOB_STATES.completed}' ${fenced ? attemptFence(3) : ''}`,
+      FROM ${schema}.${table} WHERE name = $1 AND id = ANY($2::uuid[]) AND state < '${JOB_STATES.completed}' ${attempts ? attemptFence(3, attempts) : ''}`,
     values: []
   }
 }
@@ -4344,9 +4360,9 @@ export function deleteJobsByIds (schema: string, table: string): SqlQuery {
 
 // Distributed mode: complete jobs as a single-table mutation. Dependency unblocking is handled
 // out of band by the background resolver (Navigator), so completion does no dependency work.
-export function completeJobsDistributed (schema: string, table: string, includeQueued?: boolean, fenced?: boolean): string {
+export function completeJobsDistributed (schema: string, table: string, includeQueued?: boolean, attempts?: Attempts): string {
   return `
-    ${completeJobsUpdate(schema, table, includeQueued, fenced)}
+    ${completeJobsUpdate(schema, table, includeQueued, attempts)}
     RETURNING id
   `
 }
