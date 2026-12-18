@@ -3,6 +3,7 @@ import * as helper from './testHelper.ts'
 import { assertTruthy } from './testHelper.ts'
 import type * as types from '../src/types.ts'
 import type { JobAttempt } from '../src/index.ts'
+import { canonicalUuid } from '../src/plans.ts'
 import { delay } from '../src/tools.ts'
 import { ctx } from './hooks.ts'
 
@@ -281,7 +282,7 @@ for (const distributed of [false, true]) {
       // The handler's own settle goes through the public API with { db: tx }, which the worker cannot
       // pass a fence to, and #assertClaimHeld counts whatever it touches as the handler's. Unfenced, it
       // lands on the newer attempt, the counts agree, and the stale handler's writes commit.
-      const settles: Record<string, (id: string, tx: types.IDatabase) => Promise<unknown>> = {
+      const settles: Record<string, (id: string | string[] | types.JobAttempt | types.JobAttempt[], tx: types.IDatabase) => Promise<types.CommandResponse>> = {
         complete: (id, tx) => ctx.boss!.complete(ctx.schema, id, { by: 'stale' }, { db: tx }),
         fail: (id, tx) => ctx.boss!.fail(ctx.schema, id, { by: 'stale' }, { db: tx }),
         cancel: (id, tx) => ctx.boss!.cancel(ctx.schema, id, { db: tx }),
@@ -289,26 +290,223 @@ for (const distributed of [false, true]) {
       }
 
       for (const [method, settle] of Object.entries(settles)) {
-        it(`should roll back a stale transactional handler that settles its own job with ${method}()`, async function () {
+        it.each(['bare', 'array', 'alternate', 'mixed', 'reordered', 'claimedAttempt', 'newerAttempt'])(`should protect a newer attempt when a stale handler calls ${method}() with %s input`, async function (input) {
           ctx.boss = await helper.start(config())
 
           const ledger = `${ctx.schema}.ledger`
           const db = ctx.boss.getDb()
           await db.executeSql(`CREATE TABLE ${ledger} (id serial primary key)`)
 
+          let affected: number | undefined
+          let serializationError = false
           const { jobId, release } = await staleWorker({ transactional: true }, async (jobs, tx) => {
             await tx!.executeSql(`INSERT INTO ${ledger} DEFAULT VALUES`)
-            await settle(jobs[0].id, tx!)
+            const id = jobs[0].id
+            const alternate = `{${id.toUpperCase().replaceAll('-', '')}}`
+            try {
+              if (input === 'array') {
+                affected = (await settle([id], tx!)).affected
+              } else if (input === 'mixed' || input === 'reordered') {
+                const ids = [id, crypto.randomUUID()]
+                const pending = settle(ids, tx!)
+                if (input === 'reordered') ids.reverse()
+                affected = (await pending).affected
+              } else if (input === 'claimedAttempt') {
+                affected = (await settle(jobs[0], tx!)).affected
+              } else if (input === 'newerAttempt') {
+                const latest = await ctx.boss!.getJobById(ctx.schema, id)
+                assertTruthy(latest)
+                affected = (await settle(latest, tx!)).affected
+              } else {
+                affected = (await settle(input === 'alternate' ? alternate : id, tx!)).affected
+              }
+            } catch (err: any) {
+              // Under CockroachDB serializable isolation a settle on a moved row can throw 40001.
+              if (ctx.bossConfig.backend === 'cockroachdb' && err?.code === '40001') {
+                serializationError = true
+              }
+              throw err
+            }
           })
 
           release()
-          await delay(1000)
+          await ctx.boss.offWork(ctx.schema)
+          if (!serializationError) {
+            expect(affected).toBe(0)
+          }
           await expectNewerAttemptUntouched(jobId)
 
           const { rows } = await db.executeSql(`SELECT id FROM ${ledger}`)
           expect(rows.length).toBe(0)
         })
       }
+
+      it.each(['upper', 'braces', 'noHyphens', 'urn'])('should protect a newer attempt across %s UUID spelling', async function (spelling) {
+        ctx.boss = await helper.start(config())
+
+        const ledger = `${ctx.schema}.ledger`
+        const db = ctx.boss.getDb()
+        await db.executeSql(`CREATE TABLE ${ledger} (id serial primary key)`)
+
+        const format = (id: string) => {
+          switch (spelling) {
+            case 'upper': return id.toUpperCase()
+            case 'braces': return `{${id}}`
+            case 'noHyphens': return id.replaceAll('-', '')
+            case 'urn': return `urn:uuid:${id}`
+            default: return id
+          }
+        }
+
+        let affected: number | undefined
+        let rejected = false
+        const { jobId, release } = await staleWorker({ transactional: true }, async (jobs, tx) => {
+          await tx!.executeSql(`INSERT INTO ${ledger} DEFAULT VALUES`)
+          const spelled = format(jobs[0].id)
+          try {
+            affected = (await ctx.boss!.complete(ctx.schema, spelled, { by: 'stale' }, { db: tx })).affected
+          } catch (err: any) {
+            if ((spelling === 'urn' && err?.code === '22P02') ||
+              (ctx.bossConfig.backend === 'cockroachdb' && err?.code === '40001')) {
+              rejected = true
+            }
+            throw err
+          }
+        })
+
+        expect(canonicalUuid(format(jobId))).toBe(jobId)
+        release()
+        await ctx.boss.offWork(ctx.schema)
+        if (!rejected) {
+          expect(affected).toBe(0)
+        }
+        await expectNewerAttemptUntouched(jobId)
+
+        const { rows } = await db.executeSql(`SELECT id FROM ${ledger}`)
+        expect(rows.length).toBe(0)
+      })
+
+      it('should commit when a live transactional handler settles its own job with an alternate UUID spelling', async function () {
+        const boss = ctx.boss = await helper.start(config())
+        const ledger = `${ctx.schema}.ledger`
+        const db = boss.getDb()
+        await db.executeSql(`CREATE TABLE ${ledger} (id serial primary key)`)
+
+        const id = await boss.send(ctx.schema)
+        assertTruthy(id)
+        let affected: number | undefined
+        const done = Promise.withResolvers<void>()
+
+        await boss.work(ctx.schema, { transactional: true }, async ([job], tx) => {
+          try {
+            await tx.executeSql(`INSERT INTO ${ledger} DEFAULT VALUES`)
+            const alternate = `{${job.id.toUpperCase().replaceAll('-', '')}}`
+            affected = (await boss.complete(ctx.schema, alternate, { ok: true }, { db: tx })).affected
+          } finally {
+            done.resolve()
+          }
+        })
+
+        await done.promise
+        await boss.offWork(ctx.schema)
+        expect(affected).toBe(1)
+        expect((await boss.getJobById(ctx.schema, id))?.state).toBe('completed')
+        expect((await db.executeSql(`SELECT id FROM ${ledger}`)).rows.length).toBe(1)
+      })
+
+      it('should protect a newer attempt when a stale transactional handler calls touch()', async function () {
+        ctx.boss = await helper.start(config())
+
+        let plainAffected: number | undefined
+        let attemptAffected: number | undefined
+        let serializationError = false
+        const { jobId, release } = await staleWorker({ transactional: true }, async (jobs, tx) => {
+          const id = jobs[0].id
+          try {
+            plainAffected = (await ctx.boss!.touch(ctx.schema, id, { db: tx })).affected
+            const latest = await ctx.boss!.getJobById(ctx.schema, id)
+            assertTruthy(latest)
+            attemptAffected = (await ctx.boss!.touch(ctx.schema, latest, { db: tx })).affected
+          } catch (err: any) {
+            if (ctx.bossConfig.backend === 'cockroachdb' && err?.code === '40001') {
+              serializationError = true
+            }
+            throw err
+          }
+        })
+
+        release()
+        await ctx.boss.offWork(ctx.schema)
+        if (!serializationError) {
+          expect(plainAffected).toBe(0)
+          expect(attemptAffected).toBe(0)
+        }
+        await expectNewerAttemptUntouched(jobId)
+      })
+
+      it('should keep a stale batch job fenced in a mixed complete() with includeQueued', async function () {
+        const boss = ctx.boss = await helper.start(config())
+        const claimed = await boss.send(ctx.schema, {}, { retryLimit: 2, retryDelay: 60 })
+        const queued = await boss.send(ctx.schema, {}, { startAfter: 3600 })
+        assertTruthy(claimed)
+        assertTruthy(queued)
+
+        const entered = Promise.withResolvers<void>()
+        const release = Promise.withResolvers<void>()
+        let response: types.CommandResponse | undefined
+        let serializationError = false
+
+        await boss.work(ctx.schema, { transactional: true }, async ([job], tx) => {
+          entered.resolve()
+          await release.promise
+          try {
+            response = await boss.complete(ctx.schema, [job.id, queued], null, { includeQueued: true, db: tx })
+          } catch (err: any) {
+            if (ctx.bossConfig.backend === 'cockroachdb' && err?.code === '40001') {
+              serializationError = true
+            }
+            throw err
+          }
+        })
+
+        await entered.promise
+        await boss.fail(ctx.schema, claimed)
+        expect((await boss.getJobById(ctx.schema, claimed))?.state).toBe('retry')
+
+        release.resolve()
+        await boss.offWork(ctx.schema)
+        if (!serializationError) {
+          expect(response?.affected).toBe(1)
+          expect(response?.settled).toEqual([queued])
+        }
+        expect((await boss.getJobById(ctx.schema, claimed))?.state).toBe('retry')
+        expect((await boss.getJobById(ctx.schema, queued))?.state).toBe('created')
+      })
+
+      it('should preserve plain ID semantics for other jobs in a mixed settlement', async function () {
+        const boss = ctx.boss = await helper.start(config())
+        const claimed = await boss.send(ctx.schema)
+        const queued = await boss.send(ctx.schema, {}, { startAfter: 3600 })
+        assertTruthy(claimed)
+        assertTruthy(queued)
+        let affected: number | undefined
+        const done = Promise.withResolvers<void>()
+
+        await boss.work(ctx.schema, { transactional: true }, async ([job], tx) => {
+          try {
+            affected = (await boss.cancel(ctx.schema, [job.id, queued], { db: tx })).affected
+          } finally {
+            done.resolve()
+          }
+        })
+
+        await done.promise
+        await boss.offWork(ctx.schema)
+        expect(affected).toBe(2)
+        for (const id of [claimed, queued]) {
+          expect((await boss.getJobById(ctx.schema, id))?.state).toBe('cancelled')
+        }
+      })
     })
 
     describe('claim lost while the handler runs', function () {
