@@ -3,6 +3,7 @@ import { createProxyService } from '../src/index.js'
 import { bossMethodNames } from '../src/routes.js'
 import { findJobsOptionsSchema } from '../src/contracts.js'
 import { Hono, type MiddlewareHandler } from 'hono'
+import { HTTPException } from 'hono/http-exception'
 
 type BossMethod = string
 
@@ -260,8 +261,9 @@ describe('proxy api routes', () => {
       // Request without auth header should be rejected
       const request = await postJson('http://local/api/send', { name: 'queue' })
       const response = await app.fetch(request)
-      // Auth is enforced (may return 401, 403, or 500 if middleware throws)
-      expect(response.status).not.toBe(200)
+      expect(response.status).toBe(401)
+      expect(response.headers.get('www-authenticate')).toMatch(/^Basic/)
+      expect(await response.json()).toEqual({ ok: false, error: { message: 'Unauthorized' } })
     })
 
     it('rejects requests with wrong credentials', async () => {
@@ -281,7 +283,41 @@ describe('proxy api routes', () => {
         body: JSON.stringify({ name: 'queue' })
       })
       const response = await app.fetch(request)
-      expect(response.status).not.toBe(200)
+      expect(response.status).toBe(401)
+    })
+
+    it('answers a CORS preflight without credentials and still refuses the request itself', async () => {
+      const { boss, calls } = createBossMock()
+      const { app } = await createProxyService({
+        options: {},
+        bossFactory: () => boss as any,
+        env: {
+          PGBOSS_PROXY_AUTH_USERNAME: 'admin',
+          PGBOSS_PROXY_AUTH_PASSWORD: 'secret',
+          PGBOSS_PROXY_CORS_ORIGIN: 'https://example.com'
+        }
+      })
+
+      const preflight = await app.fetch(new Request('http://local/api/send', {
+        method: 'OPTIONS',
+        headers: {
+          origin: 'https://example.com',
+          'access-control-request-method': 'POST',
+          'access-control-request-headers': 'Content-Type,Authorization'
+        }
+      }))
+      expect(preflight.status).toBe(204)
+      expect(preflight.headers.get('access-control-allow-origin')).toBe('https://example.com')
+
+      const request = new Request('http://local/api/send', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', origin: 'https://example.com' },
+        body: JSON.stringify({ name: 'queue' })
+      })
+      const response = await app.fetch(request)
+      expect(response.status).toBe(401)
+      expect(response.headers.get('access-control-allow-origin')).toBe('https://example.com')
+      expect(calls.get('send')).toHaveLength(0)
     })
 
     it('accepts requests with correct credentials', async () => {
@@ -1184,6 +1220,65 @@ describe('proxy api routes', () => {
     expect(body.result.events).toBeDefined()
     expect(body.result.scheduleKinds).toEqual({ cron: 'cron', rrule: 'rrule' })
     expect(body.result.scheduleMissedPolicies).toEqual({ skip: 'skip', once: 'once' })
+  })
+
+  it('answers an HTTPException from middleware with its status and the JSON envelope', async () => {
+    const { boss } = createBossMock()
+    const middleware: MiddlewareHandler = async () => {
+      throw new HTTPException(403, { message: 'mw says no' })
+    }
+
+    const { app } = await createProxyService({ options: {}, bossFactory: () => boss as any, middleware })
+
+    const response = await app.fetch(await postJson('http://local/api/send', { name: 'queue' }))
+    expect(response.status).toBe(403)
+    expect(await response.json()).toEqual({ ok: false, error: { message: 'mw says no' } })
+  })
+
+  it('keeps the retry and cookie headers of an HTTPException refusal', async () => {
+    const { boss } = createBossMock()
+    const middleware: MiddlewareHandler = async () => {
+      const headers = new Headers({ 'retry-after': '30', 'content-encoding': 'gzip' })
+      headers.append('set-cookie', 'a=1')
+      headers.append('set-cookie', 'b=2')
+      throw new HTTPException(429, { res: new Response('slow down', { status: 429, headers }) })
+    }
+
+    const { app } = await createProxyService({ options: {}, bossFactory: () => boss as any, middleware })
+
+    const response = await app.fetch(await postJson('http://local/api/send', { name: 'queue' }))
+    expect(response.status).toBe(429)
+    expect(response.headers.get('retry-after')).toBe('30')
+    expect(response.headers.getSetCookie()).toEqual(['a=1', 'b=2'])
+    expect(response.headers.get('content-encoding')).toBeNull()
+    expect(response.headers.get('content-type')).toMatch(/application\/json/)
+    expect(await response.json()).toEqual({ ok: false, error: { message: 'slow down' } })
+  })
+
+  it('answers a POST with the wrong content type with 415 and the JSON envelope', async () => {
+    const { boss } = createBossMock()
+    const { app } = await createProxyService({ options: {}, bossFactory: () => boss as any })
+
+    const response = await app.fetch(new Request('http://local/api/send', {
+      method: 'POST',
+      headers: { 'content-type': 'text/plain' },
+      body: 'name'
+    }))
+    expect(response.status).toBe(415)
+    expect(response.headers.get('content-type')).toMatch(/application\/json/)
+  })
+
+  it('keeps the generic message for an HTTPException that is a server error', async () => {
+    const { boss } = createBossMock()
+    const middleware: MiddlewareHandler = async () => {
+      throw new HTTPException(502, { message: 'upstream detail' })
+    }
+
+    const { app } = await createProxyService({ options: {}, bossFactory: () => boss as any, middleware })
+
+    const response = await app.fetch(await postJson('http://local/api/send', { name: 'queue' }))
+    expect(response.status).toBe(500)
+    expect(await response.json()).toEqual({ ok: false, error: { message: 'Internal server error' } })
   })
 
   it('middleware can reject requests with 401', async () => {
