@@ -1,4 +1,6 @@
-import { expect } from 'vitest'
+import { expect, vi } from 'vitest'
+import { PgBoss } from '../src/index.ts'
+import Timekeeper from '../src/timekeeper.ts'
 import * as helper from './testHelper.ts'
 import { ctx } from './hooks.ts'
 import type { Clock, ClockTimer } from '../src/types.ts'
@@ -72,6 +74,36 @@ const REPEATING = ['queueCache'] as const
 const WORKER_POLL_SECONDS = 7
 
 describe('clock option', function () {
+  it('releases manager intervals after a startup retry', async function () {
+    const clock = new RecordingClock()
+    ctx.boss = new PgBoss({
+      ...ctx.bossConfig,
+      clock,
+      schedule: true,
+      queueCacheIntervalSeconds: PERIOD_SECONDS.queueCache
+    })
+    const spy = vi.spyOn(Timekeeper.prototype, 'start').mockRejectedValueOnce(new Error('start boom'))
+
+    try {
+      await ctx.boss.start({ attempts: 2 })
+      expect(spy).toHaveBeenCalledTimes(2)
+    } finally {
+      spy.mockRestore()
+      await ctx.boss.stop()
+    }
+
+    expect(clock.live.size).toBe(0)
+    const intervals = (period: number) => clock.armed.setInterval.filter(ms => ms === period)
+    expect(intervals(PERIOD_SECONDS.queueCache * 1000)).toHaveLength(1)
+    expect(intervals(2000)).toHaveLength(1)
+
+    await ctx.boss.start()
+    expect(intervals(PERIOD_SECONDS.queueCache * 1000)).toHaveLength(2)
+    expect(intervals(2000)).toHaveLength(2)
+    await ctx.boss.stop()
+    expect(clock.live.size).toBe(0)
+  })
+
   it('routes timers and time reads through the clock and releases every timer on stop', async function () {
     const clock = new RecordingClock()
 
