@@ -84,7 +84,7 @@ Every endpoint returns the same JSON envelope:
 { "ok": false, "error": { "message": "..." } }
 ```
 
-The `result` field holds the return value of the pg-boss method. The proxy answers `200` for success, `400` for invalid input, `413` for a body that's too large, and `500` for a server error.
+The `result` field holds the return value of the pg-boss method. The proxy answers `200` for success, `400` for invalid input, `401` for missing or wrong credentials, `413` for a body that's too large, and `500` for a server error. A `4xx` thrown as an `HTTPException` by your middleware keeps its status and message, and so does Hono's own `415` for a wrong content type.
 
 ## Entry points
 
@@ -536,7 +536,7 @@ PGBOSS_PROXY_AUTH_USERNAME=admin
 PGBOSS_PROXY_AUTH_PASSWORD=secret
 ```
 
-Set both variables or neither. Auth then applies to every route under the prefix (`/api/*`, for example). The root page (`/`), the Swagger docs (`/docs`) and the OpenAPI spec (`/openapi.json`) sit outside the prefix and stay public.
+Set both variables or neither. Auth then applies to every route under the prefix (`/api/*`, for example). A request without valid credentials gets a `401` and a `WWW-Authenticate` header. The root page (`/`), the Swagger docs (`/docs`) and the OpenAPI spec (`/openapi.json`) sit outside the prefix and stay public.
 
 ### CORS
 
@@ -562,7 +562,7 @@ PGBOSS_PROXY_CORS_CREDENTIALS=true
 PGBOSS_PROXY_CORS_MAX_AGE=3600
 ```
 
-When `PGBOSS_PROXY_CORS_ORIGIN` is set, the proxy applies CORS middleware to every route under the prefix, but not to the root page or docs.
+When `PGBOSS_PROXY_CORS_ORIGIN` is set, the proxy applies CORS middleware to every route under the prefix, but not to the root page or docs. CORS runs before auth. A browser preflight gets its answer without credentials.
 
 ### Custom middleware
 
@@ -605,7 +605,7 @@ const { app, boss } = await createProxyService({
 - Return `true` to let the call through. `false` refuses it with `403 Forbidden`. `{ status, message }` refuses it with that status. Anything else, including returning nothing, refuses the call with `403`.
 - The refusal keeps any headers you set on the context before returning, such as `WWW-Authenticate`.
 - `/meta` is authorized as the method `meta`. Requests for the root page, the docs and the OpenAPI spec don't reach `authorize`, because they aren't API routes.
-- An `authorize` hook that throws answers `500`. The response includes the message only when `exposeErrors` is on.
+- An `authorize` hook that throws answers `500`. The response includes the message only when `exposeErrors` is on. An `HTTPException` below `500` keeps its status and message in every case.
 - A request for a method removed by `routes.allow` or `routes.deny` answers `404` before `authorize` is called, because the method has no route.
 
 ### Mounting several services
