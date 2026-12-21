@@ -790,7 +790,7 @@ const report = await generateReport(job.data)
 const { affected } = await boss.complete('report-generation', job, { reportUrl: report.url })
 ```
 
-A plain id applies to whatever attempt currently holds the job, which is what an operator acting on a job wants. `work()` always settles and refreshes by attempt.
+A plain id applies to whatever attempt currently holds the job, which is what an operator acting on a job wants. The exception is a [`transactional`](./workers.md#work-name-options-handler) handler's own jobs, where a call through `tx` applies only to the attempt the handler holds. `work()` always settles and refreshes by attempt.
 
 ### `complete(name, id, data, options)`
 
