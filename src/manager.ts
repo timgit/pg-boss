@@ -2785,13 +2785,22 @@ class Manager extends EventEmitter implements types.EventsMixin {
       const result = await db.executeSql(query.text, query.values)
       return result?.rows || []
     } catch (err: any) {
-      // The only fetch error tolerated is a unique-constraint violation (SQLSTATE 23505) from a
-      // policy or singleton index when a concurrent fetch won the same slot. Such a violation counts
-      // as an empty fetch. Any other error (a DB outage, a malformed query) is rethrown. Swallowing
-      // it turned every failed fetch into a silent [] with no error event, indistinguishable from an
-      // empty queue. Rethrowing routes it to the worker's onError (emits `error`) or to a direct caller.
-      if (err?.code !== '23505') throw err
-      return []
+      // A unique-constraint violation (SQLSTATE 23505) from a policy or singleton index means a
+      // concurrent fetch won the same slot. Such a violation counts as an empty fetch.
+      //
+      // A deadlock (40P01) is the same race over two or more keys. A batch claim on a singleton or
+      // stately queue writes each key's active slot in the order its plan visits the rows. On a
+      // small queue the plan can visit them in id order. Two batches can then take the same keys in
+      // opposite orders and wait on each other. Postgres rolls one back, and that fetch claimed
+      // nothing. On pg-boss's own pool it counts as an empty fetch too. A caller's db gets the error,
+      // because the deadlock aborted the caller's transaction.
+      //
+      // Any other error (a DB outage, a malformed query) is rethrown. Swallowing it turned every
+      // failed fetch into a silent [] with no error event, indistinguishable from an empty queue.
+      // Rethrowing routes it to the worker's onError (emits `error`) or to a direct caller.
+      if (err?.code === '23505') return []
+      if (isDeadlock(err) && db === this.db) return []
+      throw err
     }
   }
 

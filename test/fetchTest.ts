@@ -1,6 +1,7 @@
 import { expect, vi } from 'vitest'
 import * as helper from './testHelper.ts'
 import { ctx } from './hooks.ts'
+import { isDistributedBackend, distributedTimeout } from './timeouts.ts'
 
 describe('fetch', function () {
   it('surfaces a non-unique-violation fetch error instead of swallowing it into []', async function () {
@@ -32,6 +33,61 @@ describe('fetch', function () {
 
     spy.mockRestore()
   })
+
+  it('treats a deadlock as an empty fetch', async function () {
+    ctx.boss = await helper.start(ctx.bossConfig)
+
+    await ctx.boss.fetch(ctx.schema)
+
+    const db = ctx.boss.getDb()
+    const spy = vi.spyOn(db, 'executeSql')
+      .mockRejectedValueOnce(Object.assign(new Error('deadlock detected'), { code: '40P01' }))
+
+    const jobs = await ctx.boss.fetch(ctx.schema)
+    expect(jobs).toEqual([])
+
+    spy.mockRestore()
+  })
+
+  it('rethrows a deadlock from a fetch in a caller\'s db', async function () {
+    ctx.boss = await helper.start(ctx.bossConfig)
+
+    await ctx.boss.fetch(ctx.schema)
+
+    const db = { executeSql: () => Promise.reject(Object.assign(new Error('deadlock detected'), { code: '40P01' })) }
+
+    await expect(ctx.boss.fetch(ctx.schema, { db })).rejects.toThrow('deadlock detected')
+  })
+
+  // Two batch fetches on a singleton queue that each take keys a and b. Each claim writes its active
+  // slots in the order its plan visits the rows, which on a queue this small is id order. When the
+  // claims overlap and their orders differ, each waits on the other. Postgres rolls one back as a
+  // deadlock after deadlock_timeout (1s by default). Each deadlock costs a second, which the raised
+  // budget covers. PGlite has one connection, and CockroachDB reports the same race as a retry error.
+  it.skipIf(helper.isPglite || helper.isCockroachDb)('should not reject two batch fetches that take the same keys on a singleton queue', async function () {
+    ctx.boss = await helper.start({ ...ctx.bossConfig, max: 4, supervise: false, schedule: false, noDefault: true })
+
+    await ctx.boss.createQueue(ctx.schema, { policy: 'singleton' })
+
+    // Warms the queue cache. Both fetches below then reach the database together.
+    await ctx.boss.fetch(ctx.schema)
+
+    for (let round = 0; round < 20; round++) {
+      await ctx.boss.deleteAllJobs(ctx.schema)
+
+      for (const singletonKey of ['a', 'b', 'b', 'a']) {
+        await ctx.boss.send(ctx.schema, null, { singletonKey })
+      }
+
+      const results = await Promise.allSettled([
+        ctx.boss.fetch(ctx.schema, { batchSize: 2 }),
+        ctx.boss.fetch(ctx.schema, { batchSize: 2 })
+      ])
+
+      expect(results.filter(result => result.status === 'rejected').map(result => (result as PromiseRejectedResult).reason.message)).toEqual([])
+    }
+  }, isDistributedBackend ? distributedTimeout : 30000)
+
   it('should reject missing queue argument', async function () {
     ctx.boss = await helper.start(ctx.bossConfig)
     await expect(async () => {
