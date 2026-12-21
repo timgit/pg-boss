@@ -275,7 +275,10 @@ export class PgBoss extends EventEmitter<types.PgBossEventMap> {
 
     this.#warnIfSchemaNewer(storedVersion)
 
-    if (isAttachable(this.#config.clock)) {
+    // A retry after a failed attempt keeps the attachment the earlier attempt made. stop() disposes
+    // only the one held here. A second attachment would leave the clock table and the override
+    // body in place after it.
+    if (isAttachable(this.#config.clock) && !this.#attachedClock) {
       this.#attachedClock = await this.#config.clock.attach({ db: this.#db, schema: this.#config.schema, idle: this.#idle })
     }
 

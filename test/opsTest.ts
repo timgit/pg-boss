@@ -5,6 +5,7 @@ import { PgBoss, TestClock } from '../src/index.ts'
 import Manager from '../src/manager.ts'
 import Timekeeper from '../src/timekeeper.ts'
 import { delay } from '../src/tools.ts'
+import * as plans from '../src/plans.ts'
 import { ctx } from './hooks.ts'
 
 describe('ops', function () {
@@ -576,6 +577,33 @@ describe('ops', function () {
     const jobId = await ctx.boss.send(ctx.schema)
     expect(jobId).toBeTruthy()
     await ctx.boss.stop()
+  })
+
+  it('should release a TestClock attached by a failed start() attempt', async function () {
+    const clock = new TestClock('2020-01-01T00:00:00Z')
+    ctx.boss = new PgBoss({ ...ctx.bossConfig, clock, schedule: true })
+    ctx.boss.on('warning', () => {})
+
+    // The first attempt fails after the clock attached. The retry must not attach a second time.
+    const spy = vi.spyOn(Timekeeper.prototype, 'start').mockRejectedValueOnce(new Error('start boom'))
+
+    try {
+      await ctx.boss.start({ attempts: 2 })
+    } finally {
+      spy.mockRestore()
+      await ctx.boss.stop()
+    }
+
+    // A target left with the clock would push to the closed pool and keep the clock table.
+    await clock.setTime('2020-01-02T00:00:00Z')
+
+    const db = await helper.getDb()
+    try {
+      const { rows } = await db.executeSql('SELECT to_regclass($1) AS oid', [plans.clockTable(ctx.schema)])
+      expect(rows[0].oid).toBeNull()
+    } finally {
+      await db.close()
+    }
   })
 
   it('should dedupe concurrent start() calls to one in-flight promise', async function () {
