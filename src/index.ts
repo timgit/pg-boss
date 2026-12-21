@@ -194,9 +194,10 @@ export class PgBoss extends EventEmitter<types.PgBossEventMap> {
       return this
     }
 
-    // Cleared to false before any subsystem is started (not just on success): if #doStart throws
-    // partway through, subsystems already started (e.g. manager's queueCacheInterval/wipInterval)
-    // must still be reachable by stop() for cleanup even when no workers have registered.
+    // Cleared before any subsystem starts, not only on success. A #doStart that throws partway
+    // leaves subsystems running, such as the manager's queueCacheInterval and wipInterval, and
+    // stop() has to reach them. While #stopped is true, stop() returns at once unless workers
+    // registered before start().
     this.#stopped = false
 
     this.#startingPromise = this.#startAttempts(attempts)
