@@ -34,7 +34,9 @@ export const events: types.Events = Object.freeze({
   stopped: 'stopped',
   bam: 'bam',
   flow: 'flow',
-  listening: 'listening'
+  listening: 'listening',
+  listenerDisconnected: 'listenerDisconnected',
+  listenerReconnected: 'listenerReconnected'
 })
 
 export function getConstructionPlans (schema?: string, options?: types.ConstructionPlanOptions) {

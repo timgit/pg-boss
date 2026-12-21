@@ -8,7 +8,9 @@ import { emitAndPersistWarning } from './warning.ts'
 const events = {
   error: 'error',
   warning: 'warning',
-  listening: 'listening'
+  listening: 'listening',
+  listenerDisconnected: 'listenerDisconnected',
+  listenerReconnected: 'listenerReconnected'
 }
 
 const WARNING_TYPE = 'listen_notify_unavailable'
@@ -81,6 +83,9 @@ class Notifier extends EventEmitter implements types.EventsMixin {
     this.#attempts++
 
     let handle: types.ListenHandle
+    // True from the loss of an established session until LISTEN succeeds again. Failed reconnect
+    // attempts in between belong to the same outage.
+    let disconnected = false
 
     try {
       // Resolve the channel literal once from the shared SQL expression. LISTEN can't take an
@@ -92,7 +97,17 @@ class Notifier extends EventEmitter implements types.EventsMixin {
       handle = await this.#db.listen!(
         channel,
         payload => this.#manager.notifyQueue(payload),
-        () => this.#manager.forceFetchLnWorkers()
+        () => {
+          this.#manager.forceFetchLnWorkers()
+          if (!disconnected || !current()) return
+          disconnected = false
+          this.#emitConnectionEvent(events.listenerReconnected)
+        },
+        () => {
+          if (disconnected || !current()) return
+          disconnected = true
+          this.#emitConnectionEvent(events.listenerDisconnected)
+        }
       )
     } catch (err: any) {
       if (!current()) return
@@ -123,6 +138,16 @@ class Notifier extends EventEmitter implements types.EventsMixin {
 
     this.#handle = handle
     this.emit(events.listening, { attempts: this.#attempts })
+  }
+
+  // The db adapter calls this from its reconnect logic, where a throw from an event listener would
+  // read as a failed connection. It is emitted as an error instead.
+  #emitConnectionEvent (event: string) {
+    try {
+      this.emit(event)
+    } catch (err) {
+      this.emit(events.error, err)
+    }
   }
 
   #scheduleRetry (generation: number) {

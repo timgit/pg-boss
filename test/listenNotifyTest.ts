@@ -285,6 +285,34 @@ helper.describeListenNotify('listen/notify', function () {
     expect(notifyProcessed).toBe(2)
   })
 
+  helper.itPglite('emits a disconnect and a reconnect when the listener drops, and neither on stop', async function () {
+    ctx.boss = await helper.start({ ...ctx.bossConfig, useListenNotify: true, noDefault: true })
+    const boss = ctx.boss
+    boss.on('error', () => {})
+
+    const seen: string[] = []
+    boss.on('listening', () => seen.push('listening'))
+    boss.on('listenerDisconnected', () => seen.push('listenerDisconnected'))
+    boss.on('listenerReconnected', () => seen.push('listenerReconnected'))
+
+    const killer = await helper.getDb()
+    try {
+      await terminateListener(killer, ctx.schema)
+
+      for (let i = 0; i < 100; i++) {
+        if (seen.length >= 2) break
+        await delay(100)
+      }
+    } finally {
+      await killer.close()
+    }
+
+    expect(seen).toEqual(['listenerDisconnected', 'listenerReconnected'])
+
+    await boss.stop({ timeout: 2000 })
+    expect(seen).toEqual(['listenerDisconnected', 'listenerReconnected'])
+  })
+
   helper.itPglite('warns and continues polling when the database connection cannot LISTEN', async function () {
     const config = helper.getConfig({ schema: ctx.schema })
 

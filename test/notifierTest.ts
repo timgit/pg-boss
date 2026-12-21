@@ -325,7 +325,99 @@ describe('notifier', function () {
 
     await notifier.stop()
   })
+
+  it('emits one disconnect and one reconnect per outage', async function () {
+    const { db, session } = listeningDb()
+    const notifier = new Notifier(db, fakeManager, config)
+    const seen = recordConnectionEvents(notifier)
+
+    await notifier.start()
+    expect(seen).toEqual([]) // the initial subscribe is reported by `listening`
+
+    session.onDisconnect()
+    session.onDisconnect() // a reconnect attempt that failed during the same outage
+    expect(seen).toEqual(['listenerDisconnected'])
+
+    session.onReconnect()
+    session.onReconnect()
+    expect(seen).toEqual(['listenerDisconnected', 'listenerReconnected'])
+
+    session.onDisconnect()
+    session.onReconnect()
+    expect(seen).toEqual(['listenerDisconnected', 'listenerReconnected', 'listenerDisconnected', 'listenerReconnected'])
+
+    await notifier.stop()
+  })
+
+  it('emits no connection events once stopped', async function () {
+    const { db, session } = listeningDb()
+    const notifier = new Notifier(db, fakeManager, config)
+    const seen = recordConnectionEvents(notifier)
+
+    await notifier.start()
+    await notifier.stop()
+    session.onDisconnect()
+    session.onReconnect()
+    expect(seen).toEqual([])
+
+    // stop() during an outage: the reconnect that lands afterwards is not reported, and a new
+    // start() does not inherit the outage.
+    await notifier.start()
+    session.onDisconnect()
+    const { onReconnect: staleReconnect } = session
+    await notifier.stop()
+    await notifier.start()
+    staleReconnect()
+    session.onReconnect()
+    expect(seen).toEqual(['listenerDisconnected'])
+
+    await notifier.stop()
+  })
+
+  it('emits an error when a connection event listener throws', async function () {
+    const { db, session } = listeningDb()
+    let fetches = 0
+    const manager = { ...fakeManager, forceFetchLnWorkers () { fetches++ } }
+    const notifier = new Notifier(db, manager, config)
+
+    const errors: any[] = []
+    notifier.on('error', e => errors.push(e.message))
+    notifier.on('listenerDisconnected', () => { throw new Error('disconnected listener') })
+    notifier.on('listenerReconnected', () => { throw new Error('reconnected listener') })
+
+    await notifier.start()
+
+    expect(() => session.onDisconnect()).not.toThrow()
+    expect(() => session.onReconnect()).not.toThrow()
+    expect(errors).toEqual(['disconnected listener', 'reconnected listener'])
+    expect(fetches).toBe(2)
+
+    await notifier.stop()
+  })
 })
+
+// Hands the test the callbacks the notifier gave the latest listen() call. Like a real adapter, it
+// calls onReconnect for the initial subscribe.
+function listeningDb () {
+  const session = { onReconnect: () => {}, onDisconnect: () => {} }
+  const db = fakeDb({
+    listen: async (_channel, _onNotification, onReconnect, onDisconnect) => {
+      Object.assign(session, { onReconnect, onDisconnect })
+      onReconnect()
+      return { close: async () => {} }
+    }
+  })
+
+  return { db, session }
+}
+
+function recordConnectionEvents (notifier: Notifier) {
+  const seen: string[] = []
+  for (const event of ['listenerDisconnected', 'listenerReconnected']) {
+    notifier.on(event, () => seen.push(event))
+  }
+  return seen
+}
 
 // Lets the promise chain a retry timer starts run to completion.
 async function flush () {

@@ -210,11 +210,13 @@ class Db extends EventEmitter implements types.IDatabase, types.EventsMixin {
   // (not a pooled connection) is used so the listener never depletes the query pool and so
   // reconnection is self-contained. TCP keepalive plus a same-session heartbeat detect silent
   // drops and lost subscriptions. The client reconnects with capped backoff, re-runs LISTEN,
-  // then calls onReconnect so the caller can recover missed messages.
+  // then calls onReconnect so the caller can recover missed messages. onDisconnect is called when
+  // an established connection is lost, and can be called again while reconnect attempts fail.
   async listen (
     channel: string,
     onNotification: (payload: string) => void,
-    onReconnect: () => void
+    onReconnect: () => void,
+    onDisconnect?: () => void
   ): Promise<types.ListenHandle> {
     assert(this.opened, 'Database not opened. Call start() before using pg-boss, or again after stop().')
 
@@ -257,7 +259,9 @@ class Db extends EventEmitter implements types.IDatabase, types.EventsMixin {
       target.removeAllListeners()
       target.end().catch(() => {})
       this.emit('error', error)
-      if (established) scheduleReconnect()
+      if (!established) return
+      scheduleReconnect()
+      onDisconnect?.()
     }
 
     const scheduleHeartbeat = (target: pg.Client) => {
