@@ -79,6 +79,9 @@ class Registrar extends EventEmitter implements types.EventsMixin {
     this.#active = true
     this.#nurse.start()
 
+    // A failed registration is emitted, and the next beat registers again. With no error listener
+    // the emit throws. start() then rejects with no timer armed and nothing it started left running.
+    // A stop() after it still marks the row stopped when the registration returned a started_on.
     try {
       await this.#register().catch(err => { this.emit(events.error, err) })
       this.#timer = this.#config.clock.setInterval(() => { this.#beat() }, this.#config.instanceHeartbeatSeconds! * 1000)
@@ -101,8 +104,8 @@ class Registrar extends EventEmitter implements types.EventsMixin {
       this.#recount = undefined
     }
 
-    // A running recount still has a query to send. The pool can close once this returns.
-    // With no error listener, a failure in either one rejects. The pool still has to close.
+    // A running recount still has a query to send. stop() closes the pool once this returns.
+    // With no error listener, a failure in either one rejects. Teardown still has to finish.
     await Promise.allSettled([this.#recounting, this.#beating])
     this.#nurse.stop()
   }
