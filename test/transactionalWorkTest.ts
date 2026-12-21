@@ -63,6 +63,25 @@ describeTransactional('transactional work', function () {
     expect(rows[0].job_id).toBe(jobId)
   })
 
+  it('should complete only the original claim when the handler replaces a batch entry', async function () {
+    const boss = ctx.boss = await helper.start(ctx.bossConfig)
+    await boss.send(ctx.schema)
+    const [other] = await boss.fetch(ctx.schema)
+    const id = await boss.send(ctx.schema)
+    helper.assertTruthy(id)
+    const entered = Promise.withResolvers<void>()
+
+    await boss.work(ctx.schema, { transactional: true }, async jobs => {
+      jobs[0] = other
+      entered.resolve()
+    })
+
+    await entered.promise
+    await boss.offWork(ctx.schema)
+    expect((await boss.getJobById(ctx.schema, id))?.state).toBe('completed')
+    expect((await boss.getJobById(ctx.schema, other.id))?.state).toBe('active')
+  })
+
   it('should roll handler writes back when the handler throws', async function () {
     ctx.boss = await helper.start(ctx.bossConfig)
 

@@ -6,6 +6,34 @@ import { PgBoss, TestClock } from '../src/index.ts'
 import { ctx } from './hooks.ts'
 
 describe('work lifecycle', function () {
+  it.each(['success', 'failure'])('should settle the original batch on %s when the handler changes its jobs', async function (outcome) {
+    const boss = ctx.boss = await helper.start(ctx.bossConfig)
+    const first = await boss.send(ctx.schema, {}, { retryLimit: 0 })
+    const second = await boss.send(ctx.schema, {}, { retryLimit: 0 })
+    assertTruthy(first)
+    assertTruthy(second)
+    const entered = Promise.withResolvers<void>()
+    let batchLength: number | undefined
+
+    await boss.work(ctx.schema, { batchSize: 2 }, async jobs => {
+      batchLength = jobs.length
+      try {
+        jobs.shift()
+        jobs[0].retryCount++
+      } finally {
+        entered.resolve()
+      }
+      if (outcome === 'failure') throw new Error('batch failed')
+    })
+
+    await entered.promise
+    await boss.offWork(ctx.schema)
+    expect(batchLength).toBe(2)
+    for (const id of [first, second]) {
+      expect((await boss.getJobById(ctx.schema, id))?.state).toBe(outcome === 'success' ? 'completed' : 'failed')
+    }
+  })
+
   it('should emit wip event every 2s for workers', async function () {
     ctx.boss = await helper.start(ctx.bossConfig)
 

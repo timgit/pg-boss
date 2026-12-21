@@ -787,7 +787,10 @@ class Manager extends EventEmitter implements types.EventsMixin {
     // the missing job makes that harmless, since a handler that settled a job no longer holds its
     // claim either, and the rest of the batch runs on untouched.
     const claims = new Map(jobs.map(job => [job.id, new AbortController()]))
-    jobs.forEach(job => { job.signal = AbortSignal.any([ac.signal, claims.get(job.id)!.signal]) })
+    const handlerJobs = jobs.map(job => ({
+      ...job,
+      signal: AbortSignal.any([ac.signal, claims.get(job.id)!.signal])
+    }))
 
     // Store AbortController on worker so it can be aborted after graceful shutdown
     if (worker) {
@@ -904,8 +907,8 @@ class Manager extends EventEmitter implements types.EventsMixin {
       }
 
       const handler = Promise.resolve(transaction
-        ? (callback as unknown as types.TransactionalWorkHandler<T>)(jobs, untracked(transaction.db))
-        : callback(jobs))
+        ? (callback as unknown as types.TransactionalWorkHandler<T>)(handlerJobs, untracked(transaction.db))
+        : callback(handlerJobs))
 
       handling = handler
       handler.then(() => { handlerSettled = true }, () => { handlerSettled = true })
