@@ -23,6 +23,7 @@ export const PG_ERROR = {
   foreignKeyViolation: '23503',
   undefinedTable: '42P01',
   checkViolation: '23514',
+  uniqueViolation: '23505',
   deadlockDetected: '40P01'
 }
 

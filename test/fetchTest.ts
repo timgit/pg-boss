@@ -49,6 +49,22 @@ describe('fetch', function () {
     spy.mockRestore()
   })
 
+  it('treats a unique violation reported in errno as an empty fetch', async function () {
+    ctx.boss = await helper.start(ctx.bossConfig)
+
+    await ctx.boss.fetch(ctx.schema)
+
+    // Bun.SQL puts the SQLSTATE in errno and its own code in code.
+    const db = ctx.boss.getDb()
+    const spy = vi.spyOn(db, 'executeSql')
+      .mockRejectedValueOnce(Object.assign(new Error('duplicate key value'), { code: 'ERR_POSTGRES_SERVER_ERROR', errno: '23505' }))
+
+    const jobs = await ctx.boss.fetch(ctx.schema)
+    expect(jobs).toEqual([])
+
+    spy.mockRestore()
+  })
+
   it('rethrows a deadlock from a fetch in a caller\'s db', async function () {
     ctx.boss = await helper.start(ctx.bossConfig)
 

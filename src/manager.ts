@@ -32,6 +32,10 @@ function isDeadlock (err: any): boolean {
   return err?.code === plans.PG_ERROR.deadlockDetected || err?.errno === plans.PG_ERROR.deadlockDetected
 }
 
+function isUniqueViolation (err: any): boolean {
+  return err?.code === plans.PG_ERROR.uniqueViolation || err?.errno === plans.PG_ERROR.uniqueViolation
+}
+
 // serialization_failure, which CockroachDB raises for a transaction it has to restart.
 const SERIALIZATION_FAILURE = '40001'
 const UPSERT_ATTEMPTS = 3
@@ -2801,7 +2805,7 @@ class Manager extends EventEmitter implements types.EventsMixin {
       // Any other error (a DB outage, a malformed query) is rethrown. Swallowing it turned every
       // failed fetch into a silent [] with no error event, indistinguishable from an empty queue.
       // Rethrowing routes it to the worker's onError (emits `error`) or to a direct caller.
-      if (err?.code === '23505') return []
+      if (isUniqueViolation(err)) return []
       if (isDeadlock(err) && db === this.db) return []
       throw err
     }
@@ -2903,7 +2907,7 @@ class Manager extends EventEmitter implements types.EventsMixin {
       await this.restore(name, ids, { db })
       return new Set(ids)
     } catch (err: any) {
-      if (err?.code !== '23505') throw err
+      if (!isUniqueViolation(err)) throw err
     }
 
     const givenBack = new Set<string>()
@@ -2916,7 +2920,7 @@ class Manager extends EventEmitter implements types.EventsMixin {
         givenBack.add(id)
       } catch (err: any) {
         if (err?.code === '25P02') break
-        if (err?.code !== '23505') throw err
+        if (!isUniqueViolation(err)) throw err
       }
     }
 
