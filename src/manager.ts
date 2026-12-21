@@ -38,6 +38,9 @@ const UPSERT_ATTEMPTS = 3
 
 const QUEUE_NOT_FOUND = 'PGBOSS_QUEUE_NOT_FOUND'
 
+// retry_count is always non-negative. This sentinel never matches a row in SQL.
+const CONFLICTING_ATTEMPT = -1
+
 // How long deleteQueue() keeps trying for the locks a queue with its own table needs: 25 ms doubling
 // to 400 ms between tries, about 3 seconds in all.
 const DELETE_QUEUE_ATTEMPTS = 12
@@ -663,8 +666,9 @@ class Manager extends EventEmitter implements types.EventsMixin {
     if (this.config.noMultiMutationCte) {
       const outputById = new Map(items.map(item => [item.id, this.mapCompletionDataArg(item.output)]))
       return this.ensureTransaction(this.db, async (tx) => {
-        const selectQuery = plans.selectJobsToFailById(this.config.schema, table, true)
-        const { rows: jobs } = await tx.executeSql(selectQuery.text, [name, ids, plans.attemptPairs(ids, items.map(item => item.retryCount))])
+        const attempts = items.map(item => item.retryCount)
+        const selectQuery = plans.selectJobsToFailById(this.config.schema, table, attempts)
+        const { rows: jobs } = await tx.executeSql(selectQuery.text, [name, ids, plans.attemptPairs(ids, attempts)])
 
         if (jobs.length === 0) {
           return { jobs: ids, requested: ids.length, affected: 0, settled: [] }
@@ -1261,19 +1265,28 @@ class Manager extends EventEmitter implements types.EventsMixin {
     const landed = response.settled ?? (response.affected < response.requested ? [] : response.jobs)
 
     for (const id of landed) {
-      claims.settled.add(id)
+      claims.settled.add(plans.canonicalUuid(id))
     }
   }
 
-  // A stale handler could settle a newer attempt by id and pass #assertClaimHeld.
-  // Supply the claimed retry counts only when every id belongs to this batch.
-  // The same id in another queue has its own retry count.
-  #handlerAttempts (name: string, options: types.ConnectionOptions, ids: string[]): number[] | undefined {
+  // A stale handler could settle a newer attempt by id or with a JobAttempt for another
+  // attempt and pass #assertClaimHeld. Look up each id in canonical UUID form. A claimed
+  // job keeps its batch retry count, and a conflicting JobAttempt matches nothing. An id
+  // outside the batch keeps its caller-supplied attempt or usual state check. The same id
+  // in another queue has its own retry count.
+  #handlerAttempts (name: string, options: types.ConnectionOptions, ids: string[], fetched?: number[]): plans.Attempts | undefined {
     const claims = options.db && this.#handlerClaims.get(options.db)
 
-    if (claims?.name !== name || !ids.every(id => claims.attempts.has(id))) return undefined
+    if (claims?.name !== name) return fetched
 
-    return ids.map(id => claims.attempts.get(id)!)
+    const attempts = ids.map((id, i) => {
+      const claimed = claims.attempts.get(plans.canonicalUuid(id))
+      if (claimed === undefined) return fetched?.[i]
+      if (fetched !== undefined && fetched[i] !== claimed) return CONFLICTING_ATTEMPT
+      return claimed
+    })
+
+    return attempts.some(attempt => attempt !== undefined) ? attempts : undefined
   }
 
   async start () {
@@ -2908,7 +2921,7 @@ class Manager extends EventEmitter implements types.EventsMixin {
     assert(items.length, `${funcName}() requires an id`)
 
     if (items.every(item => typeof item === 'string')) {
-      return { ids: items as string[] }
+      return { ids: (Array.isArray(id) ? items.slice() : items) as string[] }
     }
 
     const jobs = items as types.JobAttempt[]
@@ -2962,7 +2975,7 @@ class Manager extends EventEmitter implements types.EventsMixin {
     Attorney.assertQueueName(name)
     const db = this.assertDb(options)
     const { ids, attempts: fetched } = this.mapAttemptArg(id, 'complete')
-    const attempts = fetched ?? this.#handlerAttempts(name, options, ids)
+    const attempts = this.#handlerAttempts(name, options, ids, fetched)
 
     return this.#telemetry.settle('complete', name, ids, async () => {
       const { table } = await this.getQueueCache(name)
@@ -2975,7 +2988,7 @@ class Manager extends EventEmitter implements types.EventsMixin {
       if (this.config.noMultiMutationCte) {
         response = await this.completeDistributed(name, ids, outputData, table, db, options.includeQueued, attempts)
       } else {
-        const sql = plans.completeJobs(this.config.schema, table, options.includeQueued, !!attempts)
+        const sql = plans.completeJobs(this.config.schema, table, options.includeQueued, attempts)
         const result = await db.executeSql(sql, attempts ? [name, ids, outputData, plans.attemptPairs(ids, attempts)] : [name, ids, outputData])
         response = this.mapCommandResponse(ids, result)
       }
@@ -2998,10 +3011,10 @@ class Manager extends EventEmitter implements types.EventsMixin {
     return fn(db)
   }
 
-  private async completeDistributed (name: string, ids: string[], outputData: any, table: string, db: types.IDatabase, includeQueued?: boolean, attempts?: number[]): Promise<types.CommandResponse> {
+  private async completeDistributed (name: string, ids: string[], outputData: any, table: string, db: types.IDatabase, includeQueued?: boolean, attempts?: plans.Attempts): Promise<types.CommandResponse> {
     // Dependency unblocking is handled out of band by the background resolver (Navigator), so
     // completion is a single statement on every backend.
-    const sql = plans.completeJobsDistributed(this.config.schema, table, includeQueued, !!attempts)
+    const sql = plans.completeJobsDistributed(this.config.schema, table, includeQueued, attempts)
     const { rows } = await db.executeSql(sql, attempts ? [name, ids, outputData, plans.attemptPairs(ids, attempts)] : [name, ids, outputData])
     return { jobs: ids, requested: ids.length, affected: rows.length, settled: rows.map(row => row.id) }
   }
@@ -3011,7 +3024,7 @@ class Manager extends EventEmitter implements types.EventsMixin {
     Attorney.assertQueueName(name)
     const db = this.assertDb(options)
     const { ids, attempts: fetched } = this.mapAttemptArg(id, 'fail')
-    const attempts = fetched ?? this.#handlerAttempts(name, options, ids)
+    const attempts = this.#handlerAttempts(name, options, ids, fetched)
 
     return this.#telemetry.settle('fail', name, ids, async () => {
       const { table } = await this.getQueueCache(name)
@@ -3025,7 +3038,7 @@ class Manager extends EventEmitter implements types.EventsMixin {
       if (this.config.noMultiMutationCte) {
         response = await this.failDistributed(name, ids, outputData, table, db, attempts)
       } else {
-        const sql = plans.failJobsById(this.config.schema, table, !!attempts)
+        const sql = plans.failJobsById(this.config.schema, table, attempts)
         const result = await db.executeSql(sql, attempts ? [name, ids, outputData, plans.attemptPairs(ids, attempts)] : [name, ids, outputData])
         response = this.mapCommandResponse(ids, result)
       }
@@ -3036,12 +3049,12 @@ class Manager extends EventEmitter implements types.EventsMixin {
     })
   }
 
-  private async failDistributed (name: string, ids: string[], outputData: any, table: string, db: types.IDatabase, attempts?: number[]): Promise<types.CommandResponse> {
+  private async failDistributed (name: string, ids: string[], outputData: any, table: string, db: types.IDatabase, attempts?: plans.Attempts): Promise<types.CommandResponse> {
     // CockroachDB doesn't support multi-mutation CTEs, but does support transactions, so the
     // delete + re-insert is split into separate statements run atomically.
     return this.ensureTransaction(db, async (tx) => {
       // Step 1: Select jobs to fail
-      const selectQuery = plans.selectJobsToFailById(this.config.schema, table, !!attempts)
+      const selectQuery = plans.selectJobsToFailById(this.config.schema, table, attempts)
       const { rows: jobs } = await tx.executeSql(selectQuery.text, attempts ? [name, ids, plans.attemptPairs(ids, attempts)] : [name, ids])
 
       if (jobs.length === 0) {
@@ -3234,12 +3247,12 @@ class Manager extends EventEmitter implements types.EventsMixin {
     Attorney.assertQueueName(name)
     const db = this.assertDb(options)
     const { ids, attempts: fetched } = this.mapAttemptArg(id, 'deleteJob')
-    const attempts = fetched ?? this.#handlerAttempts(name, options, ids)
+    const attempts = this.#handlerAttempts(name, options, ids, fetched)
 
     return this.#telemetry.settle('delete', name, ids, async () => {
       const { table } = await this.getQueueCache(name)
 
-      const sql = plans.deleteJobsById(this.config.schema, table, !!attempts)
+      const sql = plans.deleteJobsById(this.config.schema, table, attempts)
       const result = await db.executeSql(sql, attempts ? [name, ids, plans.attemptPairs(ids, attempts)] : [name, ids])
       await this.#reduceRetained(options, name, result, true)
       const response = this.mapCommandResponse(ids, result)
@@ -3362,12 +3375,12 @@ class Manager extends EventEmitter implements types.EventsMixin {
     Attorney.assertQueueName(name)
     const db = this.assertDb(options)
     const { ids, attempts: fetched } = this.mapAttemptArg(id, 'cancel')
-    const attempts = fetched ?? this.#handlerAttempts(name, options, ids)
+    const attempts = this.#handlerAttempts(name, options, ids, fetched)
 
     return this.#telemetry.settle('cancel', name, ids, async () => {
       const { table } = await this.getQueueCache(name)
 
-      const sql = plans.cancelJobs(this.config.schema, table, !!attempts)
+      const sql = plans.cancelJobs(this.config.schema, table, attempts)
       const result = await db.executeSql(sql, attempts ? [name, ids, plans.attemptPairs(ids, attempts)] : [name, ids])
       const response = this.mapCommandResponse(ids, result)
 
@@ -3432,9 +3445,10 @@ class Manager extends EventEmitter implements types.EventsMixin {
   async touch (name: string, id: string | string[] | types.JobAttempt | types.JobAttempt[], options: types.ConnectionOptions = {}): Promise<types.CommandResponse> {
     Attorney.assertQueueName(name)
     const db = this.assertDb(options)
-    const { ids, attempts } = this.mapAttemptArg(id, 'touch')
+    const { ids, attempts: fetched } = this.mapAttemptArg(id, 'touch')
+    const attempts = this.#handlerAttempts(name, options, ids, fetched)
     const { table } = await this.getQueueCache(name)
-    const sql = plans.touchJobs(this.config.schema, table, !!attempts)
+    const sql = plans.touchJobs(this.config.schema, table, attempts)
     const result = await db.executeSql(sql, attempts ? [name, ids, plans.attemptPairs(ids, attempts)] : [name, ids])
     return this.mapCommandResponse(ids, result)
   }
