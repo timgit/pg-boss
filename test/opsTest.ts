@@ -145,6 +145,23 @@ describe('ops', function () {
     expect(stoppedCount).toBe(0)
   })
 
+  it('should stop a worker on an internal queue and stop only once', async function () {
+    ctx.boss = await helper.start(ctx.bossConfig)
+
+    let stoppedCount = 0
+    ctx.boss.on('stopped', () => { stoppedCount++ })
+
+    await ctx.boss.createQueue('__pgboss__send-it')
+    await ctx.boss.work('__pgboss__send-it', { pollingIntervalSeconds: 0.5 }, async () => {})
+    expect(ctx.boss.getWipData({ includeInternal: true }).length).toBe(1)
+
+    await ctx.boss.stop({ close: false })
+    await ctx.boss.stop({ close: false })
+
+    expect(ctx.boss.getWipData({ includeInternal: true })).toEqual([])
+    expect(stoppedCount).toBe(1)
+  })
+
   it('should drain workers registered before start() and leave the adapter usable', async function () {
     const owner = ctx.boss = await helper.start(ctx.bossConfig)
     const db = owner.getDb()
