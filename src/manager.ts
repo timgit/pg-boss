@@ -788,6 +788,8 @@ class Manager extends EventEmitter implements types.EventsMixin {
     // the missing job makes that harmless, since a handler that settled a job no longer holds its
     // claim either, and the rest of the batch runs on untouched.
     const claims = new Map(jobs.map(job => [job.id, new AbortController()]))
+    // The handler gets its own array and its own copy of each job. Heartbeats, the settle and a
+    // shutdown's fail use the batch as fetched, whatever the handler does to its copy.
     const handlerJobs = jobs.map(job => ({
       ...job,
       signal: AbortSignal.any([ac.signal, claims.get(job.id)!.signal])
