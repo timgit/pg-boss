@@ -1,4 +1,5 @@
 import type { MeterProvider, TextMapPropagator, TracerProvider } from '@opentelemetry/api'
+import type { XminHorizonSource } from './plans.ts'
 
 export type JobStates = {
   created: 'created',
@@ -1741,9 +1742,131 @@ export type UpdateQueueOptions = Omit<Queue, 'name' | 'partition' | 'policy' | '
   heartbeatSeconds?: number | null;
 }
 
-export interface Warning { type: WarningType, message: string, data: object }
+/**
+ * The `data` of a `warning` event, by warning type. A row from `getWarnings()` can differ.
+ * @see https://pgboss.io/api/events#warning-types
+ */
+export interface WarningDataMap {
+  slow_query: { elapsed: number, sql: string, values: unknown[] }
+  queue_backlog: { name: string, queuedCount: number, warningQueueSize: number, pinSeconds: number }
+  queue_paused: { name: string, pausedOn: Date, queuedCount: number }
+  clock_skew: { seconds: number, direction: 'slower' | 'faster' }
+  listen_notify_unavailable: {
+    /**
+     * @deprecated Use the warning's top-level `type`.
+     */
+    type: 'listen_notify_unavailable'
+    /**
+     * Set when the backend has no `LISTEN`.
+     */
+    backend?: BackendProfile
+    /**
+     * Set, with `error`, when a listener failed to start.
+     */
+    instance?: string
+    error?: string
+  }
+  invalid_schedule: { queue: string, key: string, cron: string, timezone: string }
+  index_bloat: IndexBloat
+  xmin_horizon: XminHorizonWarningData | XminHorizonUnreadableWarningData
+  autovacuum_disabled: VacuumWarningTable
+  monitor_backoff: { elapsedSeconds: number, naptimeSeconds: number, backoffSeconds: number, backoffUntil: Date }
+  transactional_pool_headroom: {
+    /**
+     * @deprecated Use the warning's top-level `type`.
+     */
+    type: 'transactional_pool_headroom'
+    max: number
+    transactionalWorkers: number
+  }
+  transaction_timeout_probe: {
+    /**
+     * @deprecated Use the warning's top-level `type`.
+     */
+    type: 'transaction_timeout_probe'
+  }
+  start_retry: {
+    /**
+     * @deprecated Use the warning's top-level `type`.
+     */
+    type: 'start_retry'
+    attempts: number
+    error?: string
+  }
+  schema_newer: {
+    /**
+     * @deprecated Use the warning's top-level `type`.
+     */
+    type: 'schema_newer'
+    schemaVersion: number
+    releaseSchemaVersion: number
+  }
+  handler_overrun: {
+    /**
+     * @deprecated Use the warning's top-level `type`.
+     */
+    type: 'handler_overrun'
+    instance: string
+    queue: string
+    jobs: string[]
+    expireInSeconds: number
+  }
+  unsupported_backend: { backend: BackendProfile }
+}
 
-export type WarningType = 'slow_query' | 'queue_backlog' | 'queue_paused' | 'clock_skew' | 'listen_notify_unavailable' | 'invalid_schedule' | 'index_bloat' | 'xmin_horizon' | 'autovacuum_disabled' | 'monitor_backoff' | 'transactional_pool_headroom' | 'transaction_timeout_probe' | 'start_retry' | 'schema_newer' | 'handler_overrun' | 'unsupported_backend'
+/** The table with the most dead rows, in the `autovacuum_disabled` and `xmin_horizon` data. */
+export interface VacuumWarningTable {
+  table: string
+  tables: string[]
+  liveTuples: number
+  deadTuples: number
+  budget: number
+  /**
+   * `null` when the table has never been vacuumed.
+   */
+  vacuumAgeSeconds: number | null
+}
+
+/** The `xmin_horizon` data when pg-boss found what holds the transaction horizon back. */
+export interface XminHorizonWarningData extends VacuumWarningTable {
+  source: XminHorizonSource
+  holder: string
+  holderClass: string
+  /**
+   * The `holder*` fields below and `self` are `null` unless the holder is a backend this role can read.
+   */
+  holderPid: number | null
+  holderApplicationName: string | null
+  holderUserName: string | null
+  holderState: string | null
+  holderTransactionSeconds: number | null
+  /** Whether the holder is pg-boss. */
+  self: boolean | null
+  opaqueBackends: number
+  transactions: number
+  oldestTransactionSeconds: number | null
+  unreadableSources: string[]
+}
+
+/** The `xmin_horizon` data when the connected role can read none of the horizon sources. */
+export interface XminHorizonUnreadableWarningData {
+  /**
+   * @deprecated Use the warning's top-level `type`.
+   */
+  type: 'xmin_horizon'
+  instance: string
+  error: string
+}
+
+export type WarningType = keyof WarningDataMap
+
+/**
+ * The payload of a `warning` event. Checking `type` narrows `data`. A minor release can add types.
+ * @see https://pgboss.io/api/events#warning
+ */
+export type Warning = {
+  [T in WarningType]: { type: T, message: string, data: WarningDataMap[T] }
+}[WarningType]
 
 /**
  * A warning written to the `warning` table, as returned by `getWarnings()`.

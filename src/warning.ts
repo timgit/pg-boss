@@ -32,11 +32,11 @@ export interface WarningContext {
 /**
  * Emits a warning event without persisting it
  */
-export function emitWarning (
+export function emitWarning<T extends types.WarningType> (
   emitter: EventEmitter,
-  type: types.WarningType,
+  type: T,
   message: string,
-  data: object
+  data: types.WarningDataMap[T]
 ): void {
   emitter.emit('warning', { type, message, data })
 }
@@ -46,11 +46,11 @@ export function emitWarning (
  * This is a shared utility to avoid duplicating warning persistence logic
  * across boss.ts and timekeeper.ts.
  */
-export async function emitAndPersistWarning (
+export async function emitAndPersistWarning<T extends types.WarningType> (
   ctx: WarningContext,
-  type: types.WarningType,
+  type: T,
   message: string,
-  data: object
+  data: types.WarningDataMap[T]
 ): Promise<void> {
   emitWarning(ctx.emitter, type, message, data)
 
