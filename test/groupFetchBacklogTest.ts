@@ -396,74 +396,78 @@ describe('group fetch behind a skipped group backlog', function () {
     expect(ran).toEqual(['scan'])
   })
 
-  it('claims through the hop for a worker with localGroupConcurrency', async function () {
-    // This test runs on real time. A worker polls on timers, which a TestClock fires only on tick().
-    ctx.boss = await helper.start({ ...ctx.bossConfig })
+  for (const [label, localGroupConcurrency] of [['', 1], [' tiers', { default: 1, tiers: { gold: 2 } }]] as const) {
+    it(`claims through the hop for a worker with localGroupConcurrency${label}`, async function () {
+      // This test runs on real time. A worker polls on timers, which a TestClock fires only on tick().
+      ctx.boss = await helper.start({ ...ctx.bossConfig })
 
-    await ctx.boss.send(ctx.schema, { id: 'busy-active' }, { group: { id: 'busy' } })
+      await ctx.boss.send(ctx.schema, { id: 'busy-active' }, { group: { id: 'busy' } })
 
-    let release: () => void = () => {}
-    const blocked = new Promise<void>(resolve => { release = resolve })
-    const seen: string[] = []
-    const ran = watchFetches(ctx.boss)
+      let release: () => void = () => {}
+      const blocked = new Promise<void>(resolve => { release = resolve })
+      const seen: string[] = []
+      const ran = watchFetches(ctx.boss)
 
-    await ctx.boss.work<{ id: string }>(ctx.schema, { localConcurrency: 2, localGroupConcurrency: 1, pollingIntervalSeconds: 0.5 }, async ([job]) => {
-      seen.push(job.data.id)
-      if (job.data.id === 'busy-active') await blocked
+      await ctx.boss.work<{ id: string }>(ctx.schema, { localConcurrency: 2, localGroupConcurrency, pollingIntervalSeconds: 0.5 }, async ([job]) => {
+        seen.push(job.data.id)
+        if (job.data.id === 'busy-active') await blocked
+      })
+
+      // The backlog goes in once the worker counts busy-active. Two pollers that start together can
+      // both fetch before that count exists. Once busy is at its limit, a poll takes step one and then
+      // the full scan. Add a after that.
+      await helper.until(() => seen.includes('busy-active'), 10_000)
+      await ctx.boss.insert(ctx.schema, Array.from({ length: BACKLOG }, () => ({ data: { id: 'busy' }, group: { id: 'busy' } })))
+      ran.length = 0
+      await helper.until(() => ran.join().includes('window,scan'), 10_000)
+      await ctx.boss.send(ctx.schema, { id: 'a' }, { group: { id: 'a' } })
+
+      await helper.until(() => seen.includes('a'), 10_000)
+      release()
+
+      expect(seen.filter(id => id.startsWith('busy'))).toEqual(['busy-active'])
+      expect(ran).toContain('hop')
     })
+  }
 
-    // The backlog goes in once the worker counts busy-active. Two pollers that start together can
-    // both fetch before that count exists. Once busy is at its limit, a poll takes step one and then
-    // the full scan. Add a after that.
-    await helper.until(() => seen.includes('busy-active'), 10_000)
-    await ctx.boss.insert(ctx.schema, Array.from({ length: BACKLOG }, () => ({ data: { id: 'busy' }, group: { id: 'busy' } })))
-    ran.length = 0
-    await helper.until(() => ran.join().includes('window,scan'), 10_000)
-    await ctx.boss.send(ctx.schema, { id: 'a' }, { group: { id: 'a' } })
+  for (const [label, localGroupConcurrency] of [['', 1], [' tiers', { default: 1, tiers: { gold: 2 } }]] as const) {
+    it(`counts step one's claims against localGroupConcurrency${label} in the second step`, async function () {
+      // This test runs on real time. A worker polls on timers, which a TestClock fires only on tick().
+      ctx.boss = await helper.start({ ...ctx.bossConfig })
 
-    await helper.until(() => seen.includes('a'), 10_000)
-    release()
+      await ctx.boss.send(ctx.schema, { id: 'busy-active' }, { group: { id: 'busy' } })
 
-    expect(seen.filter(id => id.startsWith('busy'))).toEqual(['busy-active'])
-    expect(ran).toContain('hop')
-  })
+      let release: () => void = () => {}
+      const blocked = new Promise<void>(resolve => { release = resolve })
+      const batches: string[][] = []
+      const ran = watchFetches(ctx.boss)
 
-  it('counts step one\'s claims against localGroupConcurrency in the second step', async function () {
-    // This test runs on real time. A worker polls on timers, which a TestClock fires only on tick().
-    ctx.boss = await helper.start({ ...ctx.bossConfig })
+      await ctx.boss.work<{ id: string }>(ctx.schema, { localConcurrency: 2, localGroupConcurrency, batchSize: 2, pollingIntervalSeconds: 0.5 }, async (jobs) => {
+        const ids = jobs.map(job => job.data.id)
+        batches.push(ids.sort())
+        if (ids.includes('busy-active')) await blocked
+      })
 
-    await ctx.boss.send(ctx.schema, { id: 'busy-active' }, { group: { id: 'busy' } })
+      // A worker fetch takes the grouped path once a group is at its local limit. Wait for one so
+      // every poll after the insert sees busy as full.
+      await helper.until(() => batches.flat().includes('busy-active'), 10_000)
+      ran.length = 0
+      await helper.until(() => ran.includes('window'), 10_000)
 
-    let release: () => void = () => {}
-    const blocked = new Promise<void>(resolve => { release = resolve })
-    const batches: string[][] = []
-    const ran = watchFetches(ctx.boss)
+      // One statement, ordered by priority. The window reads other-1 and then busy jobs, claims
+      // other-1 and comes back short and full. The second step has to count other-1, or it claims
+      // other-2 ahead of a.
+      await ctx.boss.insert(ctx.schema, [
+        { data: { id: 'other-1' }, group: { id: 'other' }, priority: 3 },
+        ...Array.from({ length: BACKLOG }, () => ({ data: { id: 'busy' }, group: { id: 'busy' }, priority: 2 })),
+        { data: { id: 'other-2' }, group: { id: 'other' }, priority: 1 },
+        { data: { id: 'a' }, group: { id: 'a' }, priority: 0 }
+      ])
 
-    await ctx.boss.work<{ id: string }>(ctx.schema, { localConcurrency: 2, localGroupConcurrency: 1, batchSize: 2, pollingIntervalSeconds: 0.5 }, async (jobs) => {
-      const ids = jobs.map(job => job.data.id)
-      batches.push(ids.sort())
-      if (ids.includes('busy-active')) await blocked
+      await helper.until(() => batches.flat().includes('other-1'), 10_000)
+      release()
+
+      expect(batches.find(ids => ids.includes('other-1'))).toEqual(['a', 'other-1'])
     })
-
-    // A worker fetch takes the grouped path once a group is at its local limit. Wait for one so
-    // every poll after the insert sees busy as full.
-    await helper.until(() => batches.flat().includes('busy-active'), 10_000)
-    ran.length = 0
-    await helper.until(() => ran.includes('window'), 10_000)
-
-    // One statement, ordered by priority. The window reads other-1 and then busy jobs, claims
-    // other-1 and comes back short and full. The second step has to count other-1, or it claims
-    // other-2 ahead of a.
-    await ctx.boss.insert(ctx.schema, [
-      { data: { id: 'other-1' }, group: { id: 'other' }, priority: 3 },
-      ...Array.from({ length: BACKLOG }, () => ({ data: { id: 'busy' }, group: { id: 'busy' }, priority: 2 })),
-      { data: { id: 'other-2' }, group: { id: 'other' }, priority: 1 },
-      { data: { id: 'a' }, group: { id: 'a' }, priority: 0 }
-    ])
-
-    await helper.until(() => batches.flat().includes('other-1'), 10_000)
-    release()
-
-    expect(batches.find(ids => ids.includes('other-1'))).toEqual(['a', 'other-1'])
-  })
+  }
 })

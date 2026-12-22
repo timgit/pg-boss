@@ -131,4 +131,33 @@ describe('localGroupConcurrency (tier & retry)', function () {
     // but the enterprise tier still has capacity.
     expect(enterpriseJobsProcessed).toBe(2)
   })
+
+  it('should run other groups while a group is at its own tier limit', async function () {
+    ctx.boss = await helper.start(ctx.bossConfig)
+
+    for (let i = 0; i < 20; i++) {
+      await ctx.boss.send(ctx.schema, { group: 'a' }, { group: { id: 'a' } })
+    }
+    await ctx.boss.send(ctx.schema, { group: 'b' }, { group: { id: 'b' } })
+
+    let releaseFirst: () => void
+    const firstReleased = new Promise<void>(resolve => { releaseFirst = resolve })
+    const started: string[] = []
+
+    await ctx.boss.work<{ group: string }>(ctx.schema, {
+      localConcurrency: 5,
+      localGroupConcurrency: { default: 1, tiers: { gold: 5 } },
+      pollingIntervalSeconds: 0.5
+    }, async ([job]) => {
+      started.push(job.data.group)
+      if (started.length === 1) await firstReleased
+    })
+
+    await helper.until(() => started.includes('b'), 10_000)
+
+    const startedWhileHeld = [...started]
+    releaseFirst!()
+
+    expect(startedWhileHeld).toEqual(['a', 'b'])
+  })
 })

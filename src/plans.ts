@@ -2663,6 +2663,7 @@ export interface FetchJobOptions {
   ignoreStartAfter?: boolean
   ignoreGroups?: string[] | null
   groupConcurrency?: number | GroupConcurrencyConfig
+  localGroupTiers?: GroupConcurrencyConfig & { active: Record<string, number> }
   minPriority?: number
   maxPriority?: number
 }
@@ -2787,8 +2788,8 @@ export function fetchNextJob (options: FetchJobOptions, noSkipLocked = false): S
 }
 
 /**
- * Step one of a fetch with a group option (`groupConcurrency` or `ignoreGroups`), on any policy but
- * key_strict_fifo. It claims like fetchNextJob, from at most `windowSize` waiting jobs in fetch
+ * Step one of a fetch with a group option (`groupConcurrency`, `ignoreGroups` or `localGroupTiers`), on any
+ * policy but key_strict_fifo. It claims like fetchNextJob, from at most `windowSize` waiting jobs in fetch
  * order, which bounds what a skipped group's backlog costs the read. The filters run on the window's
  * rows before the lock step looks any of them up.
  *
@@ -2860,7 +2861,8 @@ export interface GroupHopOptions {
   // The most waiting groups the hop visits, skipped ones included.
   maxVisits: number
   // Set with localGroupConcurrency. They carry the highest local limit and the jobs this process holds
-  // per group, step one's claims included. The database cannot count these.
+  // per group, step one's claims included. The database cannot count these. `localGroupTiers`
+  // replaces both when it is set.
   localMaxLimit?: number
   localActive?: Record<string, number>
 }
@@ -2913,7 +2915,9 @@ export function fetchGroupHop (options: FetchJobOptions, noSkipLocked: boolean, 
     capacity.push(`GREATEST(${groupLimit} - ${activeCount}, 0)`)
   }
 
-  if (hop.localMaxLimit != null) {
+  if (parts.localGroupCapacity) {
+    capacity.push(`GREATEST(${parts.localGroupCapacity('f', 'v')}, 0)`)
+  } else if (hop.localMaxLimit != null) {
     const localMaxParam = addParam(values, hop.localMaxLimit, 'int')
     const localActiveParam = addParam(values, JSON.stringify(hop.localActive ?? {}), 'text::jsonb')
     capacity.push(`GREATEST(${localMaxParam} - COALESCE((${localActiveParam} ->> v.group_id)::int, 0), 0)`)
@@ -3067,6 +3071,7 @@ interface FetchParts {
   singletonProbe: string
   singletonProbeFor: (alias: string) => string
   groupFilters: string
+  localGroupCapacity?: (job: string, group: string) => string
   whereConditions: string
   lockClause: string
   claimCtes: string
@@ -3076,7 +3081,7 @@ interface FetchParts {
 // The pieces fetchNextJob, fetchGroupWindow and fetchGroupHop share: the conditions a waiting job
 // must meet, and the ranking and UPDATE that claim the locked rows in `next`.
 function fetchParts (options: FetchJobOptions, noSkipLocked: boolean): FetchParts {
-  const { schema, table, name, policy, limit, includeMetadata, includeTraceContext = false, ignoreStartAfter = false, groupConcurrency, minPriority, maxPriority } = options
+  const { schema, table, name, policy, limit, includeMetadata, includeTraceContext = false, ignoreStartAfter = false, groupConcurrency, localGroupTiers, minPriority, maxPriority } = options
 
   const keyStrictFifo = policy === QUEUE_POLICIES.key_strict_fifo
   const singletonPolicy = policy === QUEUE_POLICIES.singleton || policy === QUEUE_POLICIES.stately
@@ -3208,7 +3213,20 @@ function fetchParts (options: FetchJobOptions, noSkipLocked: boolean): FetchPart
     : ''
   const singletonProbe = singletonProbeFor('j')
 
-  const groupFilters = [ignoreGroupsFilter, groupConcurrencyFilter].filter(Boolean).join('\n          AND ')
+  let localGroupCapacity: FetchParts['localGroupCapacity']
+
+  if (localGroupTiers) {
+    const tiers = addParam(params.values, JSON.stringify(localGroupTiers.tiers), 'text::jsonb')
+    const defaultLimit = addParam(params.values, localGroupTiers.default, 'int')
+    const active = addParam(params.values, JSON.stringify(localGroupTiers.active), 'text::jsonb')
+
+    localGroupCapacity = (job, group) =>
+      `COALESCE((${tiers} ->> ${job}.group_tier)::int, ${defaultLimit}) - COALESCE((${active} ->> ${group}.group_id)::int, 0)`
+  }
+
+  const localTierFilter = localGroupCapacity ? `(j.group_id IS NULL OR ${localGroupCapacity('j', 'j')} > 0)` : ''
+
+  const groupFilters = [ignoreGroupsFilter, groupConcurrencyFilter, localTierFilter].filter(Boolean).join('\n          AND ')
 
   const whereConditions = [
     `j.name = '${name}'`,
@@ -3232,7 +3250,8 @@ function fetchParts (options: FetchJobOptions, noSkipLocked: boolean): FetchPart
     ignoreGroupsFilter,
     minPriorityCondition,
     maxPriorityCondition,
-    groupConcurrencyFilter
+    groupConcurrencyFilter,
+    localTierFilter
   ].filter(Boolean).join('\n          AND ')
 
   const singletonCte = singletonFetch
@@ -3305,6 +3324,7 @@ function fetchParts (options: FetchJobOptions, noSkipLocked: boolean): FetchPart
     singletonProbe,
     singletonProbeFor,
     groupFilters,
+    localGroupCapacity,
     whereConditions,
     lockClause,
     claimCtes: `${singletonCte}
