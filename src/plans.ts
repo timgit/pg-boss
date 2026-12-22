@@ -1705,12 +1705,12 @@ export function releaseQueueDeletionTime (schema: string, queues: string[], clai
 // failure. See Timekeeper.onCron(). Reading `claim` through EXISTS does not make the UPDATE
 // conditional - a data-modifying CTE always runs, exactly once, whether or not the outer query
 // reads it.
-export function trySetCronTime (schema: string, seconds: number) {
+export function trySetCronTime (schema: string, seconds: number, skipLocked?: boolean) {
   return `
     WITH prior AS (
       SELECT cron_on, EXTRACT( EPOCH FROM (${schema}.job_now() - cron_on) ) as elapsed FROM ${schema}.version
     ), claim AS (
-      ${trySetTimestamp(schema, 'cron_on', seconds)}
+      ${trySetTimestamp(schema, 'cron_on', seconds, skipLocked)}
     )
     SELECT prior.cron_on as "priorCronOn", prior.elapsed as "elapsed", EXISTS (SELECT 1 FROM claim) as "claimed",
       (SELECT claimed_on FROM claim) as "claimedOn"
@@ -1718,16 +1718,25 @@ export function trySetCronTime (schema: string, seconds: number) {
   `
 }
 
-export function trySetBamTime (schema: string, seconds: number) {
-  return trySetTimestamp(schema, 'bam_on', seconds)
+// How old a version row claim timestamp is. A claim that skipped a locked row reads this to
+// tell a claim that was due from one that was refused on time. See claimInterval in tools.ts.
+export function versionClaimElapsed (schema: string, column: string) {
+  return `
+    SELECT EXTRACT( EPOCH FROM (${schema}.job_now() - COALESCE(${column}, ${schema}.job_now() - interval '1 week') ) ) as elapsed
+    FROM ${schema}.version
+  `
 }
 
-export function trySetFlowTime (schema: string, seconds: number) {
-  return trySetTimestamp(schema, 'flow_on', seconds)
+export function trySetBamTime (schema: string, seconds: number, skipLocked?: boolean) {
+  return trySetTimestamp(schema, 'bam_on', seconds, skipLocked)
 }
 
-export function trySetReindexTime (schema: string, seconds: number) {
-  return trySetTimestamp(schema, 'reindex_on', seconds)
+export function trySetFlowTime (schema: string, seconds: number, skipLocked?: boolean) {
+  return trySetTimestamp(schema, 'flow_on', seconds, skipLocked)
+}
+
+export function trySetReindexTime (schema: string, seconds: number, skipLocked?: boolean) {
+  return trySetTimestamp(schema, 'reindex_on', seconds, skipLocked)
 }
 
 // The claim that decides which instance in a deployment runs an interval pass: whoever moves the
@@ -1744,11 +1753,31 @@ export function trySetReindexTime (schema: string, seconds: number) {
 // It is not what keeps a real deployment's passes on schedule. That is the timer: see ClaimTimer,
 // which anchors the next attempt to the moment this statement stamps the row rather than to a grid
 // fixed before it ran.
-function trySetTimestamp (schema: string, column: string, seconds: number) {
-  return `
+function trySetTimestamp (schema: string, column: string, seconds: number, skipLocked?: boolean) {
+  const due = `EXTRACT( EPOCH FROM (${schema}.job_now() - COALESCE(${column}, ${schema}.job_now() - interval '1 week') ) ) >= ${seconds}`
+
+  if (!skipLocked) {
+    return `
     UPDATE ${schema}.version
     SET ${column} = ${schema}.job_now()
-    WHERE EXTRACT( EPOCH FROM (${schema}.job_now() - COALESCE(${column}, ${schema}.job_now() - interval '1 week') ) ) >= ${seconds}
+    WHERE ${due}
+    RETURNING ${column} as claimed_on
+  `
+  }
+
+  // The row is taken with SKIP LOCKED first. A locked row belongs to a claim another session
+  // holds open. This claim answers with no row and the next interval tries again. Waiting would
+  // hold a pool connection for the length of that session's commit. It can end in a statement
+  // timeout for a pass another instance already owns.
+  return `
+    WITH due AS (
+      SELECT 1 FROM ${schema}.version
+      WHERE ${due}
+      FOR NO KEY UPDATE SKIP LOCKED
+    )
+    UPDATE ${schema}.version
+    SET ${column} = ${schema}.job_now()
+    FROM due
     RETURNING ${column} as claimed_on
   `
 }
@@ -1787,10 +1816,10 @@ function queueRowLock (skipLocked?: boolean) {
   return `ORDER BY name FOR NO KEY UPDATE${skipLocked ? ' SKIP LOCKED' : ''}`
 }
 
-// Whether the queue claims may skip locked rows. Only on stock Postgres: the name order already
-// prevents the deadlock everywhere, and skipping is an optimization the other backends are not
-// tested with. PGlite has a single connection, so it has nothing to skip.
-export function queueClaimSkipLocked (backend: string | undefined, noSkipLocked?: boolean): boolean {
+// Whether the interval claims may skip locked rows. Only on stock Postgres. Skipping is an
+// optimization the other backends are not tested with. PGlite has a single connection. It has
+// nothing to skip.
+export function claimSkipLocked (backend: string | undefined, noSkipLocked?: boolean): boolean {
   return backend === 'postgres' && !noSkipLocked
 }
 
