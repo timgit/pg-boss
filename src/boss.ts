@@ -3,7 +3,7 @@ import EventEmitter from 'node:events'
 import { ClaimTimer } from './claimTimer.ts'
 import type Manager from './manager.ts'
 import * as plans from './plans.ts'
-import { delay, unwrapSQLResult } from './tools.ts'
+import { claimInterval, delay, unwrapSQLResult } from './tools.ts'
 import * as types from './types.ts'
 import { emitAndPersistWarning, type WarningContext } from './warning.ts'
 
@@ -433,7 +433,7 @@ class Boss extends EventEmitter implements types.EventsMixin {
       this.#config.schema,
       names,
       this.#config.monitorIntervalSeconds,
-      plans.queueClaimSkipLocked(this.#config.backend, this.#config.noSkipLocked)
+      plans.claimSkipLocked(this.#config.backend, this.#config.noSkipLocked)
     )
     const { rows } = await this.#executeQuery(command)
 
@@ -586,7 +586,7 @@ class Boss extends EventEmitter implements types.EventsMixin {
   async #maintain (table: string, names: string[]) {
     if (this.#stopping) return
 
-    const skipLocked = plans.queueClaimSkipLocked(this.#config.backend, this.#config.noSkipLocked)
+    const skipLocked = plans.claimSkipLocked(this.#config.backend, this.#config.noSkipLocked)
     const command = plans.trySetQueueDeletionTime(this.#config.schema, names, this.#config.maintenanceIntervalSeconds, skipLocked)
     const { rows } = await this.#executeQuery(command)
     const queues: string[] = rows.map((q) => q.name)
@@ -1093,8 +1093,15 @@ class Boss extends EventEmitter implements types.EventsMixin {
     // locally instead, on the same interval.
     if (!force) {
       if (rebuilding) {
-        const claim = plans.trySetReindexTime(this.#config.schema, this.#config.reindexIntervalSeconds)
-        const { rows } = await this.#executeQuery(claim)
+        const skipLocked = plans.claimSkipLocked(this.#config.backend, this.#config.noSkipLocked)
+        const claim = plans.trySetReindexTime(this.#config.schema, this.#config.reindexIntervalSeconds, skipLocked)
+        const { rows } = await claimInterval(
+          () => this.#executeQuery(claim),
+          result => result.rows.length === 1,
+          async () => skipLocked && Number((await this.#executeQuery(
+            plans.versionClaimElapsed(this.#config.schema, 'reindex_on')
+          )).rows[0]?.elapsed) >= this.#config.reindexIntervalSeconds
+        )
         if (!rows.length) return
       } else {
         if (this.#config.clock.now() < this.#detectOnly) return
