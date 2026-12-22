@@ -275,14 +275,14 @@ describe('queueStatsHistory', function () {
 
     const db = await helper.getDb()
     const { rows } = await db.executeSql(
-      `SELECT count(*)::int as c, (max(captured_on) AT TIME ZONE 'UTC')::date as day
+      `SELECT count(*)::int as c, to_char(max(captured_on) AT TIME ZONE 'UTC', 'YYYY-MM-DD') as day
        FROM ${ctx.schema}.queue_stats WHERE name = $1`, [q])
     await db.close()
 
     expect(rows[0].c).toBe(1)
     // And it really did land on the day before, not merely insert.
     const yesterday = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() - 1))
-    expect(rows[0].day.toISOString().slice(0, 10)).toBe(yesterday.toISOString().slice(0, 10))
+    expect(rows[0].day).toBe(yesterday.toISOString().slice(0, 10))
   })
 
   helper.itPostgresOnly('maxDataPoints fits the series into ~N points', async function () {
