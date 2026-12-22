@@ -139,18 +139,22 @@ To set up a development environment for this library:
 
 ```bash
 git clone https://github.com/timgit/pg-boss.git
+cd pg-boss
 npm install
 ```
 
-To run the test suite, linter and code coverage:
+Start a local Postgres instance with [Docker Compose](https://github.com/timgit/pg-boss/blob/master/docker-compose.yaml):
+
 ```bash
-npm run cover
+docker compose up -d
 ```
 
 The test suite tries to create a database named pgboss. The [config.json](https://github.com/timgit/pg-boss/blob/master/test/config.json) file has the default credentials for connecting to Postgres.
 
-The [Docker Compose](https://github.com/timgit/pg-boss/blob/master/docker-compose.yaml) file starts a local Postgres instance for testing:
+Run the linter, type check and test suite:
 
 ```bash
-docker compose up
+npm test
 ```
+
+`npm run cover` runs the same suite with code coverage. Timing-sensitive tests can fail under coverage. Re-run a failed file without it.
