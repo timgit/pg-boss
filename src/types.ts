@@ -1855,7 +1855,7 @@ export interface XminHorizonUnreadableWarningData {
    */
   type: 'xmin_horizon'
   instance: string
-  error: string
+  error?: string
 }
 
 export type WarningType = keyof WarningDataMap

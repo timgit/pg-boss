@@ -22,6 +22,7 @@ pg-boss can emit `warning` events at startup, from workers, and during monitorin
 * `message`: a description of the issue
 * `data`: the details, which depend on `type`
 
+Some warnings also repeat the type in `data.type`. That field is deprecated. Use the top-level `type` instead.
 
 ```js
 boss.on('warning', warning => {
