@@ -1741,9 +1741,9 @@ export type UpdateQueueOptions = Omit<Queue, 'name' | 'partition' | 'policy' | '
   heartbeatSeconds?: number | null;
 }
 
-export interface Warning { message: string, data: object }
+export interface Warning { type: WarningType, message: string, data: object }
 
-export type WarningType = 'slow_query' | 'queue_backlog' | 'queue_paused' | 'clock_skew' | 'listen_notify_unavailable' | 'invalid_schedule' | 'index_bloat' | 'xmin_horizon' | 'autovacuum_disabled' | 'monitor_backoff' | 'transactional_pool_headroom' | 'transaction_timeout_probe' | 'start_retry' | 'schema_newer' | 'handler_overrun'
+export type WarningType = 'slow_query' | 'queue_backlog' | 'queue_paused' | 'clock_skew' | 'listen_notify_unavailable' | 'invalid_schedule' | 'index_bloat' | 'xmin_horizon' | 'autovacuum_disabled' | 'monitor_backoff' | 'transactional_pool_headroom' | 'transaction_timeout_probe' | 'start_retry' | 'schema_newer' | 'handler_overrun' | 'unsupported_backend'
 
 /**
  * A warning written to the `warning` table, as returned by `getWarnings()`.

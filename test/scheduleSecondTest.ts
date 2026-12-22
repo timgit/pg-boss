@@ -291,6 +291,7 @@ describe('schedule seconds', function () {
 
     expect(await pass(tk, now + 4 * SECOND, now, [row('* * * * * *')])).toEqual([])
     expect(await pass(tk, now + 4 * SECOND, now, [row('* * * * * *')])).toEqual([])
+    expect(warnings.map(warning => warning.type)).toEqual(['invalid_schedule'])
     expect(warnings.map(warning => warning.message)).toEqual(['Warning: schedule for queue "q" (key "") could not be sent: insert failed'])
 
     tk.manager.sendScheduled = sendScheduled

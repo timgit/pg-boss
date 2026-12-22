@@ -30,7 +30,7 @@ const OUTRUN_MS = 2000
 function overrunWarnings (boss: PgBoss) {
   const warnings: any[] = []
   boss.on('warning', warning => {
-    if ((warning.data as any)?.type === 'handler_overrun') warnings.push(warning)
+    if (warning.type === 'handler_overrun') warnings.push(warning)
   })
   return warnings
 }

@@ -211,21 +211,21 @@ describe('pg-boss on Bun.SQL', () => {
   })
 
   test('persists a warning whose data reads back as an object', async () => {
-    const type = 'bun_warning'
+    const type = 'clock_skew'
     const emitter = new EventEmitter()
     const errors: Error[] = []
     emitter.on('error', err => errors.push(err))
 
     await emitAndPersistWarning(
-      { emitter, db, schema, persistWarnings: true, warningEvent: 'warning', errorEvent: 'error' },
+      { emitter, db, schema, persistWarnings: true, errorEvent: 'error' },
       type,
       'persisted',
-      { elapsed: 3 }
+      { seconds: 61, direction: 'slower' }
     )
 
     const { rows } = await db.executeSql(plans.getWarnings(schema), [type, 1])
     expect(errors.map(err => err.message)).toEqual([])
-    expect(rows[0].data).toEqual({ elapsed: 3 })
+    expect(rows[0].data).toEqual({ seconds: 61, direction: 'slower' })
   })
 
   test('runs maintenance, whose locked scripts also need a reserved connection', async () => {

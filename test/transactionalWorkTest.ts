@@ -688,7 +688,7 @@ describeTransactional('transactional work', function () {
 
     await ctx.boss.offWork(ctx.schema, { id: workerId })
 
-    expect(warnings.some(w => w.data?.type === 'transactional_pool_headroom')).toBe(true)
+    expect(warnings.some(w => w.type === 'transactional_pool_headroom')).toBe(true)
   })
 
   it('should keep the pool headroom warning out of the warning table', async function () {
@@ -701,7 +701,7 @@ describeTransactional('transactional work', function () {
 
     await ctx.boss.offWork(ctx.schema, { id: workerId })
 
-    expect(warnings.some(w => w.data?.type === 'transactional_pool_headroom')).toBe(true)
+    expect(warnings.some(w => w.type === 'transactional_pool_headroom')).toBe(true)
 
     const db = await helper.getDb()
 
@@ -882,7 +882,7 @@ describeTransactional('transactional work', function () {
       expect(bounds.length).toBe(2)
       expect(bounds[0] === null || bounds[0] === 0).toBe(true)
       expect(bounds[1]).toBe(35000)
-      expect(warnings.filter(w => w.data?.type === 'transaction_timeout_probe').length).toBe(1)
+      expect(warnings.filter(w => w.type === 'transaction_timeout_probe').length).toBe(1)
     } finally {
       await boss2.stop({ graceful: false })
     }
@@ -937,7 +937,7 @@ describeTransactional('transactional work', function () {
       expect(probes).toBe(1)
       expect(bounds.length).toBe(2)
       expect(bounds.every(bound => bound === null || bound === 0)).toBe(true)
-      expect(warnings.filter(w => w.data?.type === 'transaction_timeout_probe').length).toBe(1)
+      expect(warnings.filter(w => w.type === 'transaction_timeout_probe').length).toBe(1)
     } finally {
       await boss2.stop({ graceful: false })
     }
@@ -995,7 +995,7 @@ describeTransactional('transactional work', function () {
       expect(handled).toBe(true)
       expect(rehearsals).toBe(1)
       expect(bound === null || bound === 0).toBe(true)
-      expect(warnings.filter(w => w.data?.type === 'transaction_timeout_probe').length).toBe(1)
+      expect(warnings.filter(w => w.type === 'transaction_timeout_probe').length).toBe(1)
       expect(warnings[0].message).toContain('pg_settings unavailable')
     } finally {
       await boss2.stop({ graceful: false })

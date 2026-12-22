@@ -17,7 +17,8 @@ export const WARNING_TYPES = Object.freeze({
   transaction_timeout_probe: 'transaction_timeout_probe',
   start_retry: 'start_retry',
   schema_newer: 'schema_newer',
-  handler_overrun: 'handler_overrun'
+  handler_overrun: 'handler_overrun',
+  unsupported_backend: 'unsupported_backend'
 } as const satisfies { [T in types.WarningType]: T })
 
 export interface WarningContext {
@@ -25,8 +26,19 @@ export interface WarningContext {
   db: types.IDatabase
   schema: string
   persistWarnings?: boolean
-  warningEvent: string
   errorEvent: string
+}
+
+/**
+ * Emits a warning event without persisting it
+ */
+export function emitWarning (
+  emitter: EventEmitter,
+  type: types.WarningType,
+  message: string,
+  data: object
+): void {
+  emitter.emit('warning', { type, message, data })
 }
 
 /**
@@ -36,11 +48,11 @@ export interface WarningContext {
  */
 export async function emitAndPersistWarning (
   ctx: WarningContext,
-  type: string,
+  type: types.WarningType,
   message: string,
   data: object
 ): Promise<void> {
-  ctx.emitter.emit(ctx.warningEvent, { message, data })
+  emitWarning(ctx.emitter, type, message, data)
 
   if (ctx.persistWarnings) {
     await persistWarning(ctx, type, message, data)
@@ -53,7 +65,7 @@ export async function emitAndPersistWarning (
  */
 export async function persistWarning (
   ctx: Pick<WarningContext, 'emitter' | 'db' | 'schema' | 'errorEvent'>,
-  type: string,
+  type: types.WarningType,
   message: string,
   data: object
 ): Promise<void> {

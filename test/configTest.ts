@@ -349,8 +349,9 @@ describe('config', function () {
       await boss.start()
       await boss.stop({ close: false, graceful: false })
 
-      const ybWarning = warnings.find(w => w.data?.backend === 'yugabytedb')
+      const ybWarning = warnings.find(w => w.type === 'unsupported_backend')
       expect(ybWarning).toBeTruthy()
+      expect(ybWarning.data).toEqual({ backend: 'yugabytedb' })
       expect(ybWarning.message).toContain("backend: 'yugabytedb'")
     } finally {
       await realDb.close()
@@ -380,7 +381,7 @@ describe('config', function () {
       await boss.start()
       await boss.stop({ close: false, graceful: false })
 
-      expect(warnings.find(w => w.data?.backend === 'yugabytedb')).toBeUndefined()
+      expect(warnings.find(w => w.type === 'unsupported_backend')).toBeUndefined()
     } finally {
       await realDb.close()
     }

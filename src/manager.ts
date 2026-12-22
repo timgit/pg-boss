@@ -16,7 +16,7 @@ import { delay, isConnectionError, resolveWithinSeconds } from './tools.ts'
 import * as types from './types.ts'
 import Worker from './worker.ts'
 import { JobSpy, type JobSpyInterface } from './spy.ts'
-import { persistWarning, WARNING_TYPES } from './warning.ts'
+import { emitWarning, persistWarning, WARNING_TYPES } from './warning.ts'
 import Telemetry, { type TraceCarrier } from './telemetry.ts'
 
 // The waits before each retry of a worker's complete() or fail() that lost its connection or a deadlock.
@@ -1029,10 +1029,10 @@ class Manager extends EventEmitter implements types.EventsMixin {
     // worker's: its wip counts none, and a shutdown has none of its to fail.
     if (worker) worker.jobs = []
 
-    this.emit(events.warning, {
-      message: overrunMessage(name, expireInSeconds),
-      data: { type: WARNING_TYPES.handler_overrun, instance: this.#instanceId, queue: name, jobs: jobIds, expireInSeconds }
-    })
+    emitWarning(this, WARNING_TYPES.handler_overrun,
+      overrunMessage(name, expireInSeconds),
+      { type: WARNING_TYPES.handler_overrun, instance: this.#instanceId, queue: name, jobs: jobIds, expireInSeconds }
+    )
 
     this.#recordOverrun(name, jobIds, expireInSeconds)
 
@@ -1197,10 +1197,10 @@ class Manager extends EventEmitter implements types.EventsMixin {
         if (!this.#warnedTransactionTimeoutProbe) {
           this.#warnedTransactionTimeoutProbe = true
 
-          this.emit(events.warning, {
-            message: `could not ask this server which transaction timeout it supports, or read the bound it already carries, so transactional handlers run with no database-side bound until the next probe: ${err.message}`,
-            data: { type: WARNING_TYPES.transaction_timeout_probe }
-          })
+          emitWarning(this, WARNING_TYPES.transaction_timeout_probe,
+            `could not ask this server which transaction timeout it supports, or read the bound it already carries, so transactional handlers run with no database-side bound until the next probe: ${err.message}`,
+            { type: WARNING_TYPES.transaction_timeout_probe }
+          )
         }
 
         return null
@@ -1747,10 +1747,10 @@ class Manager extends EventEmitter implements types.EventsMixin {
 
     if (pinned < max) return
 
-    this.emit(events.warning, {
-      message: `transactional workers can hold ${pinned} of this pool's ${max} connections while their handlers run, leaving nothing for fetches, failures, or maintenance. Raise max above ${pinned}, or lower localConcurrency.`,
-      data: { type: WARNING_TYPES.transactional_pool_headroom, max, transactionalWorkers: pinned }
-    })
+    emitWarning(this, WARNING_TYPES.transactional_pool_headroom,
+      `transactional workers can hold ${pinned} of this pool's ${max} connections while their handlers run, leaving nothing for fetches, failures, or maintenance. Raise max above ${pinned}, or lower localConcurrency.`,
+      { type: WARNING_TYPES.transactional_pool_headroom, max, transactionalWorkers: pinned }
+    )
   }
 
   private addWorker (worker: Worker<any>) {

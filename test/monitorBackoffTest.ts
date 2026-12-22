@@ -125,11 +125,14 @@ helper.describePostgresOnly('monitor backoff', function () {
 
   it('names the measurement and the naptime it was judged against', async function () {
     const boss = await startBoss({ __test__monitor_stats_seconds: 90 })
+    const emitted: string[] = []
+    boss.on('warning', warning => emitted.push(warning.type))
 
     await boss.supervise()
 
     const stored = await warnings(ctx.schema)
 
+    expect(emitted).toContain('monitor_backoff')
     expect(stored).toHaveLength(1)
     expect(stored[0].message).toContain('90.0s')
     expect(stored[0].message).toContain(`autovacuum_naptime of ${NAPTIME_SECONDS}s`)

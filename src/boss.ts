@@ -227,7 +227,6 @@ class Boss extends EventEmitter implements types.EventsMixin {
       db: this.#db,
       schema: this.#config.schema,
       persistWarnings: this.#config.persistWarnings,
-      warningEvent: events.warning,
       errorEvent: events.error
     }
   }
