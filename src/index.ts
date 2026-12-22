@@ -27,6 +27,7 @@ export { SCHEDULE_MISSED_POLICIES as scheduleMissedPolicies } from './plans.ts'
 export { SCHEDULE_PRECISIONS as schedulePrecisions } from './plans.ts'
 export { PREVIEW_MAX_COUNT as previewScheduleMaxCount } from './timekeeper.ts'
 export { addBins, percentile } from './latency.ts'
+export { WARNING_TYPES as warningTypes } from './warning.ts'
 
 export const events: types.Events = Object.freeze({
   error: 'error',
