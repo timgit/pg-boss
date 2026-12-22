@@ -204,7 +204,7 @@ The CLI reads the database connection from these sources, in order of precedence
 |--------|-------|-------------|
 | `--connection-string` | | PostgreSQL connection string |
 | `--host` | | Database host |
-| `--port` | | Database port |
+| `--port` | | Database port, from 1 to 65535 |
 | `--database` | `-d` | Database name |
 | `--user` | `-u` | Database user |
 | `--password` | `-p` | Database password |
