@@ -205,6 +205,34 @@ describePglite('cli', { timeout: isDistributedBackend ? distributedTimeout : 300
         expectedErrorMessage: 'Unknown command'
       })
     })
+
+    it.each(['abc', '5432abc', '0', '65536', ''])('should error on an invalid --port (%j)', async function (port) {
+      await execCli(['version', '--host=127.0.0.1', `--port=${port}`], {
+        expectedErrorMessage: `--port must be a port number from 1 to 65535. Received: "${port}"`
+      })
+    })
+
+    it('should error on an invalid PGBOSS_PORT', async function () {
+      // Kubernetes sets this value for a service named pgboss.
+      const env = { PGBOSS_PORT: 'tcp://10.0.0.1:5432' }
+
+      await execCli(['version', '--host=127.0.0.1'], {
+        env,
+        expectedErrorMessage: 'PGBOSS_PORT must be a port number'
+      })
+
+      // --port takes precedence over the variable. Nothing listens on port 1.
+      await execCli(['version', '--host=127.0.0.1', '--port=1'], {
+        env,
+        expectedErrorMessage: 'ECONNREFUSED 127.0.0.1:1'
+      })
+
+      // A connection string overrides both.
+      await execCli(['version', '--connection-string', 'postgres://postgres@127.0.0.1:1/pgboss'], {
+        env,
+        expectedErrorMessage: 'ECONNREFUSED 127.0.0.1:1'
+      })
+    })
   })
 
   describe('config file', function () {
@@ -237,6 +265,18 @@ describePglite('cli', { timeout: isDistributedBackend ? distributedTimeout : 300
     it('should error when the specified config file is empty', async function () {
       await execCli(['plans', 'create', '--config='], {
         expectedErrorMessage: 'Config file not found'
+      })
+    })
+
+    it('should check the port in the config file', async function () {
+      writeFileSync(configPath, JSON.stringify({ host: '127.0.0.1', port: 'abc' }))
+      await execCli(['version', '--config', configPath], {
+        expectedErrorMessage: 'port in the config file must be a port number'
+      })
+
+      writeFileSync(configPath, JSON.stringify({ host: '127.0.0.1', port: 1 }))
+      await execCli(['version', '--config', configPath], {
+        expectedErrorMessage: 'ECONNREFUSED 127.0.0.1:1'
       })
     })
 
