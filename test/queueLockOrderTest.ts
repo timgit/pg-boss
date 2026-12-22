@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest'
+import pg from 'pg'
 import * as helper from './testHelper.ts'
 import { ctx } from './hooks.ts'
 import * as plans from '../src/plans.ts'
@@ -20,7 +21,7 @@ function shuffled<T> (items: T[]): T[] {
   return copy
 }
 
-describe('queue claim SKIP LOCKED', function () {
+describe('interval claim SKIP LOCKED', function () {
   const backends: Record<BackendProfile, boolean> = {
     postgres: true,
     cockroachdb: false,
@@ -32,19 +33,24 @@ describe('queue claim SKIP LOCKED', function () {
   for (const [backend, expected] of Object.entries(backends)) {
     it(`is ${expected ? 'used' : 'not used'} on ${backend}`, function () {
       const config = Attorney.getConfig({ backend: backend as BackendProfile })
-      const skipLocked = plans.queueClaimSkipLocked(config.backend, config.noSkipLocked)
+      const skipLocked = plans.claimSkipLocked(config.backend, config.noSkipLocked)
 
       for (const claim of [plans.trySetQueueMonitorTime, plans.trySetQueueDeletionTime]) {
         const { text } = claim('pgboss', ['q'], 60, skipLocked)
         expect(text).toContain('ORDER BY name FOR NO KEY UPDATE')
         expect(text.includes('SKIP LOCKED')).toBe(expected)
       }
+
+      for (const claim of [plans.trySetCronTime, plans.trySetBamTime, plans.trySetFlowTime, plans.trySetReindexTime]) {
+        const text = claim('pgboss', 60, skipLocked)
+        expect(text.includes('FOR NO KEY UPDATE SKIP LOCKED')).toBe(expected)
+      }
     })
   }
 
   it('is not used on postgres under the distributed test hook', function () {
     const config = Attorney.getConfig({ backend: 'postgres', __test__distributed: true })
-    expect(plans.queueClaimSkipLocked(config.backend, config.noSkipLocked)).toBe(false)
+    expect(plans.claimSkipLocked(config.backend, config.noSkipLocked)).toBe(false)
   })
 })
 
@@ -65,7 +71,7 @@ helper.describeMultiConnectionOnly('queue row lock order', function () {
     helper.assertTruthy(queue)
 
     const { schema, backend, noSkipLocked, persistQueueStats } = ctx.bossConfig
-    const skipLocked = plans.queueClaimSkipLocked(backend, noSkipLocked)
+    const skipLocked = plans.claimSkipLocked(backend, noSkipLocked)
     const statements: Array<() => { text: string, values?: unknown[] }> = [
       () => plans.trySetQueueMonitorTime(schema, shuffled(names), 0, skipLocked),
       () => plans.trySetQueueDeletionTime(schema, shuffled(names), 0, skipLocked),
@@ -103,4 +109,47 @@ helper.describeMultiConnectionOnly('queue row lock order', function () {
     expect(errors).toEqual([])
     expect(deadlocks).toEqual([])
   })
+})
+
+helper.describeMultiConnectionOnly('version row claim', function () {
+  it('answers without claiming while another session holds the row', async function () {
+    ctx.boss = await helper.start({ ...ctx.bossConfig, supervise: false, schedule: false, noDefault: true })
+
+    const db = await helper.getDb()
+    const holder = new pg.Client({ connectionString: helper.getConnectionString() })
+
+    try {
+      // Every interval is due. The holder then takes the row the way a slow claim commit does.
+      await db.executeSql(`UPDATE ${ctx.schema}.version
+        SET cron_on = ${ctx.schema}.job_now() - interval '1 hour',
+            bam_on = ${ctx.schema}.job_now() - interval '1 hour',
+            flow_on = ${ctx.schema}.job_now() - interval '1 hour',
+            reindex_on = ${ctx.schema}.job_now() - interval '1 hour'`)
+      await holder.connect()
+      await holder.query('BEGIN')
+      await holder.query(`SELECT 1 FROM ${ctx.schema}.version FOR NO KEY UPDATE`)
+
+      const claims = [
+        plans.trySetBamTime(ctx.schema, 60, true),
+        plans.trySetFlowTime(ctx.schema, 60, true),
+        plans.trySetReindexTime(ctx.schema, 60, true)
+      ]
+
+      for (const claim of claims) {
+        const { rows } = await db.executeSql(claim)
+        expect(rows).toHaveLength(0)
+      }
+
+      const cron = await db.executeSql(plans.trySetCronTime(ctx.schema, 60, true))
+      expect(cron.rows[0].claimed).toBe(false)
+
+      await holder.query('ROLLBACK')
+
+      const released = await db.executeSql(plans.trySetFlowTime(ctx.schema, 60, true))
+      expect(released.rows).toHaveLength(1)
+    } finally {
+      await holder.end().catch(() => {})
+      await db.close()
+    }
+  }, 15000)
 })
