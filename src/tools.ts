@@ -188,7 +188,28 @@ function listenRetryDelayMs (retry: number): number {
   return Math.min(30_000, 1000 * 2 ** Math.min(retry, 5))
 }
 
+// A version row claim that skips a locked row can skip its own deployment. The cron, bam, flow
+// and reindex claims share that row. Aligned timers take it in turn. Each hold lasts one
+// statement. A due claim that came back empty retries for a short window and takes the row when
+// the hold clears. A holder that is still there after the window owns the pass. This claim
+// gives up. The next interval tries again.
+async function claimInterval<T> (
+  attempt: () => Promise<T>,
+  claimed: (result: T) => boolean,
+  due: (result: T) => Promise<boolean> | boolean
+): Promise<T> {
+  let result = await attempt()
+
+  for (let retry = 0; retry < 10 && !claimed(result) && await due(result); retry++) {
+    await delay(50)
+    result = await attempt()
+  }
+
+  return result
+}
+
 export {
+  claimInterval,
   clockDelay,
   delay,
   isConnectionError,
