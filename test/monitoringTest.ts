@@ -72,6 +72,7 @@ describe('monitoring', function () {
 
     let eventCount = 0
     ctx.boss.on('warning', (event) => {
+      expect(event.type).toBe('slow_query')
       expect(event.message.includes('slow')).toBeTruthy()
       eventCount++
     })
@@ -96,6 +97,7 @@ describe('monitoring', function () {
     let eventCount = 0
 
     ctx.boss.on('warning', (event) => {
+      expect(event.type).toBe('queue_backlog')
       expect(event.message).toContain(`queue "${ctx.schema}"`)
       eventCount++
     })
@@ -139,6 +141,8 @@ describe('monitoring', function () {
     let eventCount = 0
 
     ctx.boss.on('warning', (event) => {
+      expect(event.type).toBe('queue_backlog')
+      expect(event.data).toEqual({ name: ctx.schema, queuedCount: 2, warningQueueSize: 1, pinSeconds: expect.any(Number) })
       expect(event.message).toContain(`queue "${ctx.schema}"`)
       eventCount++
     })
@@ -167,7 +171,7 @@ describe('monitoring', function () {
     let backlogWarnings = 0
 
     ctx.boss.on('warning', (event) => {
-      if (event.message.includes('backlog')) backlogWarnings++
+      if (event.type === 'queue_backlog') backlogWarnings++
     })
 
     await ctx.boss.supervise(ctx.schema)
@@ -216,6 +220,7 @@ describe('monitoring', function () {
 
     let eventCount = 0
     ctx.boss.on('warning', (event) => {
+      expect(event.type).toBe('slow_query')
       expect(event.message.includes('slow')).toBeTruthy()
       eventCount++
     })

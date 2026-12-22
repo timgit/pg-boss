@@ -216,6 +216,7 @@ describe('schedule', function () {
     let warningCount = 0
 
     ctx.boss.once('warning', (warning) => {
+      expect(warning.type).toBe('clock_skew')
       expect(warning.message).toContain('Clock skew')
       warningCount++
     })

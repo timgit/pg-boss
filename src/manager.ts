@@ -16,7 +16,7 @@ import { delay, isConnectionError, resolveWithinSeconds } from './tools.ts'
 import * as types from './types.ts'
 import Worker from './worker.ts'
 import { JobSpy, type JobSpyInterface } from './spy.ts'
-import { persistWarning } from './warning.ts'
+import { emitWarning, persistWarning, WARNING_TYPES } from './warning.ts'
 import Telemetry, { type TraceCarrier } from './telemetry.ts'
 
 // The waits before each retry of a worker's complete() or fail() that lost its connection or a deadlock.
@@ -54,12 +54,6 @@ const DEFAULT_POOL_MAX = 10
 // deleting or redriving the found jobs wouldn't notice. Unknown keys throw instead.
 const FIND_JOBS_WHERE_FIELDS: string[] = ['id', 'singletonKey', 'data', 'state'] satisfies Array<keyof types.FindJobsWhere>
 const FIND_JOBS_TOP_LEVEL_FILTERS = ['id', 'key', 'data', 'queued'] as const
-
-const WARNING_TYPES = {
-  TRANSACTIONAL_POOL_HEADROOM: 'transactional_pool_headroom',
-  TRANSACTION_TIMEOUT_PROBE: 'transaction_timeout_probe',
-  HANDLER_OVERRUN: 'handler_overrun'
-} as const
 
 function overrunMessage (name: string, expireInSeconds: number) {
   return `a handler on queue ${name} is still running after exceeding ${expireInSeconds}s. Its jobs were failed and their signals aborted, and this worker fetches nothing until it returns. Stop the handler on job.signal.`
@@ -1035,10 +1029,10 @@ class Manager extends EventEmitter implements types.EventsMixin {
     // worker's: its wip counts none, and a shutdown has none of its to fail.
     if (worker) worker.jobs = []
 
-    this.emit(events.warning, {
-      message: overrunMessage(name, expireInSeconds),
-      data: { type: WARNING_TYPES.HANDLER_OVERRUN, instance: this.#instanceId, queue: name, jobs: jobIds, expireInSeconds }
-    })
+    emitWarning(this, WARNING_TYPES.handler_overrun,
+      overrunMessage(name, expireInSeconds),
+      { type: WARNING_TYPES.handler_overrun, instance: this.#instanceId, queue: name, jobs: jobIds, expireInSeconds }
+    )
 
     this.#recordOverrun(name, jobIds, expireInSeconds)
 
@@ -1107,7 +1101,7 @@ class Manager extends EventEmitter implements types.EventsMixin {
       : `${count} handlers on queue ${name} kept running after exceeding their timeout of up to ${expireInSeconds}s between ${new Date(since).toISOString()} and ${new Date(until).toISOString()}. Their jobs were failed and their signals aborted, and each held its worker until it returned. Stop the handler on job.signal.`
 
     const data = {
-      type: WARNING_TYPES.HANDLER_OVERRUN,
+      type: WARNING_TYPES.handler_overrun,
       instance: this.#instanceId,
       queue: name,
       count,
@@ -1117,7 +1111,7 @@ class Manager extends EventEmitter implements types.EventsMixin {
       jobs: jobIds.slice(0, HANDLER_OVERRUN_SAMPLE_JOBS)
     }
 
-    const write = persistWarning({ emitter: this, db: this.db, schema: this.config.schema, errorEvent: events.error }, WARNING_TYPES.HANDLER_OVERRUN, message, data)
+    const write = persistWarning({ emitter: this, db: this.db, schema: this.config.schema, errorEvent: events.error }, WARNING_TYPES.handler_overrun, message, data)
       .finally(() => this.#overrunWrites.delete(write))
 
     this.#overrunWrites.add(write)
@@ -1203,10 +1197,10 @@ class Manager extends EventEmitter implements types.EventsMixin {
         if (!this.#warnedTransactionTimeoutProbe) {
           this.#warnedTransactionTimeoutProbe = true
 
-          this.emit(events.warning, {
-            message: `could not ask this server which transaction timeout it supports, or read the bound it already carries, so transactional handlers run with no database-side bound until the next probe: ${err.message}`,
-            data: { type: WARNING_TYPES.TRANSACTION_TIMEOUT_PROBE }
-          })
+          emitWarning(this, WARNING_TYPES.transaction_timeout_probe,
+            `could not ask this server which transaction timeout it supports, or read the bound it already carries, so transactional handlers run with no database-side bound until the next probe: ${err.message}`,
+            { type: WARNING_TYPES.transaction_timeout_probe }
+          )
         }
 
         return null
@@ -1753,10 +1747,10 @@ class Manager extends EventEmitter implements types.EventsMixin {
 
     if (pinned < max) return
 
-    this.emit(events.warning, {
-      message: `transactional workers can hold ${pinned} of this pool's ${max} connections while their handlers run, leaving nothing for fetches, failures, or maintenance. Raise max above ${pinned}, or lower localConcurrency.`,
-      data: { type: WARNING_TYPES.TRANSACTIONAL_POOL_HEADROOM, max, transactionalWorkers: pinned }
-    })
+    emitWarning(this, WARNING_TYPES.transactional_pool_headroom,
+      `transactional workers can hold ${pinned} of this pool's ${max} connections while their handlers run, leaving nothing for fetches, failures, or maintenance. Raise max above ${pinned}, or lower localConcurrency.`,
+      { type: WARNING_TYPES.transactional_pool_headroom, max, transactionalWorkers: pinned }
+    )
   }
 
   private addWorker (worker: Worker<any>) {
