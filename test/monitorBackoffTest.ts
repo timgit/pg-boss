@@ -3,7 +3,7 @@ import { ctx, expect } from './hooks.ts'
 import * as helper from './testHelper.ts'
 import * as plans from '../src/plans.ts'
 import pg from 'pg'
-import type { PgBoss } from '../src/index.ts'
+import type { Db, PgBoss } from '../src/index.ts'
 
 // The queue-stats aggregate reads the whole job table, and while it runs it advertises a snapshot
 // autovacuum cannot vacuum past. Left unpaced it becomes the "continuously running analytical
@@ -138,6 +138,42 @@ helper.describePostgresOnly('monitor backoff', function () {
     expect(stored[0].message).toContain(`autovacuum_naptime of ${NAPTIME_SECONDS}s`)
     expect(Number(stored[0].data.backoffSeconds)).toBe(2 * NAPTIME_SECONDS)
     expect(Number(stored[0].data.naptimeSeconds)).toBe(NAPTIME_SECONDS)
+  })
+
+  it('emits backoffUntil as a Date when the adapter returns timestamps as text', async function () {
+    const db = await helper.getDb()
+    const emitted: Date[] = []
+    let converted = 0
+    const adapter: Db = {
+      async executeSql (text, values) {
+        const result = await db.executeSql(text, values)
+        // pg returns an array of results for multi-statement SQL.
+        for (const row of [result].flat().flatMap(({ rows }) => rows)) {
+          if (row.backoffUntil instanceof Date) {
+            row.backoffUntil = row.backoffUntil.toISOString()
+            converted++
+          }
+        }
+        return result
+      }
+    }
+
+    try {
+      const boss = await startBoss({ db: adapter, __test__monitor_stats_seconds: 90 })
+      boss.on('warning', warning => {
+        if (warning.type === 'monitor_backoff') emitted.push(warning.data.backoffUntil)
+      })
+
+      await boss.supervise()
+
+      expect(converted).toBe(1)
+      expect(emitted).toHaveLength(1)
+      expect(emitted[0]).toBeInstanceOf(Date)
+      expect(emitted[0]).toEqual(await backoffUntil(ctx.schema))
+    } finally {
+      await ctx.boss?.stop({ graceful: false })
+      await db.close()
+    }
   })
 
   it('holds off the next aggregate until the deadline passes', async function () {

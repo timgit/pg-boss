@@ -142,6 +142,7 @@ describe('monitoring', function () {
 
     ctx.boss.on('warning', (event) => {
       expect(event.type).toBe('queue_backlog')
+      expect(event.data).toEqual({ name: ctx.schema, queuedCount: 2, warningQueueSize: 1, pinSeconds: expect.any(Number) })
       expect(event.message).toContain(`queue "${ctx.schema}"`)
       eventCount++
     })

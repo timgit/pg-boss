@@ -499,7 +499,12 @@ class Boss extends EventEmitter implements types.EventsMixin {
             WARNING_TYPES.queue_backlog,
             `${WARNINGS.LARGE_QUEUE.message}: queue "${row.name}" has ${Number(row.queuedCount)} jobs in the ` +
             `created or retry state, over its warning threshold of ${threshold}. Your queue should be reviewed`,
-            row
+            {
+              name: row.name,
+              queuedCount: Number(row.queuedCount),
+              warningQueueSize: Number(row.warningQueueSize),
+              pinSeconds: Number(row.pinSeconds)
+            }
           )
         }
       }
@@ -732,7 +737,7 @@ class Boss extends EventEmitter implements types.EventsMixin {
         elapsedSeconds: elapsed,
         naptimeSeconds: Number(engaged.naptimeSeconds),
         backoffSeconds: Number(engaged.backoffSeconds),
-        backoffUntil: engaged.backoffUntil
+        backoffUntil: new Date(engaged.backoffUntil)
       }
     )
   }
