@@ -16,11 +16,37 @@ boss.on('error', error => logger.error(error));
 ```
 ## `warning`
 
-pg-boss can emit `warning` events during monitoring and maintenance. The payload has `message` and `data` properties with the details.
+pg-boss can emit `warning` events at startup, from workers, and during monitoring and maintenance. The payload has these properties:
+
+* `type`: one of the types under [Warning types](#warning-types) or [Startup and configuration warnings](#startup-and-configuration-warnings)
+* `message`: a description of the issue
+* `data`: the details, which depend on `type`
+
 
 ```js
-boss.on('warning', ({ message, data }) => {
-  console.log('pg-boss warning:', message, data);
+boss.on('warning', warning => {
+  switch (warning.type) {
+    case 'queue_paused':
+      alertPaused(warning.data.name, warning.data.pausedOn);
+      break;
+    case 'queue_backlog':
+      alertBacklog(warning.data.name, warning.data.queuedCount);
+      break;
+    default:
+      console.log('pg-boss warning:', warning.type, warning.message, warning.data);
+  }
+});
+```
+
+The exported `warningTypes` object has a constant for each type:
+
+```js
+import { warningTypes } from 'pg-boss';
+
+boss.on('warning', warning => {
+  if (warning.type === warningTypes.queue_paused) {
+    alertPaused(warning.data.name, warning.data.pausedOn);
+  }
 });
 ```
 
@@ -101,6 +127,7 @@ These warnings describe how this instance is set up. Each fires when the instanc
 | `transaction_timeout_probe` | pg-boss asked the server which transaction timeout it recognizes, or did a trial run of the `pg_settings` read it needs to apply a timeout, and the statement failed. Transactional handlers then run with no database-side bound (see [`transactionTimeoutSeconds`](./workers.md#work-name-options-handler)). Every other bound still applies: the handler's own timeout, the rollback deadline and `expireInSeconds`. pg-boss retries the probe a minute later and emits the warning once per process | `type` |
 | `start_retry` | [`start({ attempts })`](./ops.md#start-options) failed its first try and will try again. Emitted once per call, not per try | `type`, `attempts`, `error` |
 | `schema_newer` | The database's schema version is newer than the one this release of pg-boss uses, as during a rolling upgrade or after a rollback. The instance runs without honoring what the newer versions added (see [Upgrades](../install.md#upgrades)). Emitted once per `start()` | `type`, `schemaVersion`, `releaseSchemaVersion` |
+| `unsupported_backend` | The database is YugabyteDB, which pg-boss doesn't support, and the instance doesn't use `backend: 'yugabytedb'` (see [Database backends](../database-backends.md#not-supported-yugabytedb)). Emitted once per `start()` | `backend` |
 
 ## `wip`
 
