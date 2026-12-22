@@ -2,6 +2,24 @@ import type EventEmitter from 'node:events'
 import * as plans from './plans.ts'
 import type * as types from './types.ts'
 
+export const WARNING_TYPES = Object.freeze({
+  slow_query: 'slow_query',
+  queue_backlog: 'queue_backlog',
+  queue_paused: 'queue_paused',
+  clock_skew: 'clock_skew',
+  listen_notify_unavailable: 'listen_notify_unavailable',
+  invalid_schedule: 'invalid_schedule',
+  index_bloat: 'index_bloat',
+  xmin_horizon: 'xmin_horizon',
+  autovacuum_disabled: 'autovacuum_disabled',
+  monitor_backoff: 'monitor_backoff',
+  transactional_pool_headroom: 'transactional_pool_headroom',
+  transaction_timeout_probe: 'transaction_timeout_probe',
+  start_retry: 'start_retry',
+  schema_newer: 'schema_newer',
+  handler_overrun: 'handler_overrun'
+} as const satisfies { [T in types.WarningType]: T })
+
 export interface WarningContext {
   emitter: EventEmitter
   db: types.IDatabase
