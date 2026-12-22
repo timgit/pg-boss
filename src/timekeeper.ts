@@ -9,7 +9,7 @@ import type Manager from './manager.ts'
 import * as plans from './plans.ts'
 import { isRrule, latestOccurrenceBefore, occurrencesInWindow, rruleWalker, assertRrule, assertRruleSends } from './rrule.ts'
 import { assertTimezone } from './timezone.ts'
-import { delay } from './tools.ts'
+import { claimInterval, delay } from './tools.ts'
 import * as types from './types.ts'
 import { emitAndPersistWarning, type WarningContext } from './warning.ts'
 
@@ -786,10 +786,15 @@ class Timekeeper extends EventEmitter implements types.EventsMixin {
         await delay(this.config.__test__delay_cron_ms)
       }
 
-      const sql = plans.trySetCronTime(this.config.schema, this.config.cronMonitorIntervalSeconds!)
+      const skipLocked = plans.claimSkipLocked(this.config.backend, this.config.noSkipLocked)
+      const sql = plans.trySetCronTime(this.config.schema, this.config.cronMonitorIntervalSeconds!, skipLocked)
 
       if (!this.stopped) {
-        const { rows } = await this.db.executeSql(sql)
+        const { rows } = await claimInterval(
+          () => this.db.executeSql(sql),
+          result => claimTaken(result.rows[0]?.claimed),
+          result => skipLocked && (result.rows[0]?.elapsed == null || Number(result.rows[0].elapsed) >= this.config.cronMonitorIntervalSeconds!)
+        )
 
         // The claim answers on both outcomes now, so `claimed` says which one this was. Before it
         // did, the answer was the row count, and an instance that lost learned nothing else.
