@@ -271,8 +271,16 @@ function toJsonText (value: unknown): string | null {
 }
 
 interface LocalGroups {
+  config: types.GroupConcurrencyConfig
   maxLimit: number
   active: ReadonlyMap<string, number> | undefined
+}
+
+// A job over its own tier's limit must not be claimed. Handing it back returns it to the head of
+// the queue, where it blocks the groups behind it.
+function localGroupTiers (config: types.GroupConcurrencyConfig | undefined, active: ReadonlyMap<string, number> | undefined): plans.FetchJobOptions['localGroupTiers'] {
+  if (!config?.tiers || !active?.size) return undefined
+  return { default: config.default, tiers: config.tiers, active: Object.fromEntries(active) }
 }
 
 // The group fetch statements return their status columns on every row, and one row with no job
@@ -1586,7 +1594,7 @@ class Manager extends EventEmitter implements types.EventsMixin {
           ? this.#getGroupsAtLocalCapacity(name)
           : undefined
         const localGroups = localGroupConcurrency != null
-          ? { maxLimit: this.#localGroupMaxLimit.get(name)!, active: this.#localGroupActive.get(name) }
+          ? { config: this.#localGroupConfig.get(name)!, maxLimit: this.#localGroupMaxLimit.get(name)!, active: this.#localGroupActive.get(name) }
           : undefined
         return this.#fetch<ReqData>(name, { batchSize, includeMetadata, priority, orderByCreatedOn, groupConcurrency, ignoreGroups, minPriority, maxPriority }, localGroups)
       }
@@ -2693,8 +2701,8 @@ class Manager extends EventEmitter implements types.EventsMixin {
     return this.#telemetry.receive(name, () => this.#fetch<T>(name, options), job => this.#traceContexts.get(job))
   }
 
-  // `localGroups` comes from a worker with localGroupConcurrency. It carries the worker's highest local
-  // limit and the jobs the worker holds per group. The group hop needs both, and the database cannot count them.
+  // `localGroups` comes from a worker with localGroupConcurrency. It carries the worker's local
+  // limits and the jobs the worker holds per group. The fetch needs both, and the database cannot count them.
   async #fetch<T> (name: string, options: types.FetchOptions, localGroups?: LocalGroups, attempt = 1): Promise<types.Job<T>[]> {
     this.#warnDeprecatedFetchOptions(options)
 
@@ -2709,14 +2717,15 @@ class Manager extends EventEmitter implements types.EventsMixin {
       name,
       policy,
       limit: options.batchSize || 1,
-      includeTraceContext: this.#telemetry.enabled
+      includeTraceContext: this.#telemetry.enabled,
+      localGroupTiers: localGroupTiers(localGroups?.config, localGroups?.active)
     }
 
     // key_strict_fifo reads its key heads from job_i10 before any group filter. A skipped group's
     // backlog never slows that read. Inside a caller's db the fetch stays one statement. That keeps a
     // caller's db from holding a committed claim after a failed second statement.
     const grouped = policy !== plans.QUEUE_POLICIES.key_strict_fifo && !options.db &&
-      (options.groupConcurrency != null || (options.ignoreGroups?.length ?? 0) > 0)
+      (options.groupConcurrency != null || (options.ignoreGroups?.length ?? 0) > 0 || fetchOptions.localGroupTiers != null)
 
     let rows = grouped
       ? await this.#fetchGrouped(db, fetchOptions, localGroups)
@@ -2841,6 +2850,7 @@ class Manager extends EventEmitter implements types.EventsMixin {
       }
 
       rest.ignoreGroups = [...active].filter(([, count]) => count >= localGroups.maxLimit).map(([groupId]) => groupId)
+      rest.localGroupTiers = localGroupTiers(localGroups.config, active)
       local = { localMaxLimit: localGroups.maxLimit, localActive: Object.fromEntries(active) }
     }
 
