@@ -3631,13 +3631,26 @@ const JOB_INSERT_COLUMNS = `
       pending_dependencies,
       trace_context`
 
+// job_now() is the transaction start, and every job one transaction inserts shares it. A
+// key_strict_fifo queue orders a key by created_on, which has to follow the inserts. Its jobs add
+// the time from the start of the transaction to the start of the statement, then a microsecond per
+// position in the statement (jobPosition). Adding them to job_now() keeps a test clock in effect.
+/* eslint-disable no-restricted-syntax -- statement_timestamp() only measures the offset from the transaction start; the time itself comes from job_now() */
+function jobCreatedOn (schema: string) {
+  return `CASE
+        WHEN q.policy = '${QUEUE_POLICIES.key_strict_fifo}' THEN ${schema}.job_now() + (statement_timestamp() - pg_catalog.now()) + j.position * interval '1 microsecond'
+        ELSE ${schema}.job_now()
+        END`
+}
+/* eslint-enable no-restricted-syntax */
+
 function jobInsertValues (schema: string, name: string, slotClause = '') {
   return `COALESCE(id, gen_random_uuid()) as id,
       ${name} as name,
       data,
       COALESCE(priority, 0) as priority,
       j.start_after,
-      ${schema}.job_now() as created_on,
+      ${jobCreatedOn(schema)} as created_on,
       "singletonKey",
       CASE
         ${slotClause}
@@ -3660,6 +3673,12 @@ function jobInsertValues (schema: string, name: string, slotClause = '') {
       COALESCE(blocking, false) as blocking,
       COALESCE("pendingDependencies", 0) as pending_dependencies,
       "__traceContext" as trace_context`
+}
+
+// The order of a statement's jobs, for jobCreatedOn(). It has to be read from the recordset, before
+// a join or a sort can move the rows.
+function jobPosition (orderBy = '') {
+  return `row_number() OVER (${orderBy}) as position`
 }
 
 function jobStartAfter (schema: string) {
@@ -3759,7 +3778,7 @@ export function insertJobs (schema: string, { table, name, returnId = true, noti
     SELECT
       ${jobInsertValues(schema, `'${name}'`, slotClause)}${upsertByKey ? ', true as upsert_by_key' : ''}
     FROM (
-      SELECT *, ${jobStartAfter(schema)}
+      SELECT *, ${jobPosition()}, ${jobStartAfter(schema)}
       FROM json_to_recordset($1::text::json) as x (
         ${jobRecordsetColumns(slots ? '"__singletonSlot" text,' : '')}
       )
@@ -3825,7 +3844,7 @@ export function sendScheduledJobs (schema: string, notify: string[] = [], { next
   const sendIt = '__pgboss__send-it'
 
   const eligible = `
-      SELECT x.*, ${jobStartAfter(schema)}
+      SELECT x.*, ${jobPosition('ORDER BY x.occurrence')}, ${jobStartAfter(schema)}
       FROM json_to_recordset($2::text::json) as x (
         ${jobRecordsetColumns('name text, "scheduleName" text, "scheduleKey" text, occurrence timestamptz, slot text, "bridgeKey" text, "bridgeSlot" text, state text, "nextSlot" boolean,')}
       )
