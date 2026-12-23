@@ -9,7 +9,7 @@ import type Manager from './manager.ts'
 import * as plans from './plans.ts'
 import { isRrule, latestOccurrenceBefore, occurrencesInWindow, rruleWalker, assertRrule, assertRruleSends } from './rrule.ts'
 import { assertTimezone } from './timezone.ts'
-import { delay } from './tools.ts'
+import { delay, toJsonText } from './tools.ts'
 import * as types from './types.ts'
 import { emitAndPersistWarning, type WarningContext } from './warning.ts'
 
@@ -1787,7 +1787,7 @@ class Timekeeper extends EventEmitter implements types.EventsMixin {
 
     try {
       const sql = plans.schedule(this.config.schema)
-      await (db || this.db).executeSql(sql, [name, key, kind, cron, tz, data, persisted])
+      await (db || this.db).executeSql(sql, [name, key, kind, cron, tz, toJsonText(data), persisted])
     } catch (err: any) {
       if (err.message.includes('foreign key')) {
         err.message = `Queue ${name} not found`

@@ -188,6 +188,11 @@ function listenRetryDelayMs (retry: number): number {
   return Math.min(30_000, 1000 * 2 ** Math.min(retry, 5))
 }
 
+// For a json value bound behind `::text::jsonb`. Null stays SQL NULL.
+function toJsonText (value: unknown): string | null {
+  return value == null ? null : JSON.stringify(value)
+}
+
 export {
   clockDelay,
   delay,
@@ -197,5 +202,6 @@ export {
   resolveSchemaName,
   resolveWithinSeconds,
   sqlLiteral,
+  toJsonText,
   unwrapSQLResult
 }
