@@ -16,7 +16,9 @@ export type Events = {
   stopped: 'stopped',
   bam: 'bam',
   flow: 'flow',
-  listening: 'listening'
+  listening: 'listening',
+  listenerDisconnected: 'listenerDisconnected',
+  listenerReconnected: 'listenerReconnected'
 }
 
 export interface IDatabase {
@@ -27,8 +29,10 @@ export interface IDatabase {
    * Db implements this; custom adapters may implement it to enable `useListenNotify`.
    * Must invoke `onReconnect` after each successful (re)subscribe so missed notifications
    * can be recovered. Returns a handle whose `close()` tears down the listener.
+   * Call `onDisconnect` when an established subscription is lost. An adapter that cannot detect
+   * the loss leaves it uncalled, and `listenerDisconnected` and `listenerReconnected` don't fire.
    */
-  listen?(channel: string, onNotification: (payload: string) => void, onReconnect: () => void): Promise<ListenHandle>;
+  listen?(channel: string, onNotification: (payload: string) => void, onReconnect: () => void, onDisconnect?: () => void): Promise<ListenHandle>;
   /**
    * Optional capability for pg-boss-owned transactions. When present, pg-boss can open a
    * transaction and settle it from a different call frame, which is what
@@ -1978,6 +1982,8 @@ export type PgBossEventMap = {
   error: [error: Error]
   warning: [warning: Warning]
   listening: [data: ListeningEvent]
+  listenerDisconnected: []
+  listenerReconnected: []
   wip: [data: WipData[]]
   stopped: []
   bam: [data: BamEvent]
