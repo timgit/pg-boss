@@ -79,6 +79,26 @@ describe('schedule', function () {
     expect(job.singletonOn).toBeTruthy()
   })
 
+  it.each([
+    { data: ['a', 'b'] },
+    { data: [{ id: 1 }] },
+    { data: [] }
+  ])('should send the array $data as the job data', async function ({ data }) {
+    const config = cronConfig()
+
+    ctx.boss = await helper.start(config)
+
+    await ctx.boss.schedule(ctx.schema, '* * * * *', data)
+
+    const [schedule] = await ctx.boss.getSchedules(ctx.schema)
+    expect(schedule.data).toEqual(data)
+
+    await runCronCycle(config.clock)
+
+    const [job] = await ctx.boss.fetch(ctx.schema)
+    expect(job.data).toEqual(data)
+  })
+
   it('should send a job whose throttle slot is taken to the next slot under singletonNextSlot', async function () {
     // 30 seconds into a 10-minute slot. The next minute's occurrence falls in the same slot. A clock
     // in the slot's last minute puts the occurrence in the next slot with no conflict to resolve.

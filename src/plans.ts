@@ -2054,7 +2054,7 @@ export function setScheduleKinds (schema: string) {
 export function schedule (schema: string) {
   return `
     INSERT INTO ${schema}.schedule (name, key, kind, cron, timezone, data, options, created_on, updated_on, sent_on)
-    VALUES ($1, $2, $3, $4, $5, $6, $7, ${schema}.job_now(), ${schema}.job_now(), ${schema}.job_now())
+    VALUES ($1, $2, $3, $4, $5, $6::text::jsonb, $7, ${schema}.job_now(), ${schema}.job_now(), ${schema}.job_now())
     ON CONFLICT (name, key) DO UPDATE SET
       kind = EXCLUDED.kind,
       cron = EXCLUDED.cron,
