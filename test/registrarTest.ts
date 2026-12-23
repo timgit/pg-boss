@@ -1,6 +1,8 @@
 import { it } from 'vitest'
-import { expect } from './hooks.ts'
+import { ctx, expect } from './hooks.ts'
 import * as helper from './testHelper.ts'
+import HalfOpenProxy from './halfOpenProxy.ts'
+import { PgBoss } from '../src/index.ts'
 import Registrar from '../src/registrar.ts'
 import { TestClock } from '../src/clock.ts'
 import type Manager from '../src/manager.ts'
@@ -261,6 +263,17 @@ describe('registrar', function () {
     expect(count('stop')).toBe(1)
   })
 
+  it('stops when an adapter never settles the stop update', async function () {
+    const { registrar, errors, count } = setup(() => ({
+      stop: () => new Promise(() => {})
+    }))
+
+    await registrar.start()
+    await registrar.stop()
+    expect(count('stop')).toBe(1)
+    expect(errors).toEqual([])
+  })
+
   it('emits a crash recount that fails', async function () {
     let recounts = 0
     const { registrar, clock, errors } = setup(clock => ({
@@ -307,5 +320,28 @@ describe('registrar', function () {
     expect(row.metrics).toEqual({ cpu: 0.5 })
     expect(row.config).toEqual({ adapter: 'custom' })
     expect(row.crashRestarts).toBe(2)
+  })
+})
+
+helper.describeMultiConnectionOnly('registrar on a connection that goes silent', function () {
+  it('closes the pool when the stop update gets no answer', async function () {
+    const config = helper.getConfig()
+    if (!config.host || !config.port) throw new Error('Postgres host and port are required')
+
+    const proxy = new HalfOpenProxy(config.host, config.port)
+    const port = await proxy.start()
+
+    try {
+      ctx.boss = new PgBoss({ ...ctx.bossConfig, host: '127.0.0.1', port, supervise: false, schedule: false })
+      await ctx.boss.start()
+
+      proxy.blackholeAll()
+
+      // A stop that never settles would run into the test timeout.
+      await ctx.boss.stop()
+      await expect(ctx.boss.getQueues()).rejects.toThrow('Database not opened')
+    } finally {
+      await proxy.close()
+    }
   })
 })

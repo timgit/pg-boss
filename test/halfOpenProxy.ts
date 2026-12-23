@@ -78,6 +78,10 @@ class HalfOpenProxy extends EventEmitter {
     connection.upstream.destroy()
   }
 
+  blackholeAll (): void {
+    for (const connection of this.#connections) this.blackhole(connection)
+  }
+
   #accept (downstream: Socket): void {
     const upstream = net.createConnection({ host: this.#targetHost, port: this.#targetPort })
     const connection: ProxyConnection = {
