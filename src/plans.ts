@@ -3922,8 +3922,24 @@ export function insertFlowJobs (schema: string, { table, name }: { table: string
   `
 }
 
+// A queued key_strict_fifo job whose key another job holds stays queued behind it, as redriveWhere
+// leaves it. job_i8 allows one active, retry or failed job per key, and its re-insert as retry or
+// failed would collide. Of the created jobs in $2 that share a key, only the oldest is failed. It
+// then holds the key and the rest wait behind it. A retry job holds its own key and is always failed.
+function keyStrictFifoFailable (schema: string, table: string): string {
+  return `NOT (${table}.state = '${JOB_STATES.created}' AND ${table}.policy = '${QUEUE_POLICIES.key_strict_fifo}' AND EXISTS (
+          SELECT 1 FROM ${schema}.${table} k
+          WHERE k.name = ${table}.name
+            AND k.singleton_key = ${table}.singleton_key
+            AND k.id <> ${table}.id
+            AND k.policy = '${QUEUE_POLICIES.key_strict_fifo}'
+            AND (k.state IN ('${JOB_STATES.active}', '${JOB_STATES.retry}', '${JOB_STATES.failed}')
+              OR (k.state = '${JOB_STATES.created}' AND k.id = ANY($2::uuid[]) AND (k.created_on, k.id) < (${table}.created_on, ${table}.id)))
+        ))`
+}
+
 export function failJobsById (schema: string, table: string, attempts?: Attempts) {
-  const where = `name = $1 AND id = ANY($2::uuid[]) AND state < '${JOB_STATES.completed}' ${attempts ? attemptFence(4, attempts) : ''}`
+  const where = `name = $1 AND id = ANY($2::uuid[]) AND state < '${JOB_STATES.completed}' AND ${keyStrictFifoFailable(schema, table)} ${attempts ? attemptFence(4, attempts) : ''}`
   const output = '$3::jsonb'
 
   return failJobs(schema, table, where, output)
@@ -4311,7 +4327,7 @@ const REBOUND_TIMESTAMPS_AS_TEXT = `started_on::text as started_on_text,
 export function selectJobsToFailById (schema: string, table: string, attempts?: Attempts): SqlQuery {
   return {
     text: `SELECT *, ${REBOUND_TIMESTAMPS_AS_TEXT}
-      FROM ${schema}.${table} WHERE name = $1 AND id = ANY($2::uuid[]) AND state < '${JOB_STATES.completed}' ${attempts ? attemptFence(3, attempts) : ''}`,
+      FROM ${schema}.${table} WHERE name = $1 AND id = ANY($2::uuid[]) AND state < '${JOB_STATES.completed}' AND ${keyStrictFifoFailable(schema, table)} ${attempts ? attemptFence(3, attempts) : ''}`,
     values: []
   }
 }
