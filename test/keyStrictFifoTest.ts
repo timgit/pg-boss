@@ -354,6 +354,46 @@ describe('key_strict_fifo', function () {
       expect(job2.id).toBe(jobId2)
     })
 
+    it(`fail() leaves a queued job queued while another job holds its key using partition=${partition}`, async function () {
+      ctx.boss = await helper.start({ ...ctx.bossConfig, noDefault: true })
+
+      await ctx.boss.createQueue(ctx.schema, { policy: 'key_strict_fifo', partition })
+
+      const jobId1 = await ctx.boss.send(ctx.schema, { order: 1 }, { singletonKey: 'order-123' })
+      const jobId2 = await ctx.boss.send(ctx.schema, { order: 2 }, { singletonKey: 'order-123', retryLimit: 0 })
+      assertTruthy(jobId2)
+
+      const [job1] = await ctx.boss.fetch(ctx.schema)
+      expect(job1.id).toBe(jobId1)
+
+      // job_i8 allows one active, retry or failed job per key, and the active job holds it
+      const result = await ctx.boss.fail(ctx.schema, jobId2)
+      expect(result.affected).toBe(0)
+
+      const job2 = await ctx.boss.getJobById(ctx.schema, jobId2)
+      assertTruthy(job2)
+      expect(job2.state).toBe('created')
+    })
+
+    it(`fail() of queued jobs with the same key fails only the oldest using partition=${partition}`, async function () {
+      ctx.boss = await helper.start({ ...ctx.bossConfig, noDefault: true })
+
+      await ctx.boss.createQueue(ctx.schema, { policy: 'key_strict_fifo', partition })
+
+      const jobId1 = await ctx.boss.send(ctx.schema, { order: 1 }, { singletonKey: 'order-123', retryLimit: 0 })
+      const jobId2 = await ctx.boss.send(ctx.schema, { order: 2 }, { singletonKey: 'order-123', retryLimit: 0 })
+      assertTruthy(jobId1)
+      assertTruthy(jobId2)
+
+      const result = await ctx.boss.fail(ctx.schema, [jobId2, jobId1])
+      expect(result.affected).toBe(1)
+
+      const job1 = await ctx.boss.getJobById(ctx.schema, jobId1)
+      const job2 = await ctx.boss.getJobById(ctx.schema, jobId2)
+      expect(job1?.state).toBe('failed')
+      expect(job2?.state).toBe('created')
+    })
+
     it(`getBlockedKeys returns blocked singletonKeys using partition=${partition}`, async function () {
       ctx.boss = await helper.start({ ...ctx.bossConfig, noDefault: true })
 
