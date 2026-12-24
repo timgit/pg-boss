@@ -1322,11 +1322,19 @@ export function notifyQueue (schema: string, name: string): string {
 }
 
 // Earliest future start_after among unblocked queued jobs on a notify-enabled queue, as ms from
-// job_now(). Two single-state LIMIT 1 probes keep exact prefix equality on job_i14
+// job_now(). With `claimed`, $1 holds the ids of the batch the worker just handled. Jobs that came
+// due since that batch was claimed count too, such as a retry with no delay. After an empty fetch
+// only future jobs count, because a worker would otherwise loop on a due job it can't claim.
+//
+// Two single-state LIMIT 1 probes keep exact prefix equality on job_i14
 // (name, state, blocked, start_after). Each probe reads the first matching index entry, which keeps
 // the lookup cheap on a large deferred backlog. Computing the delta in SQL avoids clock skew between
 // Postgres and the worker.
-export function nextDeferredStartAfter (schema: string, table: string, name: string): string {
+export function nextDeferredStartAfter (schema: string, table: string, name: string, claimed = false): string {
+  const due = claimed
+    ? `>= COALESCE((SELECT MIN(started_on) FROM ${schema}.${table} WHERE name = '${name}' AND id = ANY($1::uuid[])), ${schema}.job_now())`
+    : `> ${schema}.job_now()`
+
   return `
     SELECT CAST(CEIL(EXTRACT(EPOCH FROM (MIN(start_after) - ${schema}.job_now())) * 1000) AS bigint) AS "delayMs"
     FROM (
@@ -1336,7 +1344,7 @@ export function nextDeferredStartAfter (schema: string, table: string, name: str
         WHERE name = '${name}'
           AND state = '${JOB_STATES.created}'
           AND NOT blocked
-          AND start_after > ${schema}.job_now()
+          AND start_after ${due}
         ORDER BY start_after ASC
         LIMIT 1
       )
@@ -1347,7 +1355,7 @@ export function nextDeferredStartAfter (schema: string, table: string, name: str
         WHERE name = '${name}'
           AND state = '${JOB_STATES.retry}'
           AND NOT blocked
-          AND start_after > ${schema}.job_now()
+          AND start_after ${due}
         ORDER BY start_after ASC
         LIMIT 1
       )

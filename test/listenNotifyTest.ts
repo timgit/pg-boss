@@ -1,4 +1,4 @@
-import { describe, it, expect } from 'vitest'
+import { describe, it, expect, vi } from 'vitest'
 import pg from 'pg'
 import * as helper from './testHelper.ts'
 import { ctx } from './hooks.ts'
@@ -543,6 +543,50 @@ helper.describeListenNotify('listen/notify deferred wake-up', function () {
 
     await clock.tick(600)
     expect(attempts).toBe(2)
+  })
+
+  it('wakes a notify worker for a retry with no delay', async function () {
+    ctx.boss = await helper.start({ ...ctx.bossConfig, useListenNotify: true, noDefault: true })
+    const queue = ctx.schema
+    await ctx.boss.createQueue(queue, { notify: true })
+
+    let attempts = 0
+    await ctx.boss.work(queue, { notifyPollingIntervalSeconds: 30 }, async () => {
+      attempts++
+      if (attempts <= 5) throw new Error('try again now')
+    })
+
+    await delay(250)
+    await ctx.boss.send(queue, {}, { retryLimit: 5, retryDelay: 0 })
+
+    await vi.waitFor(() => expect(attempts).toBe(6), { timeout: 5000 })
+  })
+
+  it('wakes a notify worker for a job that came due while its handler ran', async function () {
+    const clock = new TestClock(Date.parse('2026-01-01T12:00:00Z'))
+    ctx.boss = await helper.start({ ...ctx.bossConfig, useListenNotify: true, noDefault: true, clock })
+    const queue = ctx.schema
+    await ctx.boss.createQueue(queue, { notify: true })
+
+    await ctx.boss.send(queue, { n: 1 })
+    await ctx.boss.send(queue, { n: 2 }, { startAfter: 2 })
+    // Lets both notifications pass before the worker exists.
+    await delay(250)
+
+    const { promise: released, resolve: release } = Promise.withResolvers<void>()
+    const processed: number[] = []
+    await ctx.boss.work<{ n: number }>(queue, { pollingIntervalSeconds: 30, notifyPollingIntervalSeconds: 30 }, async ([job]) => {
+      processed.push(job.data.n)
+      if (job.data.n === 1) await released
+    })
+
+    await vi.waitFor(() => expect(processed).toEqual([1]))
+    await clock.tick(3000)
+    release()
+    await delay(250)
+
+    await clock.tick(100)
+    expect(processed).toEqual([1, 2])
   })
 
   it('discovers deferred jobs created before the worker started', async function () {
