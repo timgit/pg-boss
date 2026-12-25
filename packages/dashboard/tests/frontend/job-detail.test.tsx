@@ -283,6 +283,22 @@ describe('CopyButton', () => {
     expect(writeText).toHaveBeenCalledWith(THIS)
     expect(screen.getByRole('button')).toHaveAttribute('title', 'Copied')
   })
+
+  it('copies its value on plain HTTP, where there is no navigator.clipboard', async () => {
+    const user = userEvent.setup()
+    vi.spyOn(navigator, 'clipboard', 'get').mockReturnValue(undefined as unknown as Clipboard)
+    let copied = ''
+    document.execCommand = vi.fn(() => {
+      copied = (document.activeElement as HTMLTextAreaElement).value
+      return true
+    })
+    render(<CopyButton value={THIS} label="Copy job ID" />)
+
+    await user.click(screen.getByRole('button', { name: 'Copy job ID' }))
+    expect(copied).toBe(THIS)
+    expect(screen.getByRole('button')).toHaveAttribute('title', 'Copied')
+    expect(document.querySelector('textarea')).toBeNull()
+  })
 })
 
 describe('useLiveNow', () => {
