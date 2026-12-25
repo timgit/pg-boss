@@ -50,7 +50,7 @@ async function recreateDatabase () {
 }
 
 async function installSchema () {
-  // Let pg-boss build schema v35 exactly as it would in production, with the
+  // Let pg-boss build the schema exactly as it would in production, with the
   // queue_stats history table + today/tomorrow partitions.
   const boss = new PgBoss({
     ...base,
@@ -64,7 +64,7 @@ async function installSchema () {
   const names = Array.from({ length: QUEUES }, (_, i) => `queue-${String(i + 1).padStart(2, '0')}`)
   for (const name of names) await boss.createQueue(name)
   await boss.stop({ graceful: false })
-  console.log(`• installed schema v35 and created ${QUEUES} queues`)
+  console.log(`• installed the schema and created ${QUEUES} queues`)
   return names
 }
 
