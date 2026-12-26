@@ -4126,7 +4126,7 @@ function failJobsBody (schema: string, table: string, where: string, output: str
         source_root_id,
         trace_context
       FROM deleted_jobs, LATERAL (
-        SELECT CASE WHEN retry_count = retry_limit THEN start_after
+        SELECT CASE WHEN ${forceTerminal ? 'true' : 'retry_count >= retry_limit'} THEN start_after
              WHEN NOT retry_backoff THEN ${schema}.job_now() + retry_delay * interval '1'
              ELSE ${schema}.job_now() + LEAST(
                retry_delay_max,

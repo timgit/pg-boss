@@ -281,6 +281,32 @@ describe('perJobResults', function () {
     expect((dlqWithMeta.sourceOutput as { message: string }).message).toBe('fatal, do not retry')
   })
 
+  it('retries a deadletter result at once when the queue has a retryDelay', async function () {
+    ctx.boss = await helper.start({ ...ctx.bossConfig, noDefault: true, __test__enableSpies: true })
+    const spy = ctx.boss.getSpy(ctx.schema)
+    await ctx.boss.createQueue(ctx.schema, { retryLimit: 2, retryDelay: 3600 })
+
+    const jobId = await ctx.boss.send(ctx.schema)
+    assertTruthy(jobId)
+    const sent = await ctx.boss.getJobById(ctx.schema, jobId)
+    assertTruthy(sent)
+
+    await ctx.boss.work(ctx.schema, { perJobResults: true, pollingIntervalSeconds: 0.5 }, async jobs =>
+      jobs.map(job => ({ id: job.id, status: 'deadletter' as const })))
+    await spy.waitForJobWithId(jobId, 'failed')
+    await ctx.boss.offWork(ctx.schema)
+
+    // The job skipped its retries. Its startAfter does not take the delay of a retry.
+    const failed = await ctx.boss.getJobById(ctx.schema, jobId)
+    assertTruthy(failed)
+    expect(failed.startAfter).toEqual(sent.startAfter)
+
+    await ctx.boss.retry(ctx.schema, jobId)
+    const [job] = await ctx.boss.fetch(ctx.schema)
+    assertTruthy(job)
+    expect(job.id).toBe(jobId)
+  })
+
   it('fails a deadletter result terminally when the queue has no DLQ configured', async function () {
     ctx.boss = await helper.start({ ...ctx.bossConfig, __test__enableSpies: true })
     const spy = ctx.boss.getSpy(ctx.schema)

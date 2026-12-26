@@ -237,4 +237,26 @@ describe('retries', function () {
     const [job] = await ctx.boss.fetch(ctx.schema)
     expect(job?.id).toBe(jobId)
   })
+
+  it('should keep startAfter when a job fails for good after update() lowers its retryLimit', async function () {
+    ctx.boss = await helper.start(ctx.bossConfig)
+    const jobId = await ctx.boss.send(ctx.schema, null, { retryLimit: 2, retryDelay: 0 })
+    assertTruthy(jobId)
+
+    await ctx.boss.fetch(ctx.schema)
+    await ctx.boss.fail(ctx.schema, jobId)
+    // The job is waiting for its first retry. The next fetch takes retry_count past the new limit.
+    await ctx.boss.update(ctx.schema, undefined, { id: jobId, retryLimit: 0, retryDelay: 3600 })
+    const [job] = await ctx.boss.fetch(ctx.schema)
+    assertTruthy(job)
+    const active = await ctx.boss.getJobById(ctx.schema, jobId)
+    assertTruthy(active)
+
+    await ctx.boss.fail(ctx.schema, jobId)
+
+    const failed = await ctx.boss.getJobById(ctx.schema, jobId)
+    assertTruthy(failed)
+    expect(failed.state).toBe('failed')
+    expect(failed.startAfter).toEqual(active.startAfter)
+  })
 })
