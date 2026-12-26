@@ -129,7 +129,7 @@ pg-boss rollback --connection-string postgres://localhost/myapp
 pg-boss rollback --connection-string postgres://localhost/myapp --dry-run
 ```
 
-### `plans <subcommand>`
+### `plans <subcommand>` {#plans}
 
 Prints SQL to stdout without touching the database. Use the SQL for review, manual execution, or checking into version control. Subcommands:
 
