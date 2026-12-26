@@ -7,9 +7,11 @@ export async function copyText (text: string): Promise<void> {
   textarea.style.position = 'fixed'
   textarea.style.opacity = '0'
   document.body.append(textarea)
-  textarea.focus()
-  textarea.select()
-  const copied = document.execCommand('copy')
-  textarea.remove()
-  if (!copied) throw new Error('The browser refused to copy')
+  try {
+    textarea.focus()
+    textarea.select()
+    if (!document.execCommand('copy')) throw new Error('The browser refused to copy')
+  } finally {
+    textarea.remove()
+  }
 }

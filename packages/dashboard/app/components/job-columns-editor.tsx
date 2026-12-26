@@ -8,7 +8,7 @@ import {
   DialogHeader,
   DialogTitle,
 } from '~/components/ui/dialog'
-import { copyText } from '~/lib/clipboard'
+import { copyText } from '~/components/clipboard'
 import { cn } from '~/lib/utils'
 import {
   DEFAULT_JOB_COLUMNS,

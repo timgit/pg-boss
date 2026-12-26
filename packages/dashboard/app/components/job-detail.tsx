@@ -3,7 +3,7 @@ import { ArrowRight, Check, ChevronDown, CircleAlert, Copy, LoaderCircle, X } fr
 import { SchemaLink } from '~/components/schema-link'
 import { Badge } from '~/components/ui/badge'
 import { Card } from '~/components/ui/card'
-import { copyText } from '~/lib/clipboard'
+import { copyText } from '~/components/clipboard'
 import type { LinkedJob } from '~/lib/queries.server'
 import {
   buildTimeline,
