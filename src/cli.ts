@@ -817,7 +817,16 @@ async function cmdPlans (args: ReturnType<typeof parseCliArgs>): Promise<void> {
 }
 
 async function main (): Promise<void> {
-  const args = parseCliArgs()
+  let args: ReturnType<typeof parseCliArgs>
+
+  try {
+    args = parseCliArgs()
+  } catch (err: any) {
+    // The first sentence names the option. The rest is advice on passing values that start with a dash.
+    console.error(`Error: ${err.message.split(/\.\s/)[0]}`)
+    console.error('Run "pg-boss --help" for more information.')
+    process.exit(1)
+  }
 
   if (args.help || !args.command) {
     printHelp()

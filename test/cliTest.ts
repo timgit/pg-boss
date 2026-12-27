@@ -205,6 +205,17 @@ describePglite('cli', { timeout: isDistributedBackend ? distributedTimeout : 300
         expectedErrorMessage: 'Unknown command'
       })
     })
+
+    it.each([
+      { args: ['--shcema', 'app'], message: "Unknown option '--shcema'" },
+      { args: ['--schema'], message: "Option '-s, --schema <value>' argument missing" },
+      { args: ['--ssl=true'], message: "Option '--ssl' does not take an argument" }
+    ])('should error on an invalid option without a stack trace ($args)', async function ({ args, message }) {
+      const result = await execCli(['migrate', ...args], {
+        expectedErrorMessage: `Error: ${message}\nRun "pg-boss --help" for more information.\n`
+      })
+      expect(result.stderr).not.toMatch(/^\s+at /m)
+    })
   })
 
   describe('config file', function () {
