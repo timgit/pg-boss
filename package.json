@@ -44,7 +44,7 @@
     "luxon": "^3.7.2",
     "neostandard": "^0.14.2",
     "postgres": "^4.3.0",
-    "prisma": "^7.10.1",
+    "prisma": "^8.0.1",
     "tsx": "^4.23.16",
     "typescript": "^6.0.3",
     "vite": "^8.4.4",
