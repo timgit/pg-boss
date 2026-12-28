@@ -3262,7 +3262,14 @@ class Manager extends EventEmitter implements types.EventsMixin {
       const { table } = await this.getQueueCache(name)
 
       const sql = plans.deleteJobsById(this.config.schema, table, attempts)
-      const result = await db.executeSql(sql, attempts ? [name, ids, plans.attemptPairs(ids, attempts)] : [name, ids])
+      const params = attempts ? [name, ids, plans.attemptPairs(ids, attempts)] : [name, ids]
+
+      const result = await this.ensureTransaction(db, async (tx) => {
+        const deleted = await tx.executeSql(sql, params)
+        await this.#releaseDependents(tx, name, deleted.rows?.[0]?.blockingIds ?? [])
+        return deleted
+      })
+
       await this.#reduceRetained(options, name, result, true)
       const response = this.mapCommandResponse(ids, result)
 
@@ -3626,15 +3633,28 @@ class Manager extends EventEmitter implements types.EventsMixin {
           : `Queue ${name} was not deleted: jobs in queue ${referrer.name} name it as their dead letter queue`)
       }
 
-      await this.#deleteInBatches(name, (options) => plans.deleteAllJobs(this.config.schema, queue.table, name, options))
+      await this.#deleteInBatches(name, (options) => plans.deleteAllJobs(this.config.schema, queue.table, name, options), true)
     }
-
-    const sql = plans.deleteQueue(this.config.schema, name, this.config.noAdvisoryLocks, !this.config.noTablePartitioning)
 
     // Only a queue with its own table takes locks that can be busy, and only those are tried again.
     for (let attempt = 1; ; attempt++) {
       try {
-        await this.db.executeSql(sql)
+        if (queue.partition) {
+          await this.ensureTransaction(this.db, async (tx) => {
+            // Lock the partition before reading blocking parents so none can complete before the drop.
+            await tx.executeSql(plans.lockQueueTable(this.config.schema, name, true))
+            const { rows: [current] } = await tx.executeSql(plans.getExistingQueueTable(this.config.schema), [name])
+            if (current) {
+              await this.#releaseTableDependents(tx, current.table, name)
+            }
+            if (!this.config.noAdvisoryLocks) {
+              await tx.executeSql(plans.advisoryLock(this.config.schema, 'delete-queue'))
+            }
+            await tx.executeSql(plans.deleteQueueBody(this.config.schema, name, true))
+          })
+        } else {
+          await this.db.executeSql(plans.deleteQueue(this.config.schema, name, this.config.noAdvisoryLocks, !this.config.noTablePartitioning))
+        }
         break
       } catch (err: any) {
         if (err?.code !== plans.PG_ERROR.lockNotAvailable) throw err
@@ -3646,11 +3666,42 @@ class Manager extends EventEmitter implements types.EventsMixin {
     this.#evictQueueCache(name)
   }
 
+  async #releaseDependents (tx: types.IDatabase, name: string, ids: string[], excludeSelf = false): Promise<void> {
+    if (ids.length === 0) return
+
+    const { rows } = await tx.executeSql(plans.getDependentChildQueues(this.config.schema), [name, ids])
+    const childNames = rows
+      .map((row: { childName: string }) => row.childName)
+      .filter((childName: string) => !excludeSelf || childName !== name)
+
+    if (childNames.length > 0) {
+      await tx.executeSql(plans.decrementDependents(this.config.schema), [name, ids, childNames])
+    }
+  }
+
+  async #releaseTableDependents (tx: types.IDatabase, table: string, name: string): Promise<void> {
+    let after: string | undefined
+
+    for (;;) {
+      const sql = plans.getBlockingParentIds(this.config.schema, table, after !== undefined)
+      const { rows } = await tx.executeSql(sql, after !== undefined ? [name, after] : [name])
+
+      if (rows.length === 0) return
+
+      const ids = rows.map((row: { id: string }) => row.id)
+      await this.#releaseDependents(tx, name, ids, true)
+
+      if (rows.length < plans.FLOW_BATCH_SIZE) return
+
+      after = ids[ids.length - 1]
+    }
+  }
+
   // Deletes one queue's jobs a batch of keys at a time (see plans.deleteJobsBatch), each batch its
   // own statement, and returns how many it deleted. A failure partway leaves the batches before it
   // deleted. Every job it deleted comes off the queue's total_count at once, and the completed and
   // cancelled ones it held off its retained_count. CockroachDB returns the counts as strings.
-  async #deleteInBatches (name: string, batch: (options: { after?: string, batchSize?: number, backend?: string }) => string): Promise<number> {
+  async #deleteInBatches (name: string, batch: (options: { after?: string, batchSize?: number, backend?: string }) => string, releaseDependents = false): Promise<number> {
     const batchSize = this.config.__test__walk_batch_size
     let after: string | undefined
     let deleted = 0
@@ -3658,7 +3709,20 @@ class Manager extends EventEmitter implements types.EventsMixin {
 
     try {
       for (;;) {
-        const { rows } = await this.db.executeSql(batch({ after, batchSize, backend: this.config.backend }))
+        const sql = batch({ after, batchSize, backend: this.config.backend })
+        let result: { rows: any[] }
+
+        if (releaseDependents) {
+          result = await this.ensureTransaction(this.db, async (tx) => {
+            const res = await tx.executeSql(sql)
+            await this.#releaseDependents(tx, name, res.rows[0].blockingIds ?? [])
+            return res
+          })
+        } else {
+          result = await this.db.executeSql(sql)
+        }
+
+        const { rows } = result
         deleted += Number(rows[0].deleted)
         retained += Number(rows[0].deletedRetained)
 
@@ -3688,7 +3752,7 @@ class Manager extends EventEmitter implements types.EventsMixin {
   async deleteStoredJobs (name: string): Promise<number> {
     Attorney.assertQueueName(name)
     const { table } = await this.getQueueCache(name)
-    return this.#deleteInBatches(name, (options) => plans.deleteStoredJobs(this.config.schema, table, name, options))
+    return this.#deleteInBatches(name, (options) => plans.deleteStoredJobs(this.config.schema, table, name, options), true)
   }
 
   // A truncate leaves nothing to count, so it zeroes the cached counts after itself and returns
@@ -3706,13 +3770,16 @@ class Manager extends EventEmitter implements types.EventsMixin {
     const { table, partition } = await this.getQueueCache(name)
 
     if (partition) {
-      const sql = plans.truncateTable(this.config.schema, table)
-      await this.db.executeSql(sql)
-      await this.db.executeSql(plans.zeroQueueStats(this.config.schema, true), [name])
+      await this.ensureTransaction(this.db, async (tx) => {
+        await tx.executeSql(plans.lockTable(this.config.schema, table))
+        await this.#releaseTableDependents(tx, table, name)
+        await tx.executeSql(plans.truncateTable(this.config.schema, table))
+        await tx.executeSql(plans.zeroQueueStats(this.config.schema, true), [name])
+      })
       return null
     }
 
-    return this.#deleteInBatches(name, (options) => plans.deleteAllJobs(this.config.schema, table, name, options))
+    return this.#deleteInBatches(name, (options) => plans.deleteAllJobs(this.config.schema, table, name, options), true)
   }
 
   // Queue stats are a time series, always returned as an array (newest first).
