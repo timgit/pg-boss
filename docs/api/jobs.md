@@ -561,7 +561,7 @@ await Promise.allSettled(jobs.map(async job => {
 Deletes a job by id. Accepts a fetched job in place of its id, which only deletes the attempt that was fetched (see [passing jobs instead of ids](#passing-jobs-instead-of-ids)).
 
 > [!NOTE]
-> `deleteJob()` supports a "fetch then delete" workflow like SQS's. Everything works out of the box because workers don't delete jobs by default. Throttling and debouncing in particular need jobs to exist to enforce a unique constraint. For example, if you debounce a queue to "only allow 1 job per hour", deleting jobs after processing reopens that time slot and breaks your throttling policy.
+> `deleteJob()` supports a "fetch then delete" workflow like SQS's. Everything works out of the box because workers don't delete jobs by default. Throttling and debouncing in particular need jobs to exist to enforce a unique constraint. For example, if you debounce a queue to "only allow 1 job per hour", deleting jobs after processing reopens that time slot and breaks your throttling policy. Flow parents need `complete()` instead, because deleting an unfinished parent leaves its children blocked.
 
 ```js
 const [job] = await boss.fetch('email-send')
