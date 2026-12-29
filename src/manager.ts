@@ -3148,7 +3148,7 @@ class Manager extends EventEmitter implements types.EventsMixin {
 
   // Re-insert a set of just-deleted jobs as retry (when retries remain) or failed (+ dead letter),
   // preserving the flow/heartbeat columns. Shared by failDistributed and the distributed
-  // maintenance expiry above. Returns the number of jobs processed.
+  // maintenance expiry above. Returns the number of jobs re-inserted.
   private async reinsertFailedJobs (tx: types.IDatabase, table: string, jobs: any[], outputData: any, outputById?: Map<string, any>, forceTerminal = false): Promise<number> {
     const insertSql = plans.insertRetryJob(this.config.schema, table)
     const dlqSql = plans.insertDeadLetterJob(this.config.schema)
@@ -3228,7 +3228,7 @@ class Manager extends EventEmitter implements types.EventsMixin {
       }
 
       if (!retried) {
-        await tx.executeSql(insertSql, [
+        const { rows } = await tx.executeSql(insertSql, [
           job.id, job.name, job.priority, data, 'failed', job.retry_limit, job.retry_count,
           job.retry_delay, job.retry_backoff, job.retry_delay_max, startAfterColumn, startedOn,
           job.singleton_key, singletonOn, job.group_id, job.group_tier, job.expire_seconds,
@@ -3242,6 +3242,11 @@ class Manager extends EventEmitter implements types.EventsMixin {
         // Insert to dead letter queue if failed and has dead_letter configured
         if (job.dead_letter) {
           await tx.executeSql(dlqSql, [job.dead_letter, data, output, job.name, job.id, createdOn, job.retry_count, job.singleton_key, job.priority, job.group_id, job.group_tier, job.source_root_id, traceContext])
+        }
+
+        // The failed insert has ON CONFLICT DO NOTHING too. A job it drops is not counted.
+        if (rows.length === 0) {
+          continue
         }
       }
 
