@@ -277,6 +277,8 @@ You can update these fields:
 * `heartbeatSeconds`
 * `group`
 
+`group` is replaced as a whole. A group without a `tier` clears the job's tier.
+
 The job always keeps its `singletonKey` and `singletonOn` (throttle slot). To change only options and keep the payload, pass `undefined` for `data`. Passing `null` clears the payload.
 
 If the updated job can now run (its `startAfter` is in the past) and its queue has `LISTEN`/`NOTIFY` enabled, pg-boss sends a wake-up notification so idle workers fetch it promptly. If the update moves `startAfter` to a time within 30 seconds, the notification carries the delay. Idle workers then fetch the job when it comes due.

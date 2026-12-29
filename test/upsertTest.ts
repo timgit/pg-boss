@@ -327,4 +327,17 @@ describe('upsert', function () {
       await expect(ctx.boss.upsert({ name: ctx.schema, data: { v: 1 } })).rejects.toThrow(/exactly one of id or singletonKey/)
     })
   })
+
+  it('should clear the tier of a matched job when the new group has none', async function () {
+    ctx.boss = await helper.start(ctx.bossConfig)
+
+    const singletonKey = 'report-1'
+    const id = await ctx.boss.send(ctx.schema, null, { singletonKey, group: { id: 'tenant-1', tier: 'enterprise' } })
+    assertTruthy(id)
+
+    await ctx.boss.upsert(ctx.schema, null, { singletonKey, group: { id: 'tenant-1' } })
+
+    const job = await ctx.boss.getJobById(ctx.schema, id)
+    expect(job).toMatchObject({ groupId: 'tenant-1', groupTier: null })
+  })
 })

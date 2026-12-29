@@ -49,6 +49,30 @@ describe('update', function () {
     expect(job.data).toEqual({ v: 2 })
   })
 
+  it('should clear the tier when the new group has none', async function () {
+    ctx.boss = await helper.start(ctx.bossConfig)
+
+    const id = await ctx.boss.send(ctx.schema, null, { group: { id: 'tenant-1', tier: 'enterprise' } })
+    assertTruthy(id)
+
+    await ctx.boss.update(ctx.schema, undefined, { id, group: { id: 'tenant-1' } })
+
+    const job = await ctx.boss.getJobById(ctx.schema, id)
+    expect(job).toMatchObject({ groupId: 'tenant-1', groupTier: null })
+  })
+
+  it('should keep the group and its tier when no group is supplied', async function () {
+    ctx.boss = await helper.start(ctx.bossConfig)
+
+    const id = await ctx.boss.send(ctx.schema, null, { group: { id: 'tenant-1', tier: 'enterprise' } })
+    assertTruthy(id)
+
+    await ctx.boss.update(ctx.schema, undefined, { id, priority: 5 })
+
+    const job = await ctx.boss.getJobById(ctx.schema, id)
+    expect(job).toMatchObject({ priority: 5, groupId: 'tenant-1', groupTier: 'enterprise' })
+  })
+
   it.each(Object.values(policies))('should leave a job with the same id in another queue unchanged (%s)', async function (policy) {
     ctx.boss = await helper.start({ ...ctx.bossConfig, noDefault: true })
     const other = ctx.schema + '-other'
