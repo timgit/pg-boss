@@ -129,6 +129,25 @@ function loadConfigFile (configPath?: string): CliConfig {
   return {}
 }
 
+// An invalid port exits. The driver would replace it with the default port and connect there.
+function parsePort (value: string | number, source: string): number {
+  const port = /^\d+$/.test(`${value}`) ? Number(value) : NaN
+
+  if (!(port >= 1 && port <= 65535)) {
+    console.error(`Error: ${source} must be a port number from 1 to 65535. Received: ${JSON.stringify(value)}`)
+    process.exit(1)
+  }
+
+  return port
+}
+
+// Reads the port from the first source that sets it. A connection string overrides every one of them.
+function resolvePort (args: ReturnType<typeof parseCliArgs>, fileConfig: CliConfig): number | undefined {
+  if (args.port !== undefined) return parsePort(args.port, '--port')
+  if (process.env.PGBOSS_PORT) return parsePort(process.env.PGBOSS_PORT, 'PGBOSS_PORT')
+  if (fileConfig.port != null) return parsePort(fileConfig.port, 'port in the config file')
+}
+
 // Resolves the connection AND the backend compatibility flags, because every command that writes
 // schema needs both. Without the flags a CockroachDB target is handed stock-PostgreSQL DDL - table
 // partitioning, advisory locks, covering indexes, a backfill of a column added in the same
@@ -139,10 +158,12 @@ function loadConfigFile (configPath?: string): CliConfig {
 function getConnectionConfig (args: ReturnType<typeof parseCliArgs>): types.ResolvedConstructorOptions {
   const fileConfig = loadConfigFile(args.config)
 
+  const connectionString = args.connectionString || process.env.PGBOSS_DATABASE_URL || fileConfig.connectionString
+
   const config: types.ConstructorOptions = {
-    connectionString: args.connectionString || process.env.PGBOSS_DATABASE_URL || fileConfig.connectionString,
+    connectionString,
     host: args.host || process.env.PGBOSS_HOST || fileConfig.host,
-    port: args.port ? parseInt(args.port, 10) : (process.env.PGBOSS_PORT ? parseInt(process.env.PGBOSS_PORT, 10) : fileConfig.port),
+    port: connectionString ? undefined : resolvePort(args, fileConfig),
     database: args.database || process.env.PGBOSS_DATABASE || fileConfig.database,
     user: args.user || process.env.PGBOSS_USER || fileConfig.user,
     password: args.password || process.env.PGBOSS_PASSWORD || fileConfig.password,
