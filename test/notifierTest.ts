@@ -43,6 +43,7 @@ describe('notifier', function () {
     await notifier.start()
 
     expect(warnings).toHaveLength(1)
+    expect(warnings[0].type).toBe('listen_notify_unavailable')
     expect(warnings[0].data.type).toBe('listen_notify_unavailable')
     expect(warnings[0].data.error).toBe('listen failed')
 
@@ -126,6 +127,7 @@ describe('notifier', function () {
     expect(listened).toBe(false) // never attempts to listen
     expect(notifier.available).toBe(false)
     expect(warnings).toHaveLength(1)
+    expect(warnings[0].type).toBe('listen_notify_unavailable')
     expect(warnings[0].data.type).toBe('listen_notify_unavailable')
     expect(warnings[0].data.backend).toBe('cockroachdb')
 
@@ -142,6 +144,7 @@ describe('notifier', function () {
     await notifier.start()
 
     expect(notifier.available).toBe(false)
+    expect(warnings[0].type).toBe('listen_notify_unavailable')
     expect(warnings[0].data.type).toBe('listen_notify_unavailable')
   })
 

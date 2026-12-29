@@ -120,8 +120,8 @@ describe('queue pause', function () {
     ctx.boss = await helper.start({ ...ctx.bossConfig, clock, monitorIntervalSeconds, persistWarnings: true })
 
     const warnings: { name: string, pausedOn: Date, queuedCount: number }[] = []
-    ctx.boss.on('warning', ({ message, data }: { message: string, data: any }) => {
-      if (message.includes('paused queue') && data.name === ctx.schema) warnings.push(data)
+    ctx.boss.on('warning', warning => {
+      if (warning.type === 'queue_paused' && warning.data.name === ctx.schema) warnings.push(warning.data)
     })
 
     const pass = async (seconds: number) => {

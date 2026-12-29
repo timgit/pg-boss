@@ -109,7 +109,7 @@ describe('database', function () {
     const relay = await databaseRelay(ctx.bossConfig.host!, Number(ctx.bossConfig.port))
     const boss = new PgBoss({ ...ctx.bossConfig, host: '127.0.0.1', port: relay.port, connectionTimeoutMillis: 1000 })
     const retries: any[] = []
-    boss.on('warning', warning => { if ((warning.data as any).type === 'start_retry') retries.push(warning.data) })
+    boss.on('warning', warning => { if (warning.type === 'start_retry') retries.push(warning.data) })
 
     try {
       const starting = boss.start({ attempts: 5 })
@@ -138,7 +138,7 @@ describe('database', function () {
     const relay = await databaseRelay(ctx.bossConfig.host!, Number(ctx.bossConfig.port))
     const boss = new PgBoss({ ...ctx.bossConfig, host: '127.0.0.1', port: relay.port, connectionTimeoutMillis: 1000 })
     const retries: any[] = []
-    boss.on('warning', warning => { if ((warning.data as any).type === 'start_retry') retries.push(warning.data) })
+    boss.on('warning', warning => { if (warning.type === 'start_retry') retries.push(warning.data) })
 
     try {
       await expect(boss.start({ attempts: 3 })).rejects.toThrow()
@@ -153,7 +153,7 @@ describe('database', function () {
     const relay = await databaseRelay(ctx.bossConfig.host!, Number(ctx.bossConfig.port))
     const boss = new PgBoss({ ...ctx.bossConfig, host: '127.0.0.1', port: relay.port, connectionTimeoutMillis: 1000 })
     let retried = false
-    boss.on('warning', warning => { if ((warning.data as any).type === 'start_retry') retried = true })
+    boss.on('warning', warning => { if (warning.type === 'start_retry') retried = true })
 
     try {
       const starting = boss.start({ attempts: 10 })
@@ -175,7 +175,7 @@ describe('database', function () {
     // A test clock needs setSessionStatements() on the adapter, so this one is refused on every try.
     const boss = new PgBoss({ db: { executeSql: async () => ({ rows: [] }) }, clock: new TestClock() } as any)
     let retries = 0
-    boss.on('warning', warning => { if ((warning.data as any).type === 'start_retry') retries++ })
+    boss.on('warning', warning => { if (warning.type === 'start_retry') retries++ })
 
     await expect(boss.start({ attempts: 3 })).rejects.toThrow('setSessionStatements')
     expect(retries).toBe(0)

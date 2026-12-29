@@ -3,15 +3,13 @@ import type Manager from './manager.ts'
 import * as plans from './plans.ts'
 import type * as types from './types.ts'
 import { listenRetryDelayMs } from './tools.ts'
-import { emitAndPersistWarning } from './warning.ts'
+import { emitAndPersistWarning, emitWarning, WARNING_TYPES } from './warning.ts'
 
 const events = {
   error: 'error',
   warning: 'warning',
   listening: 'listening'
 }
-
-const WARNING_TYPE = 'listen_notify_unavailable'
 
 // Owns the LISTEN/NOTIFY listener lifecycle. A NOTIFY is only ever a latency hint: it
 // wakes workers so they run their normal locking fetch sooner than the polling interval
@@ -55,18 +53,18 @@ class Notifier extends EventEmitter implements types.EventsMixin {
     // Some backends (e.g. CockroachDB) don't implement LISTEN/NOTIFY at all. Skip the
     // listener there even when useListenNotify was requested; polling still runs.
     if (this.#config.noListenNotify) {
-      this.emit(events.warning, {
-        message: `useListenNotify is not supported on the ${this.#config.backend} backend. Continuing with polling only.`,
-        data: { type: WARNING_TYPE, backend: this.#config.backend }
-      })
+      emitWarning(this, WARNING_TYPES.listen_notify_unavailable,
+        `useListenNotify is not supported on the ${this.#config.backend} backend. Continuing with polling only.`,
+        { type: WARNING_TYPES.listen_notify_unavailable, backend: this.#config.backend }
+      )
       return
     }
 
     if (typeof this.#db.listen !== 'function') {
-      this.emit(events.warning, {
-        message: 'useListenNotify is enabled but the database connection does not support LISTEN/NOTIFY. Continuing with polling only.',
-        data: { type: WARNING_TYPE }
-      })
+      emitWarning(this, WARNING_TYPES.listen_notify_unavailable,
+        'useListenNotify is enabled but the database connection does not support LISTEN/NOTIFY. Continuing with polling only.',
+        { type: WARNING_TYPES.listen_notify_unavailable }
+      )
       return
     }
 
@@ -106,9 +104,8 @@ class Notifier extends EventEmitter implements types.EventsMixin {
           db: this.#db,
           schema: this.#config.schema,
           persistWarnings: this.#config.persistWarnings,
-          warningEvent: events.warning,
           errorEvent: events.error
-        }, WARNING_TYPE, 'Failed to start LISTEN/NOTIFY listener. Polling until a retry establishes it.', { type: WARNING_TYPE, instance: this.#manager.instanceId, error: err?.message })
+        }, WARNING_TYPES.listen_notify_unavailable, 'Failed to start LISTEN/NOTIFY listener. Polling until a retry establishes it.', { type: WARNING_TYPES.listen_notify_unavailable, instance: this.#manager.instanceId, error: err?.message })
       }
 
       if (current()) this.#scheduleRetry(generation)

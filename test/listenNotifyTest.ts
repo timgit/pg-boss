@@ -317,7 +317,7 @@ helper.describeListenNotify('listen/notify', function () {
       await boss.send(queue)
 
       expect(await completed).toBe(true)
-      expect(warnings.some(w => w?.data?.type === 'listen_notify_unavailable')).toBe(true)
+      expect(warnings.some(w => w.type === 'listen_notify_unavailable')).toBe(true)
     } finally {
       await boss.stop({ timeout: 2000 })
       await pool.end()
