@@ -12,7 +12,7 @@ import * as plans from './plans.ts'
 import { percentile } from './latency.ts'
 import type Timekeeper from './timekeeper.ts'
 import * as timekeeper from './timekeeper.ts'
-import { delay, isConnectionError, resolveWithinSeconds } from './tools.ts'
+import { delay, isConnectionError, resolveWithinSeconds, toJsonText } from './tools.ts'
 import * as types from './types.ts'
 import Worker from './worker.ts'
 import { JobSpy, type JobSpyInterface } from './spy.ts'
@@ -263,11 +263,6 @@ function brokenForeignKey (err: any): { constraint?: string, value?: string } | 
   const value = /\)=\('?(.*?)'?\) is not present/.exec(err.detail ?? err.message)?.[1]
 
   return { constraint, value }
-}
-
-// For a json value read back from a row and bound again behind `::text::jsonb`. Null stays SQL NULL.
-function toJsonText (value: unknown): string | null {
-  return value == null ? null : JSON.stringify(value)
 }
 
 interface LocalGroups {
