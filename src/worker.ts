@@ -17,7 +17,7 @@ interface WorkerOptions<T> {
   name: string
   options: types.WorkOptions
   resolveInterval: (lastFetchCount: number) => number
-  getNextDeferredDelay?: () => Promise<number | null>
+  getNextDeferredDelay?: (claimed: types.Job<T>[]) => Promise<number | null>
   fetch: () => Promise<types.Job<T>[]>
   onFetch: (jobs: types.Job<T>[]) => Promise<void>
   onError: (err: any) => void
@@ -33,7 +33,7 @@ class Worker<T = unknown> {
   readonly onFetch: (jobs: types.Job<T>[]) => Promise<void>
   readonly onError: (err: any) => void
   readonly resolveInterval: (lastFetchCount: number) => number
-  readonly getNextDeferredDelay?: () => Promise<number | null>
+  readonly getNextDeferredDelay?: (claimed: types.Job<T>[]) => Promise<number | null>
   readonly clock: types.Clock
 
   jobs: types.Job<T>[] = []
@@ -97,6 +97,7 @@ class Worker<T = unknown> {
       // Number of jobs the last fetch returned; stays 0 on error so a failed fetch backs
       // off to normal polling instead of hot-looping in burst mode.
       let fetchedCount = 0
+      let claimed: types.Job<T>[] = []
       let nextDueDelay: number | null = null
       let fetched = false
 
@@ -109,6 +110,7 @@ class Worker<T = unknown> {
 
         if (jobs) {
           fetchedCount = jobs.length
+          claimed = jobs
           this.jobs = jobs
 
           this.lastJobStartedOn = this.lastFetchedOn
@@ -127,7 +129,7 @@ class Worker<T = unknown> {
 
       if (fetched && !this.stopping && !this.beenNotified && this.getNextDeferredDelay && (this.resolveInterval(fetchedCount) - (Date.now() - started)) > MIN_SLEEP_MS) {
         try {
-          nextDueDelay = await this.getNextDeferredDelay()
+          nextDueDelay = await this.getNextDeferredDelay(claimed)
         } catch (err: any) {
           this.reportError(err, `Queue: ${this.name}, Worker: ${this.id}, next deferred job lookup`)
         }
