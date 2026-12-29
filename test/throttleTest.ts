@@ -3,6 +3,18 @@ import * as helper from './testHelper.ts'
 import { TestClock } from '../src/index.ts'
 import { ctx } from './hooks.ts'
 
+// Sends two debounced jobs halfway through a five-minute slot. Returns them in slot order.
+async function debounceTwice (startAfter: number | string) {
+  const clock = new TestClock('2026-01-01T12:02:30Z')
+  ctx.boss = await helper.start({ ...ctx.bossConfig, clock })
+
+  await ctx.boss.sendDebounced(ctx.schema, null, { startAfter }, 300)
+  await ctx.boss.sendDebounced(ctx.schema, null, { startAfter }, 300)
+
+  const jobs = await ctx.boss.findJobs(ctx.schema)
+  return jobs.sort((a, b) => a.singletonOn!.getTime() - b.singletonOn!.getTime())
+}
+
 describe('throttle', function () {
   it('should only create 1 job for interval', async function () {
     const clock = new TestClock()
@@ -75,6 +87,21 @@ describe('throttle', function () {
     const jobId3 = await ctx.boss.sendDebounced(ctx.schema, null, null, seconds)
 
     expect(jobId3).toBe(null)
+  })
+
+  it('should keep a startAfter later than the next slot when debounced', async function () {
+    const [held, next] = await debounceTwice('24 hours')
+
+    expect(next.singletonOn!.getTime() - held.singletonOn!.getTime()).toBe(300_000)
+    expect(next.startAfter).toEqual(new Date('2026-01-02T12:02:30Z'))
+  })
+
+  it('should wait for the next slot when a debounced startAfter is earlier', async function () {
+    const [held, next] = await debounceTwice(1)
+
+    expect(next.singletonOn!.getTime() - held.singletonOn!.getTime()).toBe(300_000)
+    // The debounce delay ends one second into the next slot.
+    expect(next.startAfter).toEqual(new Date('2026-01-01T12:05:01Z'))
   })
 
   it('should reject 2nd request in the same time slot', async function () {

@@ -3706,11 +3706,15 @@ function jobPosition (orderBy = '') {
   return `row_number() OVER (${orderBy}) as position`
 }
 
-function jobStartAfter (schema: string) {
-  return `CASE
+function jobStartAfter (schema: string, minDelay = 0) {
+  const startAfter = `CASE
           WHEN ${isDateTimeString('"startAfter"')} THEN CAST("startAfter" as timestamp with time zone)
           ELSE ${schema}.job_now() + CAST(COALESCE("startAfter",'0') as interval)
-          END as start_after`
+          END`
+
+  return minDelay
+    ? `GREATEST(${startAfter}, ${schema}.job_now() + ${minDelay} * interval '1s') as start_after`
+    : `${startAfter} as start_after`
 }
 
 function jobRecordsetColumns (extra = '') {
@@ -3751,6 +3755,9 @@ interface InsertJobsOptions {
   // Marks the jobs as inserted by upsert() by singletonKey, for job_i13. Set by the statement, never
   // read from the recordset, so insert() cannot mark a job.
   upsertByKey?: boolean
+  // Seconds from now before which no job starts, whatever its startAfter. A debounced job sent to the
+  // next slot waits for that slot.
+  minDelay?: number
 }
 
 // Rows go in sorted by singletonKey. An insert that meets another transaction's uncommitted row on a
@@ -3782,7 +3789,7 @@ function notifyPayload (schema: string, name: string, startAfter: string): strin
 function notifyDue (schema: string, startAfter: string): string {
   return `bool_or(${startAfter} <= ${schema}.job_now() + ${NOTIFY_DEFERRED_CUTOFF})`
 }
-export function insertJobs (schema: string, { table, name, returnId = true, notify = false, slots = false, upsertByKey = false }: InsertJobsOptions) {
+export function insertJobs (schema: string, { table, name, returnId = true, notify = false, slots = false, upsertByKey = false, minDelay }: InsertJobsOptions) {
   // When notify is enabled we always RETURN start_after so the wrapper below can gate
   // the NOTIFY on immediate availability, regardless of whether the caller wants ids.
   const returning = notify ? 'RETURNING id, start_after' : returnId ? 'RETURNING id' : ''
@@ -3803,7 +3810,7 @@ export function insertJobs (schema: string, { table, name, returnId = true, noti
     SELECT
       ${jobInsertValues(schema, `'${name}'`, slotClause)}${upsertByKey ? ', true as upsert_by_key' : ''}
     FROM (
-      SELECT *, ${jobPosition()}, ${jobStartAfter(schema)}
+      SELECT *, ${jobPosition()}, ${jobStartAfter(schema, minDelay)}
       FROM json_to_recordset($1::text::json) as x (
         ${jobRecordsetColumns(slots ? '"__singletonSlot" text,' : '')}
       )
