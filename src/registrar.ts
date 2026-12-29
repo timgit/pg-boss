@@ -6,10 +6,16 @@ import Nurse from './nurse.ts'
 import type Manager from './manager.ts'
 import * as plans from './plans.ts'
 import * as types from './types.ts'
+import { delay } from './tools.ts'
+import Db from './db.ts'
 
 const events = {
   error: 'error'
 }
+
+// How long stop() waits to mark the instance stopped. A database that stopped answering on an open
+// connection never settles the update.
+const STOP_UPDATE_TIMEOUT_MS = 2000
 
 // The constructor options recorded in the registry, so instances sharing a database can be compared.
 // An allowlist on purpose: the table is readable by anything that can read the schema, and an option
@@ -110,9 +116,20 @@ class Registrar extends EventEmitter implements types.EventsMixin {
     // Best effort and silent: a stop that cannot reach the database leaves a row that goes quiet
     // after three missed heartbeats, which is the same ending a crash gets, and a host that closed
     // its own adapter before stopping pg-boss should not hear about it.
+    // The signal closes the connection, because the pool cannot end while a query holds it. A custom
+    // adapter has no connection to close. Its query is left behind.
+    const ac = new AbortController()
+    const deadline = delay(STOP_UPDATE_TIMEOUT_MS)
+
     try {
-      await this.#db.executeSql(plans.stopInstance(this.#config.schema), [this.id])
-    } catch {}
+      const sql = plans.stopInstance(this.#config.schema)
+      const update = this.#db instanceof Db
+        ? this.#db.executeSql(sql, [this.id], { signal: ac.signal })
+        : this.#db.executeSql(sql, [this.id])
+      await Promise.race([update, deadline.then(() => { ac.abort() })])
+    } catch {} finally {
+      deadline.abort()
+    }
   }
 
   async getInstances (limit: number, after?: string): Promise<types.Instance[]> {
