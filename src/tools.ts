@@ -208,6 +208,11 @@ async function claimInterval<T> (
   return result
 }
 
+// For a json value bound behind `::text::jsonb`. Null stays SQL NULL.
+function toJsonText (value: unknown): string | null {
+  return value == null ? null : JSON.stringify(value)
+}
+
 export {
   claimInterval,
   clockDelay,
@@ -218,5 +223,6 @@ export {
   resolveSchemaName,
   resolveWithinSeconds,
   sqlLiteral,
+  toJsonText,
   unwrapSQLResult
 }

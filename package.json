@@ -76,7 +76,7 @@
     "gen:manifest:check": "tsx scripts/gen-manifest.ts --check",
     "console": "tsx scripts/console.js",
     "seed": "tsx scripts/seed-queue-stats.js",
-    "readme": "node ./examples/readme.js",
+    "readme": "node ./examples/readme.cjs",
     "docs": "npm run docs:dev --prefix docs",
     "docs:readme": "node ./scripts/sync-readme.js",
     "docs:anchors": "node ./scripts/check-doc-anchors.mjs",

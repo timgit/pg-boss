@@ -129,7 +129,7 @@ pg-boss rollback --connection-string postgres://localhost/myapp
 pg-boss rollback --connection-string postgres://localhost/myapp --dry-run
 ```
 
-### `plans <subcommand>`
+### `plans <subcommand>` {#plans}
 
 Prints SQL to stdout without touching the database. Use the SQL for review, manual execution, or checking into version control. Subcommands:
 
@@ -204,7 +204,7 @@ The CLI reads the database connection from these sources, in order of precedence
 |--------|-------|-------------|
 | `--connection-string` | | PostgreSQL connection string |
 | `--host` | | Database host |
-| `--port` | | Database port |
+| `--port` | | Database port, from 1 to 65535 |
 | `--database` | `-d` | Database name |
 | `--user` | `-u` | Database user |
 | `--password` | `-p` | Database password |

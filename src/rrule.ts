@@ -241,9 +241,14 @@ function assertValues (rule: string, built: RRuleTemporal): void {
     assert(parsed !== undefined, message)
 
     // A list keeps the values it could read and drops the rest, so the count is what shows one went
-    // missing. Against the distinct values given, since the parser collapses a repeat.
+    // missing. Numeric lists compare parsed numbers because the parser collapses equivalent spellings
+    // like 09 and 9 or +1 and 1.
     if (Array.isArray(parsed)) {
-      assert(parsed.length === new Set(value.toUpperCase().split(',')).size, message)
+      const items = value.toUpperCase().split(',')
+      const valid = parsed.length > 0 && parsed.every(item => typeof item === 'number')
+        ? items.every(item => /^[+-]?\d+$/.test(item) && parsed.includes(Number(item)))
+        : parsed.length === new Set(items).size
+      assert(valid, message)
     }
   }
 }

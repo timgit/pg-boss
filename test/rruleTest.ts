@@ -235,6 +235,16 @@ describe('rrule', function () {
 
     // a repeat of a value the parser collapses is not a value it read past
     expect(() => assertRrule('FREQ=DAILY;BYHOUR=9,9', 'UTC')).not.toThrow()
+    expect(() => assertRrule('FREQ=DAILY;BYHOUR=09,9', 'UTC')).not.toThrow()
+    expect(() => assertRrule('FREQ=DAILY;BYHOUR=+9,9', 'UTC')).not.toThrow()
+    expect(() => assertRrule('FREQ=HOURLY;BYMINUTE=00,0', 'UTC')).not.toThrow()
+    expect(() => assertRrule('FREQ=MONTHLY;BYMONTHDAY=01,1', 'UTC')).not.toThrow()
+    expect(() => assertRrule('FREQ=YEARLY;BYMONTH=01,1', 'UTC')).not.toThrow()
+    expect(() => assertRrule('FREQ=MONTHLY;BYDAY=MO;BYSETPOS=+1,1', 'UTC')).not.toThrow()
+    expect(() => assertRrule('FREQ=DAILY;BYHOUR=09,25', 'UTC'))
+      .toThrow('Unsupported value in rrule part "BYHOUR=09,25"')
+    expect(() => assertRrule('FREQ=DAILY;BYHOUR=9,', 'UTC'))
+      .toThrow('Invalid BYHOUR value')
   })
 
   it('reads past an empty part, which a trailing separator leaves behind', function () {

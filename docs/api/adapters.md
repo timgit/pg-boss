@@ -75,3 +75,36 @@ await prisma.$transaction(async (tx) => {
 ## Rollback behavior
 
 When the ORM transaction rolls back, whether you roll it back or an error is thrown, every pg-boss operation run through the adapter rolls back with it.
+
+### Require a new job
+
+[`send()`](./jobs.md#send) can resolve to `null` without throwing. If your write requires a new job, check the result inside the transaction.
+
+To allow one queued or active report per account, create the queue once with `await boss.createQueue('build-report', { policy: 'exclusive' })`. The [queue policy](./queues.md#job-states-that-hold-a-key) applies to each `singletonKey`.
+
+In this Drizzle example, `reportRequests` has a UUID primary key `id` and a text column `accountId`. Take `accountId` from the signed-in account. Give the request a UUID `reportId` before submission. The job uses the same id.
+
+```ts
+import { fromDrizzle } from 'pg-boss'
+import { sql } from 'drizzle-orm'
+
+const jobId = await db.transaction(async (tx) => {
+  await tx.insert(reportRequests).values({ id: reportId, accountId })
+
+  const id = await boss.send('build-report', { reportId }, {
+    db: fromDrizzle(tx, sql),
+    id: reportId,
+    singletonKey: accountId
+  })
+
+  if (id === null) {
+    throw new Error('No report job was created')
+  }
+
+  return id
+})
+```
+
+If another job holds the account's key, `send()` returns `null`. The error rolls back the new report request. Without the check, the request would commit without a job.
+
+If the client misses the reply, look up the request by account and report id on the primary. The saved row records the job id even after pg-boss deletes the job. A missing row can mean the transaction is still in progress.
