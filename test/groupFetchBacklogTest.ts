@@ -275,7 +275,9 @@ describe('group fetch behind a skipped group backlog', function () {
 
     const claimed = batches.flatMap(groupsOf)
     expect(new Set(claimed).size).toBe(claimed.length)
-    expect(claimed.length).toBeGreaterThan(5)
+    // The distributed path has no SKIP LOCKED. All four fetches can pick the same five jobs there, and
+    // only one of them gets them.
+    expect(claimed.length).toBeGreaterThanOrEqual(helper.isDistributed ? 5 : 6)
   })
 
   it('runs the full scan while job_i18 is missing', async function () {
