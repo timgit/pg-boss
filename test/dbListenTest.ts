@@ -1,5 +1,6 @@
 import pg from 'pg'
 import { it, expect, vi } from 'vitest'
+import { TestClock } from '../src/clock.ts'
 import Db from '../src/db.ts'
 import * as helper from './testHelper.ts'
 import { delay } from '../src/tools.ts'
@@ -70,6 +71,37 @@ helper.describePglite('db listen/notify', function () {
       await handle?.close()
       await db.close()
       await proxy.close()
+    }
+  })
+
+  it('does not time out a heartbeat when a TestClock moves past the timeout while the query runs', async function () {
+    const clock = new TestClock()
+    const db = new Db({ ...helper.getConfig(), clock })
+    const errors: Error[] = []
+    const query = pg.Client.prototype.query as (...args: unknown[]) => unknown
+    let heartbeats = 0
+    let handle: Awaited<ReturnType<Db['listen']>> | undefined
+
+    const spy = vi.spyOn(pg.Client.prototype, 'query').mockImplementation(function (this: pg.Client, ...args: unknown[]) {
+      if (typeof args[0] !== 'string' || !args[0].includes('pg_listening_channels')) return query.apply(this, args)
+      heartbeats++
+      return delay(50).then(() => query.apply(this, args))
+    } as typeof pg.Client.prototype.query)
+
+    db.on('error', error => errors.push(error))
+    await db.open()
+
+    try {
+      handle = await db.listen('pgboss_db_clock_heartbeat_test', () => {}, () => {})
+      await clock.tick(31_000)
+      await delay(200)
+
+      expect(heartbeats).toBe(1)
+      expect(errors).toEqual([])
+    } finally {
+      await handle?.close()
+      await db.close()
+      spy.mockRestore()
     }
   })
 

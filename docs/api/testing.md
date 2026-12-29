@@ -169,6 +169,8 @@ Anything pg-boss waits on that is not a clock, such as a database round trip or 
 
 The graceful `stop()` deadline stays on real time. The deadline bounds shutdown I/O rather than queue time. A test that stops while a handler is still running returns after `timeout` without ticking.
 
+With `useListenNotify` on, the listener's heartbeat runs on the clock. The time limit on each heartbeat query stays on real time.
+
 ## Example test
 
 ```js

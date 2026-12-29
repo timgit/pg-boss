@@ -275,7 +275,7 @@ class Db extends EventEmitter implements types.IDatabase, types.EventsMixin {
     const heartbeat = async (target: pg.Client) => {
       if (closed || client !== target) return
 
-      let timeout: types.ClockTimer | null = null
+      let timeout: NodeJS.Timeout | null = null
       const query = target.query(
         `SELECT EXISTS (
            SELECT 1
@@ -290,7 +290,8 @@ class Db extends EventEmitter implements types.IDatabase, types.EventsMixin {
         const result = await Promise.race([
           query,
           new Promise<never>((resolve, reject) => {
-            timeout = this.clock.setTimeout(() => reject(new Error('LISTEN/NOTIFY heartbeat timed out')), heartbeatTimeout)
+            // On real time, because it bounds a round trip. A TestClock can move past it while the query runs.
+            timeout = setTimeout(() => reject(new Error('LISTEN/NOTIFY heartbeat timed out')), heartbeatTimeout)
           })
         ])
 
@@ -298,7 +299,7 @@ class Db extends EventEmitter implements types.IDatabase, types.EventsMixin {
           throw new Error('LISTEN/NOTIFY channel registration was lost')
         }
       } finally {
-        if (timeout) this.clock.clearTimeout(timeout)
+        if (timeout) clearTimeout(timeout)
       }
 
       scheduleHeartbeat(target)
