@@ -2269,7 +2269,8 @@ class Manager extends EventEmitter implements types.EventsMixin {
 
   // Builds the partial-edit payload for update()/upsert(): ONLY the fields the caller actually
   // supplied end up as keys (undefined is dropped by JSON.stringify), so plans.updateJob leaves
-  // every other column untouched. Compatible with both plans.updateJob ($1 = this object) and
+  // every other column untouched. A group counts as one field, so a group without a tier sends null
+  // and clears the tier the job had. Compatible with both plans.updateJob ($1 = this object) and
   // plans.insertJobs ($1 = [this object]), whose json_to_recordset treats absent keys as null.
   #toUpdatePayload (data: object | null | undefined, options: types.UpdateOptions) {
     return {
@@ -2286,7 +2287,7 @@ class Manager extends EventEmitter implements types.EventsMixin {
       deadLetter: options.deadLetter,
       heartbeatSeconds: options.heartbeatSeconds,
       groupId: options.group?.id,
-      groupTier: options.group?.tier,
+      groupTier: options.group ? options.group.tier ?? null : undefined,
       id: options.id,
       singletonKey: options.singletonKey
     }
