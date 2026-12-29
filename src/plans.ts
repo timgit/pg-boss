@@ -3453,14 +3453,19 @@ function childrenListed (schema: string, parent: string, childNames: string): st
 
 // A child released by its last parent has its start_after moved up to the release, so its wait (in
 // the monitor's histograms and ready_oldest_seconds) counts from when it could first run rather than
-// from when the flow was sent. A start_after still in the future is kept.
+// from when the flow was sent. A start_after still in the future is kept. keep_until moves by the same
+// amount, as in failJobsBody. The deletion sweep would otherwise remove a released child whose
+// retention window ran down while its parents ran.
 function unblockChildrenUpdate (schema: string, childNames: string): string {
   return `UPDATE ${schema}.job j
       SET pending_dependencies = GREATEST(j.pending_dependencies - lc.n, 0),
           blocked = GREATEST(j.pending_dependencies - lc.n, 0) > 0,
           start_after = CASE WHEN GREATEST(j.pending_dependencies - lc.n, 0) = 0
             THEN GREATEST(j.start_after, ${schema}.job_now())
-            ELSE j.start_after END
+            ELSE j.start_after END,
+          keep_until = CASE WHEN GREATEST(j.pending_dependencies - lc.n, 0) = 0
+            THEN GREATEST(j.start_after, ${schema}.job_now()) + ${retentionWindow('j.keep_until', 'j.start_after')}
+            ELSE j.keep_until END
       FROM locked_children lc
       WHERE j.name = lc.name
         AND j.id = lc.id
