@@ -220,7 +220,7 @@ helper.describePostgresOnly('reindex', { timeout: blockTimeout }, function () {
         supervise: false,
         reindexIntervalSeconds: 60,
         db: interceptingDb(db, text => {
-          if (text.includes('reindex_on')) claims++
+          if (text.includes('SET reindex_on')) claims++
           // reltuples is unique to the two detection queries; the leftover sweep shares pg_has_role.
           if (text.includes('reltuples')) detections++
           return null

@@ -5,7 +5,7 @@ import { ClaimTimer } from './claimTimer.ts'
 import Db from './db.ts'
 import * as migrationStore from './migrationStore.ts'
 import * as plans from './plans.ts'
-import { delay, unwrapSQLResult } from './tools.ts'
+import { claimInterval, delay, unwrapSQLResult } from './tools.ts'
 import * as types from './types.ts'
 
 const events = {
@@ -217,11 +217,15 @@ class Bam extends EventEmitter implements types.EventsMixin {
         await delay(this.#config.__test__delay_bam_ms)
       }
 
-      const sql = plans.trySetBamTime(
-        this.#config.schema,
-        this.#config.bamIntervalSeconds
+      const skipLocked = plans.claimSkipLocked(this.#config.backend, this.#config.noSkipLocked)
+      const sql = plans.trySetBamTime(this.#config.schema, this.#config.bamIntervalSeconds, skipLocked)
+      const { rows } = await claimInterval(
+        () => this.#db.executeSql(sql),
+        result => result.rows.length === 1,
+        async () => skipLocked && Number((await this.#db.executeSql(
+          plans.versionClaimElapsed(this.#config.schema, 'bam_on')
+        )).rows[0]?.elapsed) >= this.#config.bamIntervalSeconds
       )
-      const { rows } = await this.#db.executeSql(sql)
 
       // The row is stamped; the next attempt is measured from here rather than from the tick that
       // started this one. See ClaimTimer.

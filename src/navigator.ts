@@ -2,7 +2,7 @@ import EventEmitter from 'node:events'
 import { ClaimTimer } from './claimTimer.ts'
 import type Manager from './manager.ts'
 import * as plans from './plans.ts'
-import { delay } from './tools.ts'
+import { claimInterval, delay } from './tools.ts'
 import * as types from './types.ts'
 
 const events = {
@@ -109,8 +109,15 @@ class Navigator extends EventEmitter implements types.EventsMixin {
         await delay(this.#config.__test__delay_flow_ms)
       }
 
-      const gate = plans.trySetFlowTime(this.#config.schema, this.#config.flowIntervalSeconds)
-      const { rows } = await this.#db.executeSql(gate)
+      const skipLocked = plans.claimSkipLocked(this.#config.backend, this.#config.noSkipLocked)
+      const gate = plans.trySetFlowTime(this.#config.schema, this.#config.flowIntervalSeconds, skipLocked)
+      const { rows } = await claimInterval(
+        () => this.#db.executeSql(gate),
+        result => result.rows.length === 1,
+        async () => skipLocked && Number((await this.#db.executeSql(
+          plans.versionClaimElapsed(this.#config.schema, 'flow_on')
+        )).rows[0]?.elapsed) >= this.#config.flowIntervalSeconds
+      )
 
       // The row is stamped; the next attempt is measured from here rather than from the tick that
       // started this one. See ClaimTimer.
