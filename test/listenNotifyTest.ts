@@ -617,6 +617,80 @@ helper.describeListenNotify('listen/notify deferred wake-up', function () {
     expect(processed).toEqual([1, 2])
   })
 
+  it('wakes a notify worker for multiple deferred jobs that came due while its handler ran', async function () {
+    const clock = new TestClock(Date.parse('2026-01-01T12:00:00Z'))
+    ctx.boss = await helper.start({ ...ctx.bossConfig, useListenNotify: true, noDefault: true, clock })
+    const queue = ctx.schema
+    await ctx.boss.createQueue(queue, { notify: true })
+
+    await ctx.boss.send(queue, { n: 1 })
+    await ctx.boss.send(queue, { n: 2 }, { startAfter: 1 })
+    await ctx.boss.send(queue, { n: 3 }, { startAfter: 2 })
+    // Lets all notifications pass before the worker exists.
+    await delay(250)
+
+    const { promise: released, resolve: release } = Promise.withResolvers<void>()
+    const processed: number[] = []
+    await ctx.boss.work<{ n: number }>(queue, { pollingIntervalSeconds: 30, notifyPollingIntervalSeconds: 30 }, async ([job]) => {
+      processed.push(job.data.n)
+      if (job.data.n === 1) await released
+    })
+
+    await vi.waitFor(() => expect(processed).toEqual([1]))
+    await clock.tick(3000)
+    release()
+
+    await vi.waitFor(() => expect(processed).toEqual([1, 2, 3]), { timeout: 5000 })
+  })
+
+  it('wakes a notify worker for a deferred job after a handler deletes its own job', async function () {
+    const clock = new TestClock(Date.parse('2026-01-01T12:00:00Z'))
+    ctx.boss = await helper.start({ ...ctx.bossConfig, useListenNotify: true, noDefault: true, clock })
+    const queue = ctx.schema
+    await ctx.boss.createQueue(queue, { notify: true })
+
+    await ctx.boss.send(queue, { n: 1 })
+    await ctx.boss.send(queue, { n: 2 }, { startAfter: 2 })
+    await delay(250)
+
+    const { promise: released, resolve: release } = Promise.withResolvers<void>()
+    const processed: number[] = []
+    await ctx.boss.work<{ n: number }>(queue, { pollingIntervalSeconds: 30, notifyPollingIntervalSeconds: 30 }, async ([job]) => {
+      processed.push(job.data.n)
+      if (job.data.n === 1) {
+        await released
+        await ctx.boss!.deleteJob(queue, job.id)
+      }
+    })
+
+    await vi.waitFor(() => expect(processed).toEqual([1]))
+    await clock.tick(3000)
+    release()
+
+    await vi.waitFor(() => expect(processed).toEqual([1, 2]), { timeout: 5000 })
+  })
+
+  it('runs a lower-priority ready job promptly after a higher-priority job retries with no delay', async function () {
+    ctx.boss = await helper.start({ ...ctx.bossConfig, useListenNotify: true, noDefault: true })
+    const queue = ctx.schema
+    await ctx.boss.createQueue(queue, { notify: true })
+
+    const hits: string[] = []
+    await ctx.boss.work<{ id: string }>(queue, { batchSize: 1, notifyPollingIntervalSeconds: 30 }, async ([job]) => {
+      hits.push(`${job.data.id}:${job.retryCount ?? 0}`)
+      if (job.data.id === 'A' && job.retryCount === 0) {
+        await delay(50)
+        throw new Error('retry now')
+      }
+    })
+
+    await delay(250)
+    await ctx.boss.send(queue, { id: 'A' }, { retryLimit: 2, retryDelay: 0, priority: 10 })
+    await ctx.boss.send(queue, { id: 'B' }, { retryLimit: 2, retryDelay: 0, priority: 5 })
+
+    await vi.waitFor(() => expect(hits).toEqual(['A:0', 'A:1', 'B:0']), { timeout: 5000 })
+  })
+
   it('discovers deferred jobs created before the worker started', async function () {
     const clock = new TestClock(Date.parse('2026-01-01T12:00:00Z'))
     ctx.boss = await helper.start({ ...ctx.bossConfig, useListenNotify: true, noDefault: true, clock })
