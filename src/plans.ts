@@ -4032,8 +4032,9 @@ function keyStrictFifoFailable (schema: string, table: string): string {
         ))`
 }
 
-export function failJobsById (schema: string, table: string, attempts?: Attempts) {
-  const where = `name = $1 AND id = ANY($2::uuid[]) AND state < '${JOB_STATES.completed}' AND ${keyStrictFifoFailable(schema, table)} ${attempts ? attemptFence(4, attempts) : ''}`
+// `fifo` is whether the queue is key_strict_fifo. Other queues don't plan the guard on every call.
+export function failJobsById (schema: string, table: string, attempts?: Attempts, fifo?: boolean) {
+  const where = `name = $1 AND id = ANY($2::uuid[]) AND state < '${JOB_STATES.completed}' ${fifo ? `AND ${keyStrictFifoFailable(schema, table)}` : ''} ${attempts ? attemptFence(4, attempts) : ''}`
   const output = '$3::jsonb'
 
   return failJobs(schema, table, where, output)
@@ -4418,10 +4419,10 @@ const REBOUND_TIMESTAMPS_AS_TEXT = `started_on::text as started_on_text,
       start_after::text as start_after_text,
       source_created_on::text as source_created_on_text`
 
-export function selectJobsToFailById (schema: string, table: string, attempts?: Attempts): SqlQuery {
+export function selectJobsToFailById (schema: string, table: string, attempts?: Attempts, fifo?: boolean): SqlQuery {
   return {
     text: `SELECT *, ${REBOUND_TIMESTAMPS_AS_TEXT}
-      FROM ${schema}.${table} WHERE name = $1 AND id = ANY($2::uuid[]) AND state < '${JOB_STATES.completed}' AND ${keyStrictFifoFailable(schema, table)} ${attempts ? attemptFence(3, attempts) : ''}`,
+      FROM ${schema}.${table} WHERE name = $1 AND id = ANY($2::uuid[]) AND state < '${JOB_STATES.completed}' ${fifo ? `AND ${keyStrictFifoFailable(schema, table)}` : ''} ${attempts ? attemptFence(3, attempts) : ''}`,
     values: []
   }
 }

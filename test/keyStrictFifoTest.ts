@@ -480,6 +480,45 @@ describe('key_strict_fifo', function () {
       expect(job2?.state).toBe('created')
     })
 
+    for (const holder of ['retry', 'failed'] as const) {
+      it(`fail() leaves a queued job queued while a ${holder} job holds its key using partition=${partition}`, async function () {
+        ctx.boss = await helper.start({ ...ctx.bossConfig, noDefault: true })
+
+        await ctx.boss.createQueue(ctx.schema, { policy: 'key_strict_fifo', partition })
+
+        const retryLimit = holder === 'retry' ? 1 : 0
+        const jobId1 = await ctx.boss.send(ctx.schema, null, { singletonKey: 'order-123', retryLimit, retryDelay: 60 })
+        const jobId2 = await ctx.boss.send(ctx.schema, null, { singletonKey: 'order-123', retryLimit: 0 })
+        assertTruthy(jobId1)
+        assertTruthy(jobId2)
+
+        await ctx.boss.fetch(ctx.schema)
+        await ctx.boss.fail(ctx.schema, jobId1)
+        expect((await ctx.boss.getJobById(ctx.schema, jobId1))?.state).toBe(holder)
+
+        const result = await ctx.boss.fail(ctx.schema, jobId2)
+        expect(result.affected).toBe(0)
+        expect((await ctx.boss.getJobById(ctx.schema, jobId2))?.state).toBe('created')
+      })
+    }
+
+    it(`fail() of an active job and a queued job behind it fails only the active job using partition=${partition}`, async function () {
+      ctx.boss = await helper.start({ ...ctx.bossConfig, noDefault: true })
+
+      await ctx.boss.createQueue(ctx.schema, { policy: 'key_strict_fifo', partition })
+
+      const jobId1 = await ctx.boss.send(ctx.schema, null, { singletonKey: 'order-123', retryLimit: 0 })
+      const jobId2 = await ctx.boss.send(ctx.schema, null, { singletonKey: 'order-123', retryLimit: 0 })
+      assertTruthy(jobId1)
+      assertTruthy(jobId2)
+      await ctx.boss.fetch(ctx.schema)
+
+      const result = await ctx.boss.fail(ctx.schema, [jobId1, jobId2])
+      expect(result.affected).toBe(1)
+      expect((await ctx.boss.getJobById(ctx.schema, jobId1))?.state).toBe('failed')
+      expect((await ctx.boss.getJobById(ctx.schema, jobId2))?.state).toBe('created')
+    })
+
     it(`getBlockedKeys returns blocked singletonKeys using partition=${partition}`, async function () {
       ctx.boss = await helper.start({ ...ctx.bossConfig, noDefault: true })
 
@@ -558,6 +597,32 @@ describe('key_strict_fifo', function () {
       const jobs = await ctx.boss.fetch(ctx.schema, { batchSize: 2 })
       expect(jobs).toHaveLength(2)
     })
+  })
+
+  it('fail() on a distributed database does not count a job whose key was taken after it was read', async function () {
+    ctx.boss = await helper.start({ ...ctx.bossConfig, noDefault: true, __test__distributed: true })
+
+    await ctx.boss.createQueue(ctx.schema, { policy: 'key_strict_fifo' })
+
+    const jobId1 = await ctx.boss.send(ctx.schema, null, { singletonKey: 'order-123' })
+    const jobId2 = await ctx.boss.send(ctx.schema, null, { singletonKey: 'order-123', retryLimit: 0 })
+    assertTruthy(jobId1)
+    assertTruthy(jobId2)
+
+    // The first job is claimed between the select and the delete.
+    const pool = ctx.boss.getDb()
+    const db = {
+      executeSql: async (text: string, values?: unknown[]) => {
+        if (/^\s*DELETE/.test(text)) {
+          const [job] = await ctx.boss!.fetch(ctx.schema)
+          expect(job.id).toBe(jobId1)
+        }
+        return pool.executeSql(text, values)
+      }
+    }
+
+    const result = await ctx.boss.fail(ctx.schema, jobId2, null, { db })
+    expect(result.affected).toBe(0)
   })
 
   it('key_strict_fifo policy rejects direct SQL insert with NULL singleton_key', async function () {

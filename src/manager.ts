@@ -3047,7 +3047,8 @@ class Manager extends EventEmitter implements types.EventsMixin {
     const attempts = this.#handlerAttempts(name, options, ids, fetched)
 
     return this.#telemetry.settle('fail', name, ids, async () => {
-      const { table } = await this.getQueueCache(name)
+      const { table, policy } = await this.getQueueCache(name)
+      const fifo = policy === plans.QUEUE_POLICIES.key_strict_fifo
       const outputData = this.mapCompletionDataArg(data)
 
       let response: types.CommandResponse
@@ -3056,9 +3057,9 @@ class Manager extends EventEmitter implements types.EventsMixin {
       // The delete and re-insert run in a single transaction (see ensureTransaction) so the
       // job cannot be lost between the two statements.
       if (this.config.noMultiMutationCte) {
-        response = await this.failDistributed(name, ids, outputData, table, db, attempts)
+        response = await this.failDistributed(name, ids, outputData, table, db, attempts, fifo)
       } else {
-        const sql = plans.failJobsById(this.config.schema, table, attempts)
+        const sql = plans.failJobsById(this.config.schema, table, attempts, fifo)
         const result = await db.executeSql(sql, attempts ? [name, ids, outputData, plans.attemptPairs(ids, attempts)] : [name, ids, outputData])
         response = this.mapCommandResponse(ids, result)
       }
@@ -3069,12 +3070,12 @@ class Manager extends EventEmitter implements types.EventsMixin {
     })
   }
 
-  private async failDistributed (name: string, ids: string[], outputData: any, table: string, db: types.IDatabase, attempts?: plans.Attempts): Promise<types.CommandResponse> {
+  private async failDistributed (name: string, ids: string[], outputData: any, table: string, db: types.IDatabase, attempts?: plans.Attempts, fifo?: boolean): Promise<types.CommandResponse> {
     // CockroachDB doesn't support multi-mutation CTEs, but does support transactions, so the
     // delete + re-insert is split into separate statements run atomically.
     return this.ensureTransaction(db, async (tx) => {
       // Step 1: Select jobs to fail
-      const selectQuery = plans.selectJobsToFailById(this.config.schema, table, attempts)
+      const selectQuery = plans.selectJobsToFailById(this.config.schema, table, attempts, fifo)
       const { rows: jobs } = await tx.executeSql(selectQuery.text, attempts ? [name, ids, plans.attemptPairs(ids, attempts)] : [name, ids])
 
       if (jobs.length === 0) {
