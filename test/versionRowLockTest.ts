@@ -2,6 +2,8 @@ import pg from 'pg'
 import { describe, expect, it } from 'vitest'
 import { ctx } from './hooks.ts'
 import * as helper from './testHelper.ts'
+import * as Attorney from '../src/attorney.ts'
+import { versionClaimSkipLocked } from '../src/claimTimer.ts'
 import { systemClock } from '../src/clock.ts'
 import { findVersionRowSessions } from '../src/plans.ts'
 import { delay } from '../src/tools.ts'
@@ -125,9 +127,9 @@ describe('version row lock', function () {
   }
 })
 
-// The distributed path waits for the row, and PGlite and CockroachDB don't skip it.
+// Only where the claims skip a locked row. Citus and the distributed path wait for it.
 helper.describeMultiConnectionOnly('version row lock on PostgreSQL', function () {
-  it.skipIf(helper.isDistributed)('emits an error that names the session, and recovers when it ends', async function () {
+  it.skipIf(!versionClaimSkipLocked(Attorney.getConfig(helper.getConfig())))('emits an error that names the session, and recovers when it ends', async function () {
     let offset = 0
     const clock = { ...systemClock, now: () => Date.now() + offset }
 

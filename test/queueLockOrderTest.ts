@@ -179,8 +179,8 @@ helper.describeMultiConnectionOnly('version row claim', function () {
     }
   })
 
-  // The distributed path waits for the row instead.
-  it.skipIf(helper.isDistributed)('an instance that starts while the row is held runs its passes soon after it is released', async function () {
+  // Citus and the distributed path wait for the row instead.
+  it.skipIf(!versionClaimSkipLocked(Attorney.getConfig(helper.getConfig())))('an instance that starts while the row is held runs its passes soon after it is released', async function () {
     // Creates the schema, then leaves the row the way a new deployment has it.
     const first = await helper.start({ ...ctx.bossConfig, supervise: false, schedule: false, noDefault: true })
     await first.stop({ graceful: false })
