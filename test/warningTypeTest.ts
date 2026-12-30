@@ -9,15 +9,15 @@ describe('warning event types', () => {
   })
 
   it('narrows data by an exported constant', () => {
-    const pausedQueue = (warning: Warning) => warning.type === warningTypes.queue_paused ? warning.data.name : null
-    const data = { name: 'email', pausedOn: new Date(0), queuedCount: 1 }
+    const pausedQueue = (warning: Warning) => warning.type === warningTypes.queue_paused ? warning.data.queue : null
+    const data = { queue: 'email', name: 'email', pausedOn: new Date(0), queuedCount: 1 }
 
     expect(pausedQueue({ type: 'queue_paused', message: '', data })).toBe('email')
   })
 
   it('narrows data by type', () => {
     expectTypeOf<Extract<Warning, { type: 'queue_paused' }>['data']>()
-      .toEqualTypeOf<{ name: string, pausedOn: Date, queuedCount: number }>()
+      .toEqualTypeOf<{ queue: string, name: string, pausedOn: Date, queuedCount: number }>()
     expectTypeOf<Extract<Warning, { type: 'index_bloat' }>['data']>().toEqualTypeOf<IndexBloat>()
   })
 })

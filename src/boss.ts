@@ -500,9 +500,10 @@ class Boss extends EventEmitter implements types.EventsMixin {
             `${WARNINGS.LARGE_QUEUE.message}: queue "${row.name}" has ${Number(row.queuedCount)} jobs in the ` +
             `created or retry state, over its warning threshold of ${threshold}. Your queue should be reviewed`,
             {
+              queue: row.name,
               name: row.name,
               queuedCount: Number(row.queuedCount),
-              warningQueueSize: Number(row.warningQueueSize),
+              warningQueueSize: threshold,
               pinSeconds: Number(row.pinSeconds)
             }
           )
@@ -558,7 +559,7 @@ class Boss extends EventEmitter implements types.EventsMixin {
         WARNING_TYPES.queue_paused,
         `${WARNINGS.PAUSED_QUEUE.message}: queue "${row.name}" has been paused since ${pausedOn.toISOString()} and has ` +
         `${queuedCount} jobs in the created or retry state. Fetches return none of them until resumeQueue() is called`,
-        { name: row.name, pausedOn, queuedCount }
+        { queue: row.name, name: row.name, pausedOn, queuedCount }
       )
     }
   }

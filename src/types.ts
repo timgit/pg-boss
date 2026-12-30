@@ -1751,9 +1751,36 @@ export type UpdateQueueOptions = Omit<Queue, 'name' | 'partition' | 'policy' | '
  * @see https://pgboss.io/api/events#warning-types
  */
 export interface WarningDataMap {
-  slow_query: { elapsed: number, sql: string, values: unknown[] }
-  queue_backlog: { name: string, queuedCount: number, warningQueueSize: number, pinSeconds: number }
-  queue_paused: { name: string, pausedOn: Date, queuedCount: number }
+  slow_query: {
+    /**
+     * How long the query ran, in seconds.
+     */
+    elapsed: number
+    sql: string
+    values: unknown[]
+  }
+  queue_backlog: {
+    queue: string
+    /**
+     * @deprecated Use `queue`.
+     */
+    name: string
+    queuedCount: number
+    /**
+     * The limit the queue exceeded, set on the queue or on the instance.
+     */
+    warningQueueSize: number
+    pinSeconds: number
+  }
+  queue_paused: {
+    queue: string
+    /**
+     * @deprecated Use `queue`.
+     */
+    name: string
+    pausedOn: Date
+    queuedCount: number
+  }
   clock_skew: { seconds: number, direction: 'slower' | 'faster' }
   listen_notify_unavailable: {
     /**
@@ -1773,7 +1800,7 @@ export interface WarningDataMap {
   invalid_schedule: { queue: string, key: string, cron: string, timezone: string }
   index_bloat: IndexBloat
   xmin_horizon: XminHorizonWarningData | XminHorizonUnreadableWarningData
-  autovacuum_disabled: VacuumWarningTable
+  autovacuum_disabled: VacuumWarningData
   monitor_backoff: { elapsedSeconds: number, naptimeSeconds: number, backoffSeconds: number, backoffUntil: Date }
   transactional_pool_headroom: {
     /**
@@ -1819,7 +1846,7 @@ export interface WarningDataMap {
 }
 
 /** The table with the most dead rows, in the `autovacuum_disabled` and `xmin_horizon` data. */
-export interface VacuumWarningTable {
+export interface VacuumWarningData {
   table: string
   tables: string[]
   liveTuples: number
@@ -1832,7 +1859,7 @@ export interface VacuumWarningTable {
 }
 
 /** The `xmin_horizon` data when pg-boss found what holds the transaction horizon back. */
-export interface XminHorizonWarningData extends VacuumWarningTable {
+export interface XminHorizonWarningData extends VacuumWarningData {
   source: XminHorizonSource
   holder: string
   holderClass: string

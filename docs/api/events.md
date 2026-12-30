@@ -22,16 +22,16 @@ pg-boss can emit `warning` events at startup, from workers, and during monitorin
 * `message`: a description of the issue
 * `data`: the details, which depend on `type`
 
-Some warnings also repeat the type in `data.type`. That field is deprecated. Use the top-level `type` instead.
+Some warnings also repeat the type in `data.type`. That field is deprecated. Use the top-level `type` instead. `queue_backlog` and `queue_paused` also repeat the queue in `data.name`, which is deprecated. Use `data.queue`.
 
 ```js
 boss.on('warning', warning => {
   switch (warning.type) {
     case 'queue_paused':
-      alertPaused(warning.data.name, warning.data.pausedOn);
+      alertPaused(warning.data.queue, warning.data.pausedOn);
       break;
     case 'queue_backlog':
-      alertBacklog(warning.data.name, warning.data.queuedCount);
+      alertBacklog(warning.data.queue, warning.data.queuedCount);
       break;
     default:
       console.log('pg-boss warning:', warning.type, warning.message, warning.data);
@@ -46,7 +46,7 @@ import { warningTypes } from 'pg-boss';
 
 boss.on('warning', warning => {
   if (warning.type === warningTypes.queue_paused) {
-    alertPaused(warning.data.name, warning.data.pausedOn);
+    alertPaused(warning.data.queue, warning.data.pausedOn);
   }
 });
 ```
@@ -104,8 +104,8 @@ pg-boss writes these warnings to the `warning` table when [`persistWarnings`](#w
 | Type | Description | Data Properties |
 |------|-------------|-----------------|
 | `slow_query` | A maintenance query exceeded the slow query threshold | `elapsed` (seconds), `sql`, `values` |
-| `queue_backlog` | A queue has exceeded its warning threshold | `name`, `queuedCount`, `warningQueueSize`, `pinSeconds` |
-| `queue_paused` | A [paused](./queues.md#pausequeue-name) queue holds jobs in the created or retry state. Emitted on the first monitor pass after the pause that finds jobs waiting. While the queue stays paused, each instance that runs its monitor pass emits it at most once an hour. A restart or a new pause emits it again at once. Only instances with [`supervise`](./constructor.md#supervise) on run the check | `name`, `pausedOn`, `queuedCount` |
+| `queue_backlog` | A queue has exceeded its warning threshold | `queue`, `queuedCount`, `warningQueueSize` (the limit it exceeded), `pinSeconds` |
+| `queue_paused` | A [paused](./queues.md#pausequeue-name) queue holds jobs in the created or retry state. Emitted on the first monitor pass after the pause that finds jobs waiting. While the queue stays paused, each instance that runs its monitor pass emits it at most once an hour. A restart or a new pause emits it again at once. Only instances with [`supervise`](./constructor.md#supervise) on run the check | `queue`, `pausedOn`, `queuedCount` |
 | `clock_skew` | The database clock is out of sync with the application server | `seconds`, `direction` |
 | `listen_notify_unavailable` | `useListenNotify` is enabled and establishing the `LISTEN/NOTIFY` listener failed, for example through PgBouncer transaction pooling, a database still waking up, or a dropped connection. pg-boss polls while it retries the listener with backoff (1 second doubling to 30), and emits [`listening`](#listening) once it is established. Emitted once per `start()`, on the first failure | `type`, `instance`, `error` |
 | `index_bloat` | A job index holds far more pages than its live entries need, and pg-boss didn't rebuild it. Either rebuilds are disabled, the connected role doesn't own the index, the index exceeds `maxIndexBytes`, or `REINDEX CONCURRENTLY` failed. The message names the cause. Emitted once per index, and again if the condition clears and comes back | `name`, `table`, `pages`, `entries`, `bytes`, `owned` |
