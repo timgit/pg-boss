@@ -2234,8 +2234,9 @@ class Manager extends EventEmitter implements types.EventsMixin {
     }
 
     const insert = (minDelay?: number) => {
-      const sql = plans.insertJobs(this.config.schema, { table, name, returnId: true, notify: this.#notifyEnabled(notify), minDelay })
-      return db.executeSql(sql, [JSON.stringify([job])]).catch(err => this.#rethrowInsertError(err, [name], !wrapper))
+      const sql = plans.insertJobs(this.config.schema, { table, name, returnId: true, notify: this.#notifyEnabled(notify), minDelay: minDelay !== undefined })
+      const values = [JSON.stringify([job]), ...(minDelay === undefined ? [] : [minDelay])]
+      return db.executeSql(sql, values).catch(err => this.#rethrowInsertError(err, [name], !wrapper))
     }
 
     const { rows: try1 } = await insert()

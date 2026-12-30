@@ -3748,14 +3748,14 @@ function jobPosition (orderBy = '') {
   return `row_number() OVER (${orderBy}) as position`
 }
 
-function jobStartAfter (schema: string, minDelay = 0) {
+function jobStartAfter (schema: string, minDelay = false) {
   const startAfter = `CASE
           WHEN ${isDateTimeString('"startAfter"')} THEN CAST("startAfter" as timestamp with time zone)
           ELSE ${schema}.job_now() + CAST(COALESCE("startAfter",'0') as interval)
           END`
 
   return minDelay
-    ? `GREATEST(${startAfter}, ${schema}.job_now() + ${minDelay} * interval '1s') as start_after`
+    ? `GREATEST(${startAfter}, ${schema}.job_now() + $2::int * interval '1s') as start_after`
     : `${startAfter} as start_after`
 }
 
@@ -3797,9 +3797,10 @@ interface InsertJobsOptions {
   // Marks the jobs as inserted by upsert() by singletonKey, for job_i13. Set by the statement, never
   // read from the recordset, so insert() cannot mark a job.
   upsertByKey?: boolean
-  // Seconds from now before which no job starts, whatever its startAfter. A debounced job sent to the
-  // next slot waits for that slot.
-  minDelay?: number
+  // Whether $2 is the seconds from now before which no job starts, whatever its startAfter. A debounced
+  // job sent to the next slot waits for that slot. Bound rather than written into the statement, because
+  // it changes every second and a driver can keep a prepared statement for each text (Bun does).
+  minDelay?: boolean
 }
 
 // Rows go in sorted by singletonKey. An insert that meets another transaction's uncommitted row on a

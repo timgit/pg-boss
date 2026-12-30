@@ -104,6 +104,29 @@ describe('throttle', function () {
     expect(next.startAfter).toEqual(new Date('2026-01-01T12:05:01Z'))
   })
 
+  it('should send debounced jobs with the same statement text whatever the delay', async function () {
+    const clock = new TestClock('2026-01-01T12:02:30Z')
+    ctx.boss = await helper.start({ ...ctx.bossConfig, clock })
+
+    const statements: string[] = []
+    const db = {
+      executeSql: (text: string, values?: unknown[]) => {
+        statements.push(text)
+        return ctx.boss!.getDb().executeSql(text, values)
+      }
+    }
+
+    await ctx.boss.send(ctx.schema, null, { singletonSeconds: 300 })
+    await ctx.boss.sendDebounced(ctx.schema, null, { db }, 300)
+    await clock.tick(20_000)
+    await ctx.boss.sendDebounced(ctx.schema, null, { db }, 300)
+
+    // Each send tries its own slot, then the next one.
+    expect(statements).toHaveLength(4)
+    expect(statements[3]).toBe(statements[1])
+    expect(statements[1]).not.toBe(statements[0])
+  })
+
   it('should reject 2nd request in the same time slot', async function () {
     ctx.boss = await helper.start(ctx.bossConfig)
 

@@ -172,6 +172,8 @@ For example, if you set `singletonSeconds` to 60 and send 2 jobs within the same
 
 When a job is throttled and `singletonNextSlot` is true, pg-boss schedules the job to run after the current time slot. For example, `sendDebounced()` sets this option to true. A job whose `startAfter` is later than that waits for its `startAfter`.
 
+The time slot depends on when you send the job, and `startAfter` doesn't change it. Jobs sent in different time slots with the same `startAfter` can start together.
+
 As with queue policies, the throttle allows one job per `singletonKey` within the time slot.
 
 ```js
