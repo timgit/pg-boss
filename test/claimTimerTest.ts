@@ -216,9 +216,9 @@ describe('claim timer', function () {
      * its pass arms next. Nothing else about the instance is real: a pass that did not take the
      * claim returns at it, and one that did finds no schedules.
      */
-    function claimAnswering (seconds: number, elapsed: unknown, claimed: unknown = false) {
+    function claimAnswering (seconds: number, elapsed: unknown, claimed: unknown = false, due: unknown = false) {
       const clock = new RecordingClock(0)
-      const db = { executeSql: async () => ({ rows: [{ claimed, elapsed, priorCronOn: null }] }) }
+      const db = { executeSql: async () => ({ rows: [{ claimed, due, elapsed, priorCronOn: null }] }) }
       const config = { schema: 'test', clock, cronMonitorIntervalSeconds: seconds }
       const tk = new Timekeeper(db as any, {} as any, config as any) as any
 
@@ -230,8 +230,8 @@ describe('claim timer', function () {
     }
 
     /** What the pass armed, which is every attempt after the one start() put on the clock. */
-    const armedAfter = async (seconds: number, elapsed: unknown, claimed: unknown = false) => {
-      const { tk, clock } = claimAnswering(seconds, elapsed, claimed)
+    const armedAfter = async (seconds: number, elapsed: unknown, claimed: unknown = false, due: unknown = false) => {
+      const { tk, clock } = claimAnswering(seconds, elapsed, claimed, due)
 
       tk.getSchedules = async () => []
 
@@ -262,6 +262,13 @@ describe('claim timer', function () {
       // answer only has to be sane: one interval, which is what the timer would have taken anyway.
       expect(await armedAfter(30, null), 'no timestamp on the row').toBe(31_000)
       expect(await armedAfter(30, undefined), 'no column at all').toBe(31_000)
+    })
+
+    it('comes back after a beat when the claim was due and found the row locked', async function () {
+      expect(await armedAfter(30, 45, false, true), 'an interval of 30 seconds').toBe(1_000)
+      expect(await armedAfter(2, 3, false, true), 'an interval whose quarter is under a second').toBe(500)
+      expect(await armedAfter(30, null, 'f', 't'), 'a row no pass has stamped').toBe(1_000)
+      expect(await armedAfter(30, 45, true, true), 'a claim it won').toBe(30_000)
     })
 
     it('reads a taken claim in every shape a driver hands one back', async function () {

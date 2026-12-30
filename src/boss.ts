@@ -1,9 +1,9 @@
 import assert from 'node:assert'
 import EventEmitter from 'node:events'
-import { ClaimTimer } from './claimTimer.ts'
+import { claimTaken, ClaimTimer, versionClaimSkipLocked } from './claimTimer.ts'
 import type Manager from './manager.ts'
 import * as plans from './plans.ts'
-import { claimInterval, delay, unwrapSQLResult } from './tools.ts'
+import { delay, unwrapSQLResult } from './tools.ts'
 import * as types from './types.ts'
 import { emitAndPersistWarning, WARNING_TYPES, type WarningContext } from './warning.ts'
 
@@ -1088,16 +1088,10 @@ class Boss extends EventEmitter implements types.EventsMixin {
     // locally instead, on the same interval.
     if (!force) {
       if (rebuilding) {
-        const skipLocked = plans.claimSkipLocked(this.#config.backend, this.#config.noSkipLocked)
-        const claim = plans.trySetReindexTime(this.#config.schema, this.#config.reindexIntervalSeconds, skipLocked)
-        const { rows } = await claimInterval(
-          () => this.#executeQuery(claim),
-          result => result.rows.length === 1,
-          async () => skipLocked && Number((await this.#executeQuery(
-            plans.versionClaimElapsed(this.#config.schema, 'reindex_on')
-          )).rows[0]?.elapsed) >= this.#config.reindexIntervalSeconds
-        )
-        if (!rows.length) return
+        const claim = plans.trySetReindexTime(this.#config.schema, this.#config.reindexIntervalSeconds, versionClaimSkipLocked(this.#config))
+        const { rows } = await this.#executeQuery(claim)
+        // A claim that found the row locked is still due on the next supervise pass.
+        if (!claimTaken(rows[0]?.claimed)) return
       } else {
         if (this.#config.clock.now() < this.#detectOnly) return
         this.#detectOnly = this.#config.clock.now() + this.#config.reindexIntervalSeconds * 1000

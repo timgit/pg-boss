@@ -690,7 +690,7 @@ helper.describeListenNotify('listen/notify deferred wake-up', function () {
     })
     await delay(500)
 
-    const fetches = executeSql.mock.calls.filter(([text]) => /SKIP LOCKED/.test(text) && /started_on/.test(text)).length
+    const fetches = executeSql.mock.calls.filter(([text]) => /SET\s+state = 'active'/.test(text)).length
     executeSql.mockRestore()
 
     expect(processed).toEqual([1])

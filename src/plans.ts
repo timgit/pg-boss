@@ -1710,32 +1710,12 @@ export function releaseQueueDeletionTime (schema: string, queues: string[], clai
 // it, while a WITH sub-statement reads the snapshot the whole statement was planned against, so it
 // sees the value the UPDATE is replacing.
 //
-// This answers on both outcomes rather than on a claim alone, which is why `claimed` is a column
-// and not the row count: an instance that was refused needs to know when the row it lost to comes
-// due, so its next attempt can be measured from the claim that beat it rather than from its own
-// failure. See Timekeeper.onCron(). Reading `claim` through EXISTS does not make the UPDATE
-// conditional - a data-modifying CTE always runs, exactly once, whether or not the outer query
-// reads it.
+// An instance that was refused reads `elapsed` to find out when the row it lost to comes due. Its
+// next attempt is then measured from the claim that beat it and not from its own failure. See
+// Timekeeper.onCron().
 export function trySetCronTime (schema: string, seconds: number, skipLocked?: boolean) {
-  return `
-    WITH prior AS (
-      SELECT cron_on, EXTRACT( EPOCH FROM (${schema}.job_now() - cron_on) ) as elapsed FROM ${schema}.version
-    ), claim AS (
-      ${trySetTimestamp(schema, 'cron_on', seconds, skipLocked)}
-    )
-    SELECT prior.cron_on as "priorCronOn", prior.elapsed as "elapsed", EXISTS (SELECT 1 FROM claim) as "claimed",
-      (SELECT claimed_on FROM claim) as "claimedOn"
-    FROM prior
-  `
-}
-
-// How old a version row claim timestamp is. A claim that skipped a locked row reads this to
-// tell a claim that was due from one that was refused on time. See claimInterval in tools.ts.
-export function versionClaimElapsed (schema: string, column: string) {
-  return `
-    SELECT EXTRACT( EPOCH FROM (${schema}.job_now() - COALESCE(${column}, ${schema}.job_now() - interval '1 week') ) ) as elapsed
-    FROM ${schema}.version
-  `
+  return trySetTimestamp(schema, 'cron_on', seconds, skipLocked, `,
+      prior.cron_on as "priorCronOn", prior.elapsed as "elapsed", (SELECT claimed_on FROM claim) as "claimedOn"`)
 }
 
 export function trySetBamTime (schema: string, seconds: number, skipLocked?: boolean) {
@@ -1764,32 +1744,42 @@ export function trySetReindexTime (schema: string, seconds: number, skipLocked?:
 // It is not what keeps a real deployment's passes on schedule. That is the timer: see ClaimTimer,
 // which anchors the next attempt to the moment this statement stamps the row rather than to a grid
 // fixed before it ran.
-function trySetTimestamp (schema: string, column: string, seconds: number, skipLocked?: boolean) {
+//
+// Answers with one row on every outcome. `claimed` is whether this instance has the pass. `due` is
+// whether the interval was up when the statement began. A claim that is due and not claimed found the
+// row locked. All four claims share the row, and the lock can belong to any of them, so the caller
+// tries again soon (see ClaimTimer.retry). Reading `claim` through EXISTS doesn't make the UPDATE
+// conditional. A data-modifying CTE always runs once.
+//
+// With `skipLocked` the claim passes over a locked row. Waiting would hold a pool connection until the
+// other session commits, and could end in a statement timeout.
+function trySetTimestamp (schema: string, column: string, seconds: number, skipLocked?: boolean, columns = '') {
   const due = `EXTRACT( EPOCH FROM (${schema}.job_now() - COALESCE(${column}, ${schema}.job_now() - interval '1 week') ) ) >= ${seconds}`
 
-  if (!skipLocked) {
-    return `
-    UPDATE ${schema}.version
-    SET ${column} = ${schema}.job_now()
-    WHERE ${due}
-    RETURNING ${column} as claimed_on
-  `
-  }
-
-  // The row is taken with SKIP LOCKED first. A locked row belongs to a claim another session
-  // holds open. This claim answers with no row and the next interval tries again. Waiting would
-  // hold a pool connection for the length of that session's commit. It can end in a statement
-  // timeout for a pass another instance already owns.
-  return `
-    WITH due AS (
-      SELECT 1 FROM ${schema}.version
+  const claim = skipLocked
+    ? `WITH free AS (
+        SELECT 1 FROM ${schema}.version
+        WHERE ${due}
+        FOR NO KEY UPDATE SKIP LOCKED
+      )
+      UPDATE ${schema}.version
+      SET ${column} = ${schema}.job_now()
+      FROM free
+      RETURNING ${column} as claimed_on`
+    : `UPDATE ${schema}.version
+      SET ${column} = ${schema}.job_now()
       WHERE ${due}
-      FOR NO KEY UPDATE SKIP LOCKED
+      RETURNING ${column} as claimed_on`
+
+  return `
+    WITH prior AS (
+      SELECT ${column}, EXTRACT( EPOCH FROM (${schema}.job_now() - ${column}) ) as elapsed, ${due} as due
+      FROM ${schema}.version
+    ), claim AS (
+      ${claim}
     )
-    UPDATE ${schema}.version
-    SET ${column} = ${schema}.job_now()
-    FROM due
-    RETURNING ${column} as claimed_on
+    SELECT EXISTS (SELECT 1 FROM claim) as "claimed", prior.due as "due"${columns}
+    FROM prior
   `
 }
 

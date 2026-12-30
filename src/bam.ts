@@ -1,11 +1,11 @@
 import assert from 'node:assert'
 import { createHash } from 'node:crypto'
 import EventEmitter from 'node:events'
-import { ClaimTimer } from './claimTimer.ts'
+import { claimTaken, ClaimTimer, versionClaimSkipLocked } from './claimTimer.ts'
 import Db from './db.ts'
 import * as migrationStore from './migrationStore.ts'
 import * as plans from './plans.ts'
-import { claimInterval, delay, unwrapSQLResult } from './tools.ts'
+import { delay, unwrapSQLResult } from './tools.ts'
 import * as types from './types.ts'
 
 const events = {
@@ -217,21 +217,20 @@ class Bam extends EventEmitter implements types.EventsMixin {
         await delay(this.#config.__test__delay_bam_ms)
       }
 
-      const skipLocked = plans.claimSkipLocked(this.#config.backend, this.#config.noSkipLocked)
+      const skipLocked = versionClaimSkipLocked(this.#config)
       const sql = plans.trySetBamTime(this.#config.schema, this.#config.bamIntervalSeconds, skipLocked)
-      const { rows } = await claimInterval(
-        () => this.#db.executeSql(sql),
-        result => result.rows.length === 1,
-        async () => skipLocked && Number((await this.#db.executeSql(
-          plans.versionClaimElapsed(this.#config.schema, 'bam_on')
-        )).rows[0]?.elapsed) >= this.#config.bamIntervalSeconds
-      )
+      const { rows } = await this.#db.executeSql(sql)
+      const claimed = claimTaken(rows[0]?.claimed)
 
-      // The row is stamped; the next attempt is measured from here rather than from the tick that
-      // started this one. See ClaimTimer.
-      this.#pollTimer?.anchor()
+      // The next attempt is measured from here and not from the tick that started this one. A claim
+      // that was due and found the row locked comes back sooner. See ClaimTimer.
+      if (!claimed && claimTaken(rows[0]?.due)) {
+        this.#pollTimer?.retry()
+      } else {
+        this.#pollTimer?.anchor()
+      }
 
-      if (rows.length === 1) {
+      if (claimed) {
         await this.#processCommands()
       }
     } catch (err) {

@@ -1,4 +1,41 @@
+import { isAttachable } from './clock.ts'
+import * as plans from './plans.ts'
 import type { Clock, ClockTimer } from './types.ts'
+
+/**
+ * Whether the version row claims pass over a locked row. Not under a test clock: a pass that comes
+ * back a second later would shift that pass in some runs of a test, and a test has no slow commit to
+ * pass over.
+ */
+export function versionClaimSkipLocked (config: { backend?: string, noSkipLocked?: boolean, clock: Clock }): boolean {
+  return plans.claimSkipLocked(config.backend, config.noSkipLocked) && !isAttachable(config.clock)
+}
+
+/**
+ * Whether a claim went through, as the driver in front of this instance hands the column
+ * back: a boolean from anything that parses one, and its text or an integer from an adapter over a
+ * backend that speaks JSON.
+ *
+ * Read liberally on purpose. The two ways to be wrong are not worth the same: a `true` read as
+ * `false` leaves this instance believing it never wins the claim, so a single-instance deployment
+ * runs no pass at all and no schedule ever fires. The other way costs a pass that another instance
+ * also ran, whose occurrences the throttle slot collapses into the one job they would have been.
+ */
+export function claimTaken (value: unknown): boolean {
+  if (typeof value === 'string') {
+    return ['true', 't', '1'].includes(value.toLowerCase())
+  }
+
+  return value === true || value === 1
+}
+
+/**
+ * How long after a row comes due a refused claim tries for it: a quarter of the interval, capped at
+ * a second.
+ */
+export function claimBeat (intervalMs: number): number {
+  return Math.min(1000, intervalMs / 4)
+}
 
 /**
  * The timer behind an interval claim, anchored to the claim instead of to a fixed grid.
@@ -75,6 +112,14 @@ export class ClaimTimer {
 
     this.#anchored = true
     this.#arm(ms)
+  }
+
+  /**
+   * Tries again after a beat, for a claim that was due and found the row locked. The lock lasts as
+   * long as one commit, and it may belong to a claim for another pass.
+   */
+  retry (): void {
+    this.anchor(claimBeat(this.#ms))
   }
 
   #arm (ms: number = this.#ms): void {

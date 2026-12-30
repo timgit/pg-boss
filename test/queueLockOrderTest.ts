@@ -1,8 +1,11 @@
 import { describe, expect, it } from 'vitest'
 import pg from 'pg'
+import { versionClaimSkipLocked } from '../src/claimTimer.ts'
+import { systemClock, TestClock } from '../src/clock.ts'
 import * as helper from './testHelper.ts'
 import { ctx } from './hooks.ts'
 import * as plans from '../src/plans.ts'
+import { delay } from '../src/tools.ts'
 import * as Attorney from '../src/attorney.ts'
 import type { BackendProfile } from '../src/types.ts'
 
@@ -22,6 +25,12 @@ function shuffled<T> (items: T[]): T[] {
 }
 
 describe('interval claim SKIP LOCKED', function () {
+  it('is not used for the version row under a test clock', function () {
+    const config = { backend: 'postgres', noSkipLocked: false }
+    expect(versionClaimSkipLocked({ ...config, clock: systemClock })).toBe(true)
+    expect(versionClaimSkipLocked({ ...config, clock: new TestClock() })).toBe(false)
+  })
+
   const backends: Record<BackendProfile, boolean> = {
     postgres: true,
     cockroachdb: false,
@@ -112,7 +121,7 @@ helper.describeMultiConnectionOnly('queue row lock order', function () {
 })
 
 helper.describeMultiConnectionOnly('version row claim', function () {
-  it('answers without claiming while another session holds the row', async function () {
+  it('answers that it is due and not claimed while another session holds the row', async function () {
     ctx.boss = await helper.start({ ...ctx.bossConfig, supervise: false, schedule: false, noDefault: true })
 
     const db = await helper.getDb()
@@ -130,6 +139,7 @@ helper.describeMultiConnectionOnly('version row claim', function () {
       await holder.query(`SELECT 1 FROM ${ctx.schema}.version FOR NO KEY UPDATE`)
 
       const claims = [
+        plans.trySetCronTime(ctx.schema, 60, true),
         plans.trySetBamTime(ctx.schema, 60, true),
         plans.trySetFlowTime(ctx.schema, 60, true),
         plans.trySetReindexTime(ctx.schema, 60, true)
@@ -137,19 +147,89 @@ helper.describeMultiConnectionOnly('version row claim', function () {
 
       for (const claim of claims) {
         const { rows } = await db.executeSql(claim)
-        expect(rows).toHaveLength(0)
+        expect(rows).toMatchObject([{ claimed: false, due: true }])
       }
-
-      const cron = await db.executeSql(plans.trySetCronTime(ctx.schema, 60, true))
-      expect(cron.rows[0].claimed).toBe(false)
 
       await holder.query('ROLLBACK')
 
-      const released = await db.executeSql(plans.trySetFlowTime(ctx.schema, 60, true))
-      expect(released.rows).toHaveLength(1)
+      for (const claim of claims) {
+        const won = await db.executeSql(claim)
+        expect(won.rows).toMatchObject([{ claimed: true, due: true }])
+
+        const lost = await db.executeSql(claim)
+        expect(lost.rows).toMatchObject([{ claimed: false, due: false }])
+      }
     } finally {
       await holder.end().catch(() => {})
       await db.close()
     }
   }, 15000)
+
+  it('is due while a column has never been stamped', async function () {
+    ctx.boss = await helper.start({ ...ctx.bossConfig, supervise: false, schedule: false, noDefault: true })
+
+    const db = await helper.getDb()
+
+    try {
+      await db.executeSql(`UPDATE ${ctx.schema}.version SET cron_on = NULL`)
+      const { rows } = await db.executeSql(plans.trySetCronTime(ctx.schema, 60, true))
+      expect(rows).toMatchObject([{ claimed: true, due: true, priorCronOn: null, elapsed: null }])
+    } finally {
+      await db.close()
+    }
+  })
+
+  // The distributed path waits for the row instead.
+  it.skipIf(helper.isDistributed)('an instance that starts while the row is held runs its passes soon after it is released', async function () {
+    // Creates the schema, then leaves the row the way a new deployment has it.
+    const first = await helper.start({ ...ctx.bossConfig, supervise: false, schedule: false, noDefault: true })
+    await first.stop({ graceful: false })
+
+    const db = await helper.getDb()
+    const holder = new pg.Client({ connectionString: helper.getConnectionString() })
+    const columns = ['cron_on', 'bam_on', 'flow_on']
+    const attempts: Record<string, number> = { cron_on: 0, bam_on: 0, flow_on: 0 }
+
+    try {
+      await db.executeSql(`UPDATE ${ctx.schema}.version SET cron_on = NULL, bam_on = NULL, flow_on = NULL`)
+      await holder.connect()
+      await holder.query('BEGIN')
+      await holder.query(`SELECT 1 FROM ${ctx.schema}.version FOR NO KEY UPDATE`)
+
+      ctx.boss = await helper.start({
+        ...ctx.bossConfig,
+        supervise: true,
+        schedule: true,
+        noDefault: true,
+        cronMonitorIntervalSeconds: 45,
+        flowIntervalSeconds: 60,
+        db: {
+          executeSql: (text: string, values?: unknown[]) => {
+            for (const column of columns) {
+              if (text.includes(`SET ${column}`)) attempts[column]++
+            }
+            return db.executeSql(text, values)
+          }
+        }
+      })
+
+      await delay(1500)
+      await holder.query('ROLLBACK')
+
+      await helper.until(async () => {
+        const { rows: [row] } = await db.executeSql(`SELECT cron_on, bam_on, flow_on FROM ${ctx.schema}.version`)
+        return columns.every(column => row[column] !== null)
+      })
+
+      // One statement an attempt and a second between attempts.
+      for (const column of columns) {
+        expect(attempts[column], column).toBeGreaterThan(0)
+        expect(attempts[column], column).toBeLessThanOrEqual(5)
+      }
+    } finally {
+      await holder.end().catch(() => {})
+      await ctx.boss?.stop({ graceful: false })
+      await db.close()
+    }
+  }, 20000)
 })

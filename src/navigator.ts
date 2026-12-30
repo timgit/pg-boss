@@ -1,8 +1,8 @@
 import EventEmitter from 'node:events'
-import { ClaimTimer } from './claimTimer.ts'
+import { claimTaken, ClaimTimer, versionClaimSkipLocked } from './claimTimer.ts'
 import type Manager from './manager.ts'
 import * as plans from './plans.ts'
-import { claimInterval, delay } from './tools.ts'
+import { delay } from './tools.ts'
 import * as types from './types.ts'
 
 const events = {
@@ -109,21 +109,20 @@ class Navigator extends EventEmitter implements types.EventsMixin {
         await delay(this.#config.__test__delay_flow_ms)
       }
 
-      const skipLocked = plans.claimSkipLocked(this.#config.backend, this.#config.noSkipLocked)
+      const skipLocked = versionClaimSkipLocked(this.#config)
       const gate = plans.trySetFlowTime(this.#config.schema, this.#config.flowIntervalSeconds, skipLocked)
-      const { rows } = await claimInterval(
-        () => this.#db.executeSql(gate),
-        result => result.rows.length === 1,
-        async () => skipLocked && Number((await this.#db.executeSql(
-          plans.versionClaimElapsed(this.#config.schema, 'flow_on')
-        )).rows[0]?.elapsed) >= this.#config.flowIntervalSeconds
-      )
+      const { rows } = await this.#db.executeSql(gate)
+      const claimed = claimTaken(rows[0]?.claimed)
 
-      // The row is stamped; the next attempt is measured from here rather than from the tick that
-      // started this one. See ClaimTimer.
-      this.#pollTimer?.anchor()
+      // The next attempt is measured from here and not from the tick that started this one. A claim
+      // that was due and found the row locked comes back sooner. See ClaimTimer.
+      if (!claimed && claimTaken(rows[0]?.due)) {
+        this.#pollTimer?.retry()
+      } else {
+        this.#pollTimer?.anchor()
+      }
 
-      if (rows.length === 1) {
+      if (claimed) {
         await this.#resolve()
       }
     } catch (err) {
