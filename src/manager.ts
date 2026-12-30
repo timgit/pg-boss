@@ -2227,8 +2227,10 @@ class Manager extends EventEmitter implements types.EventsMixin {
       throw new Error(`${plans.QUEUE_POLICIES.key_strict_fifo} queues require a singletonKey`)
     }
 
-    const sql = plans.insertJobs(this.config.schema, { table, name, returnId: true, notify: this.#notifyEnabled(notify) })
-    const insert = () => db.executeSql(sql, [JSON.stringify([job])]).catch(err => this.#rethrowInsertError(err, [name], !wrapper))
+    const insert = (minDelay?: number) => {
+      const sql = plans.insertJobs(this.config.schema, { table, name, returnId: true, notify: this.#notifyEnabled(notify), minDelay })
+      return db.executeSql(sql, [JSON.stringify([job])]).catch(err => this.#rethrowInsertError(err, [name], !wrapper))
+    }
 
     const { rows: try1 } = await insert()
 
@@ -2244,11 +2246,10 @@ class Manager extends EventEmitter implements types.EventsMixin {
     }
 
     if (singletonNextSlot) {
-      // delay starting by the offset to honor throttling config
-      job.startAfter = this.getDebounceStartAfter(singletonSeconds!, this.timekeeper!.clockSkew)
       job.singletonOffset = singletonSeconds
 
-      const { rows: try2 } = await insert()
+      // delay starting by the offset to honor throttling config
+      const { rows: try2 } = await insert(this.getDebounceStartAfter(singletonSeconds!, this.timekeeper!.clockSkew))
 
       if (try2.length === 1) {
         const jobId = try2[0].id

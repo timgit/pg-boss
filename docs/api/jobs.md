@@ -170,7 +170,7 @@ These options throttle jobs to one per time slot. You set them when sending, bec
 
 For example, if you set `singletonSeconds` to 60 and send 2 jobs within the same minute, only the first is accepted and resolves a job id. The second resolves `null`.
 
-When a job is throttled and `singletonNextSlot` is true, pg-boss schedules the job to run after the current time slot. For example, `sendDebounced()` sets this option to true.
+When a job is throttled and `singletonNextSlot` is true, pg-boss schedules the job to run after the current time slot. For example, `sendDebounced()` sets this option to true. A job whose `startAfter` is later than that waits for its `startAfter`.
 
 As with queue policies, the throttle allows one job per `singletonKey` within the time slot.
 
