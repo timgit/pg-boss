@@ -99,7 +99,9 @@ describe('delayed jobs', function () {
     ['Z', '2027-01-01T08:00:00Z'],
     ['a zero UTC offset', '2027-01-01T08:00:00+00:00'],
     ['a positive offset', '2027-01-01T13:30:00+05:30'],
-    ['a negative offset', '2027-01-01T00:00:00-08:00']
+    ['a negative offset', '2027-01-01T00:00:00-08:00'],
+    ['Z and whitespace around it', '  2027-01-01T08:00:00Z  '],
+    ['an offset and whitespace around it', '  2027-01-01T13:30:00+05:30  ']
   ] as const
 
   for (const [label, startAfter] of zoned) {
@@ -135,7 +137,8 @@ describe('delayed jobs', function () {
     ['a space-separated date time string', '2027-01-01 08:00:00', INSTANT],
     ['a fractional-second date time string with no zone', '2027-01-01 08:00:00.5', '2027-01-01T08:00:00.500Z'],
     ['a date-only string', '2027-01-01', '2027-01-01T00:00:00.000Z'],
-    ['a date time string padded with whitespace', '  2027-01-01T08:00:00  ', INSTANT]
+    ['a date time string padded with whitespace', '  2027-01-01T08:00:00  ', INSTANT],
+    ['a date time string with trailing whitespace', '2027-01-01T08:00:00 ', INSTANT]
   ] as const) {
     it(`should resolve ${label} as UTC`, async function () {
       ctx.boss = await helper.start(ctx.bossConfig)
