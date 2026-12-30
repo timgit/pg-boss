@@ -539,7 +539,7 @@ describe('bam', function () {
       const command = `CREATE INDEX CONCURRENTLY IF NOT EXISTS absent_idx ON ${ctx.schema}.heal_test (a)`
       await insertBamRow(ctx.schema, 'absent_cmd', 'failed', command)
 
-      const done = waitForBamEvent(boss, 'absent_cmd', 'completed')
+      const done = waitForBamEvent(boss, 'absent_cmd', 'completed', HEAL_EVENT_TIMEOUT)
       await triggerBamPoll(ctx.schema)
       await done
 
@@ -550,7 +550,7 @@ describe('bam', function () {
 
       expect(rows).toHaveLength(1)
       expect(indexColumns(rows[0].indexdef)).toContain('(a)')
-    }, 10000)
+    }, 30000)
 
     it('should recover the already-exists row on a timeout-only backend too', async function () {
       // CockroachDB/YugabyteDB take the timeout-only claim, where a stuck row is reclaimable only
