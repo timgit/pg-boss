@@ -3698,18 +3698,22 @@ const JOB_INSERT_COLUMNS = `
       pending_dependencies,
       trace_context`
 
+// The time from the start of the transaction to the start of the statement.
+/* eslint-disable no-restricted-syntax -- real time since the transaction began, not job time */
+const STATEMENT_OFFSET_SQL = '(statement_timestamp() - transaction_timestamp())'
+/* eslint-enable no-restricted-syntax */
+
 // job_now() is the transaction start, and every job one transaction inserts shares it. A
 // key_strict_fifo queue orders a key by created_on, which has to follow the inserts. Its jobs add
-// the time from the start of the transaction to the start of the statement, then a microsecond per
-// position in the statement (jobPosition). Adding them to job_now() keeps a test clock in effect.
-/* eslint-disable no-restricted-syntax -- statement_timestamp() only measures the offset from the transaction start; the time itself comes from job_now() */
-function jobCreatedOn (schema: string) {
+// the statement's offset, then a microsecond per position in the statement. A statement that inserts
+// one job has no position. Adding them to job_now() keeps a test clock in effect. `q` is the queue
+// the job goes to.
+function jobCreatedOn (schema: string, position?: string) {
   return `CASE
-        WHEN q.policy = '${QUEUE_POLICIES.key_strict_fifo}' THEN ${schema}.job_now() + (statement_timestamp() - pg_catalog.now()) + j.position * interval '1 microsecond'
+        WHEN q.policy = '${QUEUE_POLICIES.key_strict_fifo}' THEN ${schema}.job_now() + ${STATEMENT_OFFSET_SQL}${position ? ` + ${position} * interval '1 microsecond'` : ''}
         ELSE ${schema}.job_now()
         END`
 }
-/* eslint-enable no-restricted-syntax */
 
 function jobInsertValues (schema: string, name: string, slotClause = '') {
   return `COALESCE(id, gen_random_uuid()) as id,
@@ -3717,7 +3721,7 @@ function jobInsertValues (schema: string, name: string, slotClause = '') {
       data,
       COALESCE(priority, 0) as priority,
       j.start_after,
-      ${jobCreatedOn(schema)} as created_on,
+      ${jobCreatedOn(schema, 'j.position')} as created_on,
       "singletonKey",
       CASE
         ${slotClause}
@@ -4348,7 +4352,7 @@ function failJobsBody (schema: string, table: string, where: string, output: str
         q.retry_backoff,
         q.retry_delay,
         ${schema}.job_now(),
-        ${schema}.job_now(),
+        ${jobCreatedOn(schema, 'row_number() OVER (ORDER BY r.created_on, r.id)')},
         ${schema}.job_now() + q.retention_seconds * interval '1s',
         q.deletion_seconds,
         q.expire_seconds,
@@ -4419,10 +4423,12 @@ const REBOUND_TIMESTAMPS_AS_TEXT = `started_on::text as started_on_text,
       start_after::text as start_after_text,
       source_created_on::text as source_created_on_text`
 
+// Oldest first. insertDeadLetterJob then runs in that order, which a key_strict_fifo dead letter queue keeps.
 export function selectJobsToFailById (schema: string, table: string, attempts?: Attempts, fifo?: boolean): SqlQuery {
   return {
     text: `SELECT *, ${REBOUND_TIMESTAMPS_AS_TEXT}
-      FROM ${schema}.${table} WHERE name = $1 AND id = ANY($2::uuid[]) AND state < '${JOB_STATES.completed}' ${fifo ? `AND ${keyStrictFifoFailable(schema, table)}` : ''} ${attempts ? attemptFence(3, attempts) : ''}`,
+      FROM ${schema}.${table} WHERE name = $1 AND id = ANY($2::uuid[]) AND state < '${JOB_STATES.completed}' ${fifo ? `AND ${keyStrictFifoFailable(schema, table)}` : ''} ${attempts ? attemptFence(3, attempts) : ''}
+      ORDER BY created_on, id`,
     values: []
   }
 }
@@ -4688,7 +4694,7 @@ export function insertDeadLetterJob (schema: string): string {
     INSERT INTO ${schema}.job (name, data, priority, retry_limit, retry_backoff, retry_delay, start_after, created_on, keep_until, deletion_seconds,
       expire_seconds, singleton_key, group_id, group_tier, heartbeat_seconds, policy, dead_letter, retry_delay_max,
       source_name, source_id, source_created_on, source_retry_count, source_output, source_root_id, trace_context)
-    SELECT $1, $2::text::jsonb, $9, q.retry_limit, q.retry_backoff, q.retry_delay, ${schema}.job_now(), ${schema}.job_now(), ${schema}.job_now() + q.retention_seconds * interval '1s', q.deletion_seconds,
+    SELECT $1, $2::text::jsonb, $9, q.retry_limit, q.retry_backoff, q.retry_delay, ${schema}.job_now(), ${jobCreatedOn(schema)}, ${schema}.job_now() + q.retention_seconds * interval '1s', q.deletion_seconds,
       q.expire_seconds, $8, $10, $11, q.heartbeat_seconds, ${deadLetterPolicy('$8::text')}, q.dead_letter, q.retry_delay_max,
       $4, $5, $6, $7, $3::text::jsonb, COALESCE($12::uuid, $5::uuid), $13::text::jsonb
     FROM ${schema}.queue q WHERE q.name = $1
@@ -4739,7 +4745,7 @@ const REDRIVE_INSERT_COLUMNS = `(id, name, data, priority, retry_limit, retry_ba
 
 function redriveInsertValues (schema: string, newId: string, destination: string): string {
   return `${newId}, COALESCE(${destination}, m.source_name), m.data, m.priority, q.retry_limit, q.retry_backoff,
-      q.retry_delay, q.retry_delay_max, q.expire_seconds, ${schema}.job_now(), ${schema}.job_now(),
+      q.retry_delay, q.retry_delay_max, q.expire_seconds, ${schema}.job_now(), ${jobCreatedOn(schema, 'row_number() OVER (ORDER BY m.created_on, m.id)')},
       ${schema}.job_now() + q.retention_seconds * interval '1s', q.deletion_seconds, q.policy,
       m.singleton_key, m.group_id, m.group_tier, q.heartbeat_seconds, q.dead_letter,
       COALESCE(m.source_root_id, m.source_id), m.trace_context,
@@ -4819,7 +4825,7 @@ export function redriveJobs (schema: string, table: string): string {
       FROM candidates c
         JOIN ${schema}.${table} m ON m.name = $1 AND m.id = c.id
         JOIN ${schema}.queue q ON q.name = COALESCE($2, m.source_name)
-      ORDER BY m.created_on
+      ORDER BY m.created_on, m.id
       ON CONFLICT DO NOTHING
       RETURNING id
     ),
@@ -4889,7 +4895,7 @@ export function insertRedrivenJobs (schema: string, table: string): string {
     FROM unnest($1::uuid[], $3::uuid[]) AS p (id, new_id)
       JOIN ${schema}.${table} m ON m.name = $4 AND m.id = p.id
       JOIN ${schema}.queue q ON q.name = COALESCE($2, m.source_name)
-    ORDER BY m.created_on
+    ORDER BY m.created_on, m.id
     ON CONFLICT DO NOTHING
     RETURNING id
   `

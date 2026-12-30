@@ -810,6 +810,64 @@ describe('failure', function () {
     expect(movedRest).toBe(1)
   })
 
+  for (const distributed of [false, true]) {
+    const path = distributed ? 'distributed' : 'standard'
+
+    // Runs every job in the queue and returns each one's `n` in the order they ran.
+    async function drain (queue: string) {
+      const ran: number[] = []
+      for (;;) {
+        const [job]: Array<{ id: string, data: { n: number } }> = await ctx.boss!.fetch<{ n: number }>(queue)
+        if (!job) return ran
+        ran.push(job.data.n)
+        await ctx.boss!.complete(queue, job.id)
+      }
+    }
+
+    it(`redrive keeps the order of a key into a key_strict_fifo queue (${path})`, async function () {
+      ctx.boss = await helper.start({ ...ctx.bossConfig, noDefault: true, __test__distributed: distributed })
+
+      const deadLetter = `${ctx.schema}_dlq`
+      const order = [1, 2, 3, 4, 5]
+
+      await ctx.boss.createQueue(deadLetter)
+      await ctx.boss.createQueue(ctx.schema, { policy: 'key_strict_fifo', deadLetter })
+
+      // Each failed job holds the key until it is deleted.
+      for (const n of order) {
+        const id: string | null = await ctx.boss.send(ctx.schema, { n }, { singletonKey: 'A', retryLimit: 0 })
+        assertTruthy(id)
+        await ctx.boss.fetch(ctx.schema)
+        await ctx.boss.fail(ctx.schema, id)
+        await ctx.boss.deleteJob(ctx.schema, id)
+      }
+
+      expect(await ctx.boss.redrive(deadLetter)).toBe(order.length)
+      expect(await drain(ctx.schema)).toEqual(order)
+    })
+
+    it(`jobs failed together keep their order in a key_strict_fifo dead letter queue (${path})`, async function () {
+      ctx.boss = await helper.start({ ...ctx.bossConfig, noDefault: true, __test__distributed: distributed })
+
+      const deadLetter = `${ctx.schema}_dlq`
+      const order = [1, 2, 3, 4, 5]
+
+      await ctx.boss.createQueue(deadLetter, { policy: 'key_strict_fifo' })
+      await ctx.boss.createQueue(ctx.schema, { deadLetter })
+
+      const ids: string[] = []
+      for (const n of order) {
+        const id: string | null = await ctx.boss.send(ctx.schema, { n }, { singletonKey: 'A', retryLimit: 0 })
+        assertTruthy(id)
+        ids.unshift(id)
+      }
+
+      const { affected } = await ctx.boss.fail(ctx.schema, ids)
+      expect(affected).toBe(order.length)
+      expect(await drain(deadLetter)).toEqual(order)
+    })
+  }
+
   describe('redrive filters and previewRedrive', function () {
     // Sends each payload to `source`, fails it with no retries, and returns the
     // dead-lettered copies' ids in the order they arrived.
