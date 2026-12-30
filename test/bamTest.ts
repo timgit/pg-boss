@@ -1342,7 +1342,8 @@ describe('bam', function () {
       const { boss, errors } = await startCommand('caught_cmd', command)
 
       const db = await helper.getDb()
-      const { rows } = await db.executeSql("SELECT pid FROM pg_stat_activity WHERE query LIKE '/* pgboss bam %' AND state = 'active'")
+      // Only this command: other test files run theirs in the same database.
+      const { rows } = await db.executeSql("SELECT pid FROM pg_stat_activity WHERE query LIKE '/* pgboss bam %query_canceled%' AND state = 'active'")
       expect(rows).toHaveLength(1)
 
       await boss.stop({ timeout: 1000, close: false })
