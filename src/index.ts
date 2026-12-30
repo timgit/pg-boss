@@ -12,6 +12,7 @@ import Notifier from './notifier.ts'
 import Registrar from './registrar.ts'
 import { delay, type AbortablePromise } from './tools.ts'
 import { isAttachable } from './clock.ts'
+import { VersionRowLock } from './versionRowLock.ts'
 import { trackActivity } from './activity.ts'
 import type * as types from './types.ts'
 import * as plans from './plans.ts'
@@ -135,12 +136,14 @@ export class PgBoss extends EventEmitter<types.PgBossEventMap> {
 
     const boss = new Boss(db, manager, config)
 
-    const timekeeper = new Timekeeper(db, manager, config)
+    const versionRow = new VersionRowLock(db, config)
+
+    const timekeeper = new Timekeeper(db, manager, config, versionRow)
     manager.timekeeper = timekeeper
 
-    const bam = new Bam(db, config)
+    const bam = new Bam(db, config, versionRow)
 
-    const navigator = new Navigator(db, manager, config)
+    const navigator = new Navigator(db, manager, config, versionRow)
     manager.navigator = navigator
 
     const notifier = new Notifier(db, manager, config)
@@ -920,6 +923,8 @@ export type {
   UpdateResponse,
   UpsertResponse,
   VacuumWarningData,
+  VersionRowLockedError,
+  VersionRowLockHolder,
   Warning,
   WarningType,
   WarningDataMap,

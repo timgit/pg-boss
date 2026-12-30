@@ -1844,6 +1844,27 @@ export interface WarningDataMap {
   unsupported_backend: { backend: BackendProfile }
 }
 
+/** The session that has the version row locked. Fields the role can't read are null. */
+export interface VersionRowLockHolder {
+  pid: number
+  applicationName: string | null
+  userName: string | null
+  state: string | null
+  xactSeconds: number | null
+}
+
+/**
+ * The `error` emitted when another session has kept background passes off the version row for 30 seconds.
+ * @see https://pgboss.io/api/events#version-row-locked
+ */
+export interface VersionRowLockedError extends Error {
+  code: 'PGBOSS_VERSION_ROW_LOCKED'
+  passes: ('cron' | 'flow' | 'bam')[]
+  blockedSeconds: number
+  /** Null when the session couldn't be identified. */
+  holder: VersionRowLockHolder | null
+}
+
 /** The table with the most dead rows, in the `autovacuum_disabled` and `xmin_horizon` data. */
 export interface VacuumWarningData {
   table: string

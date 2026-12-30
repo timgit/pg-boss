@@ -1,5 +1,6 @@
 import EventEmitter from 'node:events'
 import { claimTaken, ClaimTimer, versionClaimSkipLocked } from './claimTimer.ts'
+import { VersionRowLock } from './versionRowLock.ts'
 import type Manager from './manager.ts'
 import * as plans from './plans.ts'
 import { delay } from './tools.ts'
@@ -39,19 +40,22 @@ class Navigator extends EventEmitter implements types.EventsMixin {
   #db: types.IDatabase
   #manager: Manager
   #config: types.ResolvedConstructorOptions
+  #versionRow: VersionRowLock
 
   events = events
 
   constructor (
     db: types.IDatabase,
     manager: Manager,
-    config: types.ResolvedConstructorOptions
+    config: types.ResolvedConstructorOptions,
+    versionRow: VersionRowLock = new VersionRowLock(db, config)
   ) {
     super()
 
     this.#db = db
     this.#manager = manager
     this.#config = config
+    this.#versionRow = versionRow
     this.#stopped = true
     this.#stopping = false
     this.#working = false
@@ -70,6 +74,7 @@ class Navigator extends EventEmitter implements types.EventsMixin {
 
     if (!this.#config.supervise) return
 
+    this.#versionRow.clear('flow')
     this.#pollTimer = new ClaimTimer(
       this.#config.clock,
       this.#config.flowIntervalSeconds,
@@ -118,7 +123,10 @@ class Navigator extends EventEmitter implements types.EventsMixin {
       // that was due and found the row locked comes back sooner. See ClaimTimer.
       if (!claimed && claimTaken(rows[0]?.due)) {
         this.#pollTimer?.retry()
+        const locked = await this.#versionRow.blocked('flow')
+        if (locked && !this.#stopped) this.emit(events.error, locked)
       } else {
+        this.#versionRow.clear('flow')
         this.#pollTimer?.anchor()
       }
 

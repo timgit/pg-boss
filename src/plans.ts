@@ -1817,6 +1817,34 @@ function queueRowLock (skipLocked?: boolean) {
   return `ORDER BY name FOR NO KEY UPDATE${skipLocked ? ' SKIP LOCKED' : ''}`
 }
 
+// The session that has the version row locked. A row lock isn't in pg_locks, but the row's xmax is the
+// holder's transaction id, and every open transaction has a lock on its own id. No row comes back when
+// several transactions share the lock, or when it was released in between.
+//
+// state and xactSeconds are null for a role that can't read the other role's activity. The query text is
+// left out for the reason getXminHorizon() gives.
+/* eslint-disable no-restricted-syntax -- the age of another session's transaction, not job time */
+export function getVersionRowHolder (schema: string) {
+  return `
+    SELECT
+      a.pid,
+      a.application_name as "applicationName",
+      a.usename::text as "userName",
+      a.state,
+      EXTRACT(EPOCH FROM (clock_timestamp() - a.xact_start))::int as "xactSeconds"
+    FROM ${schema}.version v
+      JOIN pg_catalog.pg_locks l ON l.locktype = 'transactionid' AND l.transactionid = v.xmax AND l.granted
+      JOIN pg_catalog.pg_stat_activity a ON a.pid = l.pid
+    LIMIT 1
+  `
+}
+/* eslint-enable no-restricted-syntax */
+
+// For an operator to run by hand: every session whose transaction locked or wrote the version table.
+export function findVersionRowSessions (schema: string) {
+  return `SELECT a.pid, a.application_name, a.usename, a.state, a.xact_start FROM pg_locks l JOIN pg_stat_activity a ON a.pid = l.pid WHERE l.relation = '${schema}.version'::regclass AND l.mode <> 'AccessShareLock'`
+}
+
 // Whether the interval claims may skip locked rows. Only on stock Postgres. Skipping is an
 // optimization the other backends are not tested with. PGlite has a single connection. It has
 // nothing to skip.

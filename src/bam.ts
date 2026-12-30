@@ -2,6 +2,7 @@ import assert from 'node:assert'
 import { createHash } from 'node:crypto'
 import EventEmitter from 'node:events'
 import { claimTaken, ClaimTimer, versionClaimSkipLocked } from './claimTimer.ts'
+import { VersionRowLock } from './versionRowLock.ts'
 import Db from './db.ts'
 import * as migrationStore from './migrationStore.ts'
 import * as plans from './plans.ts'
@@ -67,18 +68,21 @@ class Bam extends EventEmitter implements types.EventsMixin {
   #running: Running | undefined
   #db: types.IDatabase
   #config: types.ResolvedConstructorOptions
+  #versionRow: VersionRowLock
   #migrations: types.Migration[] | undefined
 
   events = events
 
   constructor (
     db: types.IDatabase,
-    config: types.ResolvedConstructorOptions
+    config: types.ResolvedConstructorOptions,
+    versionRow: VersionRowLock = new VersionRowLock(db, config)
   ) {
     super()
 
     this.#db = db
     this.#config = config
+    this.#versionRow = versionRow
     this.#stopped = true
     this.#working = false
   }
@@ -91,6 +95,7 @@ class Bam extends EventEmitter implements types.EventsMixin {
     if (!this.#stopped) return
     this.#stopped = false
 
+    this.#versionRow.clear('bam')
     this.#pollTimer = new ClaimTimer(
       this.#config.clock,
       this.#config.bamIntervalSeconds,
@@ -226,7 +231,10 @@ class Bam extends EventEmitter implements types.EventsMixin {
       // that was due and found the row locked comes back sooner. See ClaimTimer.
       if (!claimed && claimTaken(rows[0]?.due)) {
         this.#pollTimer?.retry()
+        const locked = await this.#versionRow.blocked('bam')
+        if (locked && !this.#stopped) this.emit(events.error, locked)
       } else {
+        this.#versionRow.clear('bam')
         this.#pollTimer?.anchor()
       }
 

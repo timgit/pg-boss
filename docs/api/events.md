@@ -3,6 +3,7 @@
 Each pg-boss instance is an EventEmitter and emits the events below.
 
 ## `error`
+
 pg-boss can emit `error` during internal processing, such as scheduling and maintenance. Always add a listener for it, because of what Node does by default:
 
 > If an EventEmitter does not have at least one listener registered for the 'error' event, and an 'error' event is emitted, the error is thrown, a stack trace is printed, and the Node.js process exits.
@@ -14,6 +15,48 @@ Add the listener after you create the instance and before you call `start()`:
 ```js
 boss.on('error', error => logger.error(error));
 ```
+
+### Version row locked
+
+pg-boss keeps the times of its background passes on the one row of the `version` table in its schema. Its cron, flow and BAM passes each update that row before they run. On PostgreSQL, a pass that finds the row locked by another session tries again every second. When a pass has been blocked for 30 seconds, pg-boss emits an `error` with the code `PGBOSS_VERSION_ROW_LOCKED`. It repeats the error once a minute while the lock lasts. Each instance emits its own.
+
+The usual cause is a transaction that touched the `version` table and was left open, such as one in a database console. While it lasts, scheduled jobs aren't sent and the children of completed flow jobs stay blocked. Index builds that a migration left to run don't start. Sending and fetching jobs isn't affected.
+
+The error has these properties:
+
+* `code`: `PGBOSS_VERSION_ROW_LOCKED`
+* `passes`: the blocked passes, any of `cron`, `flow` and `bam`
+* `blockedSeconds`: how long the first of them has been blocked
+* `holder`: the session that has the lock, with `pid`, `applicationName`, `userName`, `state` and `xactSeconds` (the age of its transaction). It is `null` when pg-boss couldn't identify the session.
+
+`state` and `xactSeconds` are `null` when the session belongs to another role and pg-boss's role doesn't have `pg_read_all_stats`.
+
+```js
+boss.on('error', error => {
+  if (error.code === 'PGBOSS_VERSION_ROW_LOCKED') {
+    alertLocked(error.passes, error.holder?.pid, error.holder?.applicationName);
+  }
+  logger.error(error);
+});
+```
+
+To fix it:
+
+1. Find the application from `applicationName`, `userName` and `pid`. When `holder` is `null`, run this query with your schema's name:
+
+   ```sql
+   SELECT a.pid, a.application_name, a.usename, a.state, a.xact_start
+   FROM pg_locks l
+     JOIN pg_stat_activity a ON a.pid = l.pid
+   WHERE l.relation = 'pgboss.version'::regclass
+     AND l.mode <> 'AccessShareLock';
+   ```
+
+2. Commit or roll back the transaction there. If you can't, end its session with `SELECT pg_terminate_backend(<pid>)`.
+3. If the state was `idle in transaction`, set `idle_in_transaction_session_timeout` for that role. PostgreSQL then ends abandoned transactions by itself.
+
+The passes start again within a second or two of the release.
+
 ## `warning`
 
 pg-boss can emit `warning` events at startup, from workers, and during monitoring and maintenance. The payload has these properties:

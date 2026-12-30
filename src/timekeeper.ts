@@ -5,6 +5,7 @@ import EventEmitter from 'node:events'
 
 import * as Attorney from './attorney.ts'
 import { claimBeat, claimTaken, ClaimTimer, versionClaimSkipLocked } from './claimTimer.ts'
+import { VersionRowLock } from './versionRowLock.ts'
 import type Manager from './manager.ts'
 import * as plans from './plans.ts'
 import { isRrule, latestOccurrenceBefore, occurrencesInWindow, rruleWalker, assertRrule, assertRruleSends } from './rrule.ts'
@@ -481,6 +482,7 @@ function assertRecurrence (expression: string, tz: string, now: Date): void {
 class Timekeeper extends EventEmitter implements types.EventsMixin {
   db: types.IDatabase
   config: types.ResolvedConstructorOptions
+  private versionRow: VersionRowLock
   manager: Manager
 
   private stopped = true
@@ -520,12 +522,18 @@ class Timekeeper extends EventEmitter implements types.EventsMixin {
   clockSkew = 0
   events = EVENTS
 
-  constructor (db: types.IDatabase, manager: Manager, config: types.ResolvedConstructorOptions) {
+  constructor (
+    db: types.IDatabase,
+    manager: Manager,
+    config: types.ResolvedConstructorOptions,
+    versionRow: VersionRowLock = new VersionRowLock(db, config)
+  ) {
     super()
 
     this.db = db
     this.config = config
     this.manager = manager
+    this.versionRow = versionRow
   }
 
   get checkingSkew (): boolean {
@@ -574,6 +582,7 @@ class Timekeeper extends EventEmitter implements types.EventsMixin {
       // Keep the queue until v13. The cron pass drains it without a worker.
       await this.manager.createQueue(QUEUES.SEND_IT)
 
+      this.versionRow.clear('cron')
       this.cronMonitorTimer = new ClaimTimer(this.config.clock, this.config.cronMonitorIntervalSeconds!, () => this.onCron())
       this.cronMonitorTimer.start()
       this.scheduleSkewMonitor()
@@ -772,6 +781,8 @@ class Timekeeper extends EventEmitter implements types.EventsMixin {
         // did, the answer was the row count, and an instance that lost learned nothing else.
         const claimed = claimTaken(rows[0]?.claimed)
 
+        if (claimed || !claimTaken(rows[0]?.due)) this.versionRow.clear('cron')
+
         if (claimed) {
           // cron_on is stamped; the next attempt is measured from here rather than from the tick
           // that started this one, which is what keeps two passes an interval apart instead of
@@ -780,6 +791,8 @@ class Timekeeper extends EventEmitter implements types.EventsMixin {
           this.cronMonitorTimer?.anchor()
         } else if (claimTaken(rows[0]?.due)) {
           this.cronMonitorTimer?.retry()
+          const locked = await this.versionRow.blocked('cron')
+          if (locked && !this.stopped) this.emit(this.events.error, locked)
         } else {
           // Another instance holds the claim, and the next attempt is measured from the row it
           // stamped. Measured from this failure, which came partway into the interval, the next
