@@ -38,250 +38,217 @@ interface SidebarProviderProps extends React.ComponentProps<'div'> {
   onOpenChange?: (open: boolean) => void
 }
 
-const SidebarProvider = React.forwardRef<HTMLDivElement, SidebarProviderProps>(
-  ({ defaultOpen = true, open: openProp, onOpenChange: setOpenProp, className, style, children, ...props }, ref) => {
-    const [openMobile, setOpenMobile] = React.useState(false)
-    const [_open, _setOpen] = React.useState(defaultOpen)
-    const open = openProp ?? _open
-    const setOpen = React.useCallback(
-      (value: boolean | ((value: boolean) => boolean)) => {
-        const openState = typeof value === 'function' ? value(open) : value
-        if (setOpenProp) {
-          setOpenProp(openState)
-        } else {
-          _setOpen(openState)
-        }
-        document.cookie = `${SIDEBAR_COOKIE_NAME}=${openState}; path=/; max-age=${SIDEBAR_COOKIE_MAX_AGE}`
-      },
-      [setOpenProp, open]
-    )
-
-    const toggleSidebar = React.useCallback(() => {
-      return setOpen((open) => !open)
-    }, [setOpen])
-
-    const [isMobile, setIsMobile] = React.useState(false)
-
-    React.useEffect(() => {
-      const mql = window.matchMedia('(max-width: 768px)')
-      const onChange = () => setIsMobile(mql.matches)
-      onChange()
-      mql.addEventListener('change', onChange)
-      return () => mql.removeEventListener('change', onChange)
-    }, [])
-
-    React.useEffect(() => {
-      const handleKeyDown = (event: KeyboardEvent) => {
-        if (event.key === SIDEBAR_KEYBOARD_SHORTCUT && (event.metaKey || event.ctrlKey)) {
-          event.preventDefault()
-          toggleSidebar()
-        }
+function SidebarProvider ({ defaultOpen = true, open: openProp, onOpenChange: setOpenProp, className, style, children, ...props }: SidebarProviderProps) {
+  const [openMobile, setOpenMobile] = React.useState(false)
+  const [_open, _setOpen] = React.useState(defaultOpen)
+  const open = openProp ?? _open
+  const setOpen = React.useCallback(
+    (value: boolean | ((value: boolean) => boolean)) => {
+      const openState = typeof value === 'function' ? value(open) : value
+      if (setOpenProp) {
+        setOpenProp(openState)
+      } else {
+        _setOpen(openState)
       }
-      window.addEventListener('keydown', handleKeyDown)
-      return () => window.removeEventListener('keydown', handleKeyDown)
-    }, [toggleSidebar])
+      document.cookie = `${SIDEBAR_COOKIE_NAME}=${openState}; path=/; max-age=${SIDEBAR_COOKIE_MAX_AGE}`
+    },
+    [setOpenProp, open]
+  )
 
-    const state = open ? 'expanded' : 'collapsed'
+  const toggleSidebar = React.useCallback(() => {
+    return setOpen((open) => !open)
+  }, [setOpen])
 
-    const contextValue = React.useMemo<SidebarContext>(
-      () => ({
-        state,
-        open,
-        setOpen,
-        isMobile,
-        openMobile,
-        setOpenMobile,
-        toggleSidebar,
-      }),
-      [state, open, setOpen, isMobile, openMobile, setOpenMobile, toggleSidebar]
-    )
+  const [isMobile, setIsMobile] = React.useState(false)
 
-    return (
-      <SidebarContext.Provider value={contextValue}>
-        <div
-          style={
-            {
-              '--sidebar-width': SIDEBAR_WIDTH,
-              '--sidebar-width-icon': SIDEBAR_WIDTH_ICON,
-              ...style,
-            } as React.CSSProperties
-          }
-          className={cn(
-            'group/sidebar-wrapper flex min-h-screen w-full has-[[data-variant=inset]]:bg-sidebar',
-            className
-          )}
-          ref={ref}
-          {...props}
-        >
-          {children}
-        </div>
-      </SidebarContext.Provider>
-    )
-  }
-)
-SidebarProvider.displayName = 'SidebarProvider'
+  React.useEffect(() => {
+    const mql = window.matchMedia('(max-width: 768px)')
+    const onChange = () => setIsMobile(mql.matches)
+    onChange()
+    mql.addEventListener('change', onChange)
+    return () => mql.removeEventListener('change', onChange)
+  }, [])
 
-const Sidebar = React.forwardRef<HTMLDivElement, React.ComponentProps<'div'> & {
-  side?: 'left' | 'right'
-  variant?: 'sidebar' | 'floating' | 'inset'
-  collapsible?: 'offcanvas' | 'icon' | 'none'
-}>(
-  ({ side = 'left', variant = 'sidebar', collapsible = 'offcanvas', className, children, ...props }, ref) => {
-    const { isMobile, state, openMobile, setOpenMobile } = useSidebar()
-
-    if (collapsible === 'none') {
-      return (
-        <div
-          className={cn('flex h-full w-[--sidebar-width] flex-col bg-sidebar text-sidebar-foreground', className)}
-          ref={ref}
-          {...props}
-        >
-          {children}
-        </div>
-      )
+  React.useEffect(() => {
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === SIDEBAR_KEYBOARD_SHORTCUT && (event.metaKey || event.ctrlKey)) {
+        event.preventDefault()
+        toggleSidebar()
+      }
     }
+    window.addEventListener('keydown', handleKeyDown)
+    return () => window.removeEventListener('keydown', handleKeyDown)
+  }, [toggleSidebar])
 
-    if (isMobile) {
-      return (
-        <>
-          {openMobile && (
-            <div className="fixed inset-0 z-50 bg-black/50" onClick={() => setOpenMobile(false)} />
-          )}
-          <div
-            ref={ref}
-            style={{ background: 'var(--sidebar-bg)' }}
-            className={cn(
-              'fixed inset-y-0 z-50 flex h-full w-[--sidebar-width-mobile] flex-col border-r border-sidebar-border text-sidebar-foreground transition-transform duration-200 ease-in-out',
-              side === 'left' ? 'left-0' : 'right-0',
-              openMobile ? 'translate-x-0' : side === 'left' ? '-translate-x-full' : 'translate-x-full',
-              className
-            )}
-            {...props}
-          >
-            {children}
-          </div>
-        </>
-      )
-    }
+  const state = open ? 'expanded' : 'collapsed'
 
-    return (
+  const contextValue = React.useMemo<SidebarContext>(
+    () => ({
+      state,
+      open,
+      setOpen,
+      isMobile,
+      openMobile,
+      setOpenMobile,
+      toggleSidebar,
+    }),
+    [state, open, setOpen, isMobile, openMobile, setOpenMobile, toggleSidebar]
+  )
+
+  return (
+    <SidebarContext.Provider value={contextValue}>
       <div
-        ref={ref}
-        data-state={state}
-        style={{ background: 'var(--sidebar-bg)' }}
+        style={
+          {
+            '--sidebar-width': SIDEBAR_WIDTH,
+            '--sidebar-width-icon': SIDEBAR_WIDTH_ICON,
+            ...style,
+          } as React.CSSProperties
+        }
         className={cn(
-          'group peer hidden md:flex fixed inset-y-0 left-0 z-30 flex-col border-r border-sidebar-border text-sidebar-foreground overflow-y-auto overflow-x-hidden',
-          'transition-[width] duration-150 ease-linear',
-          state === 'expanded' ? 'w-[var(--sidebar-width)]' : 'w-[var(--sidebar-width-icon)]',
+          'group/sidebar-wrapper flex min-h-screen w-full has-[[data-variant=inset]]:bg-sidebar',
           className
         )}
         {...props}
       >
         {children}
       </div>
-    )
-  }
-)
-Sidebar.displayName = 'Sidebar'
+    </SidebarContext.Provider>
+  )
+}
 
-const SidebarTrigger = React.forwardRef<HTMLButtonElement, React.ComponentProps<'button'>>(
-  ({ className, onClick, ...props }, ref) => {
-    const { toggleSidebar, isMobile, openMobile, setOpenMobile } = useSidebar()
+function Sidebar ({
+  side = 'left',
+  variant = 'sidebar',
+  collapsible = 'offcanvas',
+  className,
+  children,
+  ...props
+}: React.ComponentProps<'div'> & {
+  side?: 'left' | 'right'
+  variant?: 'sidebar' | 'floating' | 'inset'
+  collapsible?: 'offcanvas' | 'icon' | 'none'
+}) {
+  const { isMobile, state, openMobile, setOpenMobile } = useSidebar()
 
+  if (collapsible === 'none') {
     return (
-      <button
-        ref={ref}
-        onClick={(event) => {
-          onClick?.(event)
-          if (isMobile) {
-            setOpenMobile(!openMobile)
-          } else {
-            toggleSidebar()
-          }
-        }}
-        className={cn(
-          'inline-flex items-center justify-center rounded-md p-2 cursor-pointer',
-          'text-sidebar-foreground hover:bg-sidebar-accent hover:text-sidebar-accent-foreground',
-          'focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2',
-          className
-        )}
+      <div
+        className={cn('flex h-full w-[--sidebar-width] flex-col bg-sidebar text-sidebar-foreground', className)}
         {...props}
       >
-        <PanelLeft className="h-5 w-5" />
-        <span className="sr-only">Toggle Sidebar</span>
-      </button>
+        {children}
+      </div>
     )
   }
-)
-SidebarTrigger.displayName = 'SidebarTrigger'
 
-const SidebarHeader = React.forwardRef<HTMLDivElement, React.ComponentProps<'div'>>(
-  ({ className, ...props }, ref) => {
-    return <div ref={ref} className={cn('flex flex-col gap-2 p-2 overflow-hidden', className)} {...props} />
-  }
-)
-SidebarHeader.displayName = 'SidebarHeader'
-
-const SidebarFooter = React.forwardRef<HTMLDivElement, React.ComponentProps<'div'>>(
-  ({ className, ...props }, ref) => {
-    return <div ref={ref} className={cn('flex flex-col gap-2 p-2 overflow-hidden', className)} {...props} />
-  }
-)
-SidebarFooter.displayName = 'SidebarFooter'
-
-const SidebarContent = React.forwardRef<HTMLDivElement, React.ComponentProps<'div'>>(
-  ({ className, ...props }, ref) => {
+  if (isMobile) {
     return (
-      <div
-        ref={ref}
-        className={cn('flex min-h-0 flex-1 flex-col gap-2 overflow-auto', className)}
-        {...props}
-      />
+      <>
+        {openMobile && (
+          <div className="fixed inset-0 z-50 bg-black/50" onClick={() => setOpenMobile(false)} />
+        )}
+        <div
+          style={{ background: 'var(--sidebar-bg)' }}
+          className={cn(
+            'fixed inset-y-0 z-50 flex h-full w-[--sidebar-width-mobile] flex-col border-r border-sidebar-border text-sidebar-foreground transition-transform duration-200 ease-in-out',
+            side === 'left' ? 'left-0' : 'right-0',
+            openMobile ? 'translate-x-0' : side === 'left' ? '-translate-x-full' : 'translate-x-full',
+            className
+          )}
+          {...props}
+        >
+          {children}
+        </div>
+      </>
     )
   }
-)
-SidebarContent.displayName = 'SidebarContent'
 
-const SidebarGroup = React.forwardRef<HTMLDivElement, React.ComponentProps<'div'>>(
-  ({ className, ...props }, ref) => {
-    return <div ref={ref} className={cn('relative flex w-full min-w-0 flex-col p-2', className)} {...props} />
-  }
-)
-SidebarGroup.displayName = 'SidebarGroup'
+  return (
+    <div
+      data-state={state}
+      style={{ background: 'var(--sidebar-bg)' }}
+      className={cn(
+        'group peer hidden md:flex fixed inset-y-0 left-0 z-30 flex-col border-r border-sidebar-border text-sidebar-foreground overflow-y-auto overflow-x-hidden',
+        'transition-[width] duration-150 ease-linear',
+        state === 'expanded' ? 'w-[var(--sidebar-width)]' : 'w-[var(--sidebar-width-icon)]',
+        className
+      )}
+      {...props}
+    >
+      {children}
+    </div>
+  )
+}
 
-const SidebarGroupLabel = React.forwardRef<HTMLDivElement, React.ComponentProps<'div'>>(
-  ({ className, ...props }, ref) => {
-    return (
-      <div
-        ref={ref}
-        className={cn('px-2 text-xs font-medium text-sidebar-foreground/70', className)}
-        {...props}
-      />
-    )
-  }
-)
-SidebarGroupLabel.displayName = 'SidebarGroupLabel'
+function SidebarTrigger ({ className, onClick, ...props }: React.ComponentProps<'button'>) {
+  const { toggleSidebar, isMobile, openMobile, setOpenMobile } = useSidebar()
 
-const SidebarGroupContent = React.forwardRef<HTMLDivElement, React.ComponentProps<'div'>>(
-  ({ className, ...props }, ref) => {
-    return <div ref={ref} className={cn('w-full text-sm', className)} {...props} />
-  }
-)
-SidebarGroupContent.displayName = 'SidebarGroupContent'
+  return (
+    <button
+      onClick={(event) => {
+        onClick?.(event)
+        if (isMobile) {
+          setOpenMobile(!openMobile)
+        } else {
+          toggleSidebar()
+        }
+      }}
+      className={cn(
+        'inline-flex items-center justify-center rounded-md p-2 cursor-pointer',
+        'text-sidebar-foreground hover:bg-sidebar-accent hover:text-sidebar-accent-foreground',
+        'focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2',
+        className
+      )}
+      {...props}
+    >
+      <PanelLeft className="h-5 w-5" />
+      <span className="sr-only">Toggle Sidebar</span>
+    </button>
+  )
+}
 
-const SidebarMenu = React.forwardRef<HTMLUListElement, React.ComponentProps<'ul'>>(
-  ({ className, ...props }, ref) => {
-    return <ul ref={ref} className={cn('flex w-full min-w-0 flex-col gap-1', className)} {...props} />
-  }
-)
-SidebarMenu.displayName = 'SidebarMenu'
+function SidebarHeader ({ className, ...props }: React.ComponentProps<'div'>) {
+  return <div className={cn('flex flex-col gap-2 p-2 overflow-hidden', className)} {...props} />
+}
 
-const SidebarMenuItem = React.forwardRef<HTMLLIElement, React.ComponentProps<'li'>>(
-  ({ className, ...props }, ref) => {
-    return <li ref={ref} className={cn('group/menu-item relative', className)} {...props} />
-  }
-)
-SidebarMenuItem.displayName = 'SidebarMenuItem'
+function SidebarFooter ({ className, ...props }: React.ComponentProps<'div'>) {
+  return <div className={cn('flex flex-col gap-2 p-2 overflow-hidden', className)} {...props} />
+}
+
+function SidebarContent ({ className, ...props }: React.ComponentProps<'div'>) {
+  return (
+    <div
+      className={cn('flex min-h-0 flex-1 flex-col gap-2 overflow-auto', className)}
+      {...props}
+    />
+  )
+}
+
+function SidebarGroup ({ className, ...props }: React.ComponentProps<'div'>) {
+  return <div className={cn('relative flex w-full min-w-0 flex-col p-2', className)} {...props} />
+}
+
+function SidebarGroupLabel ({ className, ...props }: React.ComponentProps<'div'>) {
+  return (
+    <div
+      className={cn('px-2 text-xs font-medium text-sidebar-foreground/70', className)}
+      {...props}
+    />
+  )
+}
+
+function SidebarGroupContent ({ className, ...props }: React.ComponentProps<'div'>) {
+  return <div className={cn('w-full text-sm', className)} {...props} />
+}
+
+function SidebarMenu ({ className, ...props }: React.ComponentProps<'ul'>) {
+  return <ul className={cn('flex w-full min-w-0 flex-col gap-1', className)} {...props} />
+}
+
+function SidebarMenuItem ({ className, ...props }: React.ComponentProps<'li'>) {
+  return <li className={cn('group/menu-item relative', className)} {...props} />
+}
 
 const sidebarMenuButtonVariants = cva(
   'peer/menu-button flex w-full items-center gap-2.5 overflow-hidden rounded-md px-3 py-2 text-left text-sm outline-none ring-sidebar-ring transition-[width,height,padding] hover:bg-sidebar-accent hover:text-sidebar-accent-foreground focus-visible:ring-2 active:bg-sidebar-accent active:text-sidebar-accent-foreground disabled:pointer-events-none disabled:opacity-50 cursor-pointer group-has-[[data-sidebar=menu-action]]/menu-item:pr-8',
@@ -304,14 +271,20 @@ const sidebarMenuButtonVariants = cva(
   }
 )
 
-const SidebarMenuButton = React.forwardRef<
-  HTMLButtonElement,
-  React.ComponentProps<'button'> & {
-    render?: React.ReactElement
-    isActive?: boolean
-    tooltip?: string | React.ComponentProps<'div'>
-  } & VariantProps<typeof sidebarMenuButtonVariants>
->(({ render, isActive = false, variant = 'default', size = 'default', tooltip, className, ...props }, ref) => {
+function SidebarMenuButton ({
+  render,
+  isActive = false,
+  variant = 'default',
+  size = 'default',
+  tooltip,
+  className,
+  ref,
+  ...props
+}: React.ComponentProps<'button'> & {
+  render?: React.ReactElement
+  isActive?: boolean
+  tooltip?: string | React.ComponentProps<'div'>
+} & VariantProps<typeof sidebarMenuButtonVariants>) {
   const { state } = useSidebar()
 
   const button = useRender({
@@ -321,9 +294,8 @@ const SidebarMenuButton = React.forwardRef<
       {
         'data-sidebar': 'menu-button',
         'data-active': isActive,
-        // Active item is a raised pill (gradient bg + soft shadow) with a cobalt
-        // accent rail — the design's signature selected state. The bg is a
-        // gradient, so it must be applied as a background-image via inline style.
+        // The active item is a raised pill with a gradient background, a soft shadow and a cobalt
+        // accent rail. The gradient is a background image, which the inline style sets.
         style: isActive
           ? { background: 'var(--sidebar-active-bg)', boxShadow: 'var(--sidebar-active-shadow)' }
           : undefined,
@@ -345,16 +317,18 @@ const SidebarMenuButton = React.forwardRef<
   }
 
   return button
-})
-SidebarMenuButton.displayName = 'SidebarMenuButton'
+}
 
-const SidebarMenuAction = React.forwardRef<
-  HTMLButtonElement,
-  React.ComponentProps<'button'> & {
-    render?: React.ReactElement
-    showOnHover?: boolean
-  }
->(({ className, render, showOnHover = false, ...props }, ref) => {
+function SidebarMenuAction ({
+  className,
+  render,
+  showOnHover = false,
+  ref,
+  ...props
+}: React.ComponentProps<'button'> & {
+  render?: React.ReactElement
+  showOnHover?: boolean
+}) {
   return useRender({
     defaultTagName: 'button',
     render,
@@ -374,38 +348,34 @@ const SidebarMenuAction = React.forwardRef<
     ),
     ref,
   })
-})
-SidebarMenuAction.displayName = 'SidebarMenuAction'
+}
 
-const SidebarMenuSub = React.forwardRef<HTMLUListElement, React.ComponentProps<'ul'>>(
-  ({ className, ...props }, ref) => {
-    return (
-      <ul
-        ref={ref}
-        data-sidebar="menu-sub"
-        className={cn('mx-3.5 flex min-w-0 translate-x-px flex-col gap-1 border-l border-sidebar-border px-2.5 py-0.5', className)}
-        {...props}
-      />
-    )
-  }
-)
-SidebarMenuSub.displayName = 'SidebarMenuSub'
+function SidebarMenuSub ({ className, ...props }: React.ComponentProps<'ul'>) {
+  return (
+    <ul
+      data-sidebar="menu-sub"
+      className={cn('mx-3.5 flex min-w-0 translate-x-px flex-col gap-1 border-l border-sidebar-border px-2.5 py-0.5', className)}
+      {...props}
+    />
+  )
+}
 
-const SidebarMenuSubItem = React.forwardRef<HTMLLIElement, React.ComponentProps<'li'>>(
-  ({ ...props }, ref) => {
-    return <li ref={ref} {...props} />
-  }
-)
-SidebarMenuSubItem.displayName = 'SidebarMenuSubItem'
+function SidebarMenuSubItem (props: React.ComponentProps<'li'>) {
+  return <li {...props} />
+}
 
-const SidebarMenuSubButton = React.forwardRef<
-  HTMLAnchorElement,
-  React.ComponentProps<'a'> & {
-    render?: React.ReactElement
-    size?: 'sm' | 'md'
-    isActive?: boolean
-  }
->(({ render, size = 'md', isActive, className, ...props }, ref) => {
+function SidebarMenuSubButton ({
+  render,
+  size = 'md',
+  isActive,
+  className,
+  ref,
+  ...props
+}: React.ComponentProps<'a'> & {
+  render?: React.ReactElement
+  size?: 'sm' | 'md'
+  isActive?: boolean
+}) {
   return useRender({
     defaultTagName: 'a',
     render,
@@ -426,8 +396,7 @@ const SidebarMenuSubButton = React.forwardRef<
     ),
     ref,
   })
-})
-SidebarMenuSubButton.displayName = 'SidebarMenuSubButton'
+}
 
 export {
   Sidebar,
