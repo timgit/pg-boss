@@ -175,38 +175,39 @@ After `stop({ close: false })` the event fires while the connection pool is stil
 
 ## `listening`
 
-Emitted when the [`LISTEN/NOTIFY`](./workers.md#low-latency-dispatch-with-listen-notify) listener is established by `start()` or by a retry after it failed. `attempts` counts the attempts since `start()`. A value above 1 means the listener recovered from a [`listen_notify_unavailable`](#warning-types) warning. Workers on notify-enabled queues then wait on NOTIFY and poll only at `notifyPollingIntervalSeconds`. A listener that drops later reconnects on its own and emits [`listenerDisconnected`](#listenerdisconnected) and [`listenerReconnected`](#listenerreconnected) instead.
+Emitted when the [`LISTEN/NOTIFY`](./workers.md#low-latency-dispatch-with-listen-notify) listener is established by `start()`, by a retry after it failed, or by a reconnect after it dropped. Workers on notify-enabled queues then wait on NOTIFY and poll only at `notifyPollingIntervalSeconds`. After a reconnect they also fetch right away, to pick up jobs whose notifications were missed.
+
+The payload has these properties:
+
+* `attempts`: how many attempts since `start()` it took to establish the listener. A value above 1 means it recovered from a [`listen_notify_unavailable`](#warning-types) warning. A reconnect doesn't change it.
+* `reconnected`: `true` after a reconnect, and `false` the first time the listener is established after `start()`.
+
+## `notListening`
+
+Emitted when an established [`LISTEN/NOTIFY`](./workers.md#low-latency-dispatch-with-listen-notify) listener loses its connection. It fires once per outage and has no payload. pg-boss retries the connection with backoff (1 second doubling to 30) and emits [`listening`](#listening) once it succeeds. Until then, workers on notify-enabled queues find jobs by polling at `notifyPollingIntervalSeconds`.
 
 ```js
-boss.on('listening', ({ attempts }) => {
-  if (attempts > 1) logger.info(`LISTEN/NOTIFY listener established after ${attempts} attempts`)
-})
-```
+let lostAt
 
-## `listenerDisconnected`
-
-Emitted when an established [`LISTEN/NOTIFY`](./workers.md#low-latency-dispatch-with-listen-notify) listener loses its connection. It fires once per outage and has no payload. pg-boss retries the connection with backoff (1 second doubling to 30). Until it succeeds, workers on notify-enabled queues find jobs by polling at `notifyPollingIntervalSeconds`.
-
-The connection failure itself is also emitted as an [`error`](#error). `stop()` closes the listener without emitting this event.
-
-This event and `listenerReconnected` need a connection that reports the loss. The built-in connection pool does. The Bun adapter reconnects without reporting it, and neither event fires there. A custom `db` adapter reports it by calling the `onDisconnect` argument of `listen`.
-
-## `listenerReconnected`
-
-Emitted once `LISTEN` succeeds again after [`listenerDisconnected`](#listenerdisconnected). It has no payload. Workers on notify-enabled queues fetch right away to pick up jobs whose notifications were missed.
-
-```js
-let disconnectedAt
-
-boss.on('listenerDisconnected', () => {
-  disconnectedAt = Date.now()
+boss.on('notListening', () => {
+  lostAt = Date.now()
   logger.warn('LISTEN/NOTIFY listener lost, polling until it reconnects')
 })
 
-boss.on('listenerReconnected', () => {
-  logger.info(`LISTEN/NOTIFY listener back after ${Date.now() - disconnectedAt}ms`)
+boss.on('listening', ({ attempts, reconnected }) => {
+  if (reconnected && lostAt) logger.info(`LISTEN/NOTIFY listener back after ${Date.now() - lostAt}ms`)
+  else if (attempts > 1) logger.info(`LISTEN/NOTIFY listener established after ${attempts} attempts`)
 })
 ```
+
+The connection failure itself is also emitted as an [`error`](#error). Two cases don't emit `notListening`:
+
+* A listener that fails to start emits a [`listen_notify_unavailable`](#warning-types) warning instead.
+* `stop()` closes the listener and emits neither event, even during an outage. To close an alert, also listen for [`stopped`](#stopped).
+
+A `notListening` and `listening` pair that repeats every few seconds means the connection doesn't hold its `LISTEN`, as through PgBouncer in transaction or statement pooling mode. Connect pg-boss without the pooler, or turn [`useListenNotify`](./constructor.md#uselistennotify) off.
+
+`notListening` needs a connection that reports the loss. pg-boss's built-in connection does. The Bun adapter reconnects without reporting it. There, `notListening` never fires and `listening` fires on each reconnect. A custom `db` adapter reports the loss by calling the `onDisconnect` argument of `listen`.
 
 ## `bam`
 

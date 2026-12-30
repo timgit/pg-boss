@@ -18,8 +18,7 @@ export type Events = {
   bam: 'bam',
   flow: 'flow',
   listening: 'listening',
-  listenerDisconnected: 'listenerDisconnected',
-  listenerReconnected: 'listenerReconnected'
+  notListening: 'notListening'
 }
 
 export interface IDatabase {
@@ -31,7 +30,7 @@ export interface IDatabase {
    * Must invoke `onReconnect` after each successful (re)subscribe so missed notifications
    * can be recovered. Returns a handle whose `close()` tears down the listener.
    * Call `onDisconnect` when an established subscription is lost. An adapter that cannot detect
-   * the loss leaves it uncalled, and `listenerDisconnected` and `listenerReconnected` don't fire.
+   * the loss leaves it uncalled, and `notListening` doesn't fire.
    */
   listen?(channel: string, onNotification: (payload: string) => void, onReconnect: () => void, onDisconnect?: () => void): Promise<ListenHandle>;
   /**
@@ -2124,16 +2123,20 @@ export interface BamEvent {
 }
 
 export interface ListeningEvent {
-  /** How many attempts since `start()` it took to establish the listener. 1 means the first attempt succeeded. */
+  /**
+   * How many attempts since `start()` it took to establish the listener. 1 means the first attempt succeeded.
+   * A reconnect doesn't change it.
+   */
   attempts: number
+  /** Whether the listener was established before and has reconnected. */
+  reconnected: boolean
 }
 
 export type PgBossEventMap = {
   error: [error: Error]
   warning: [warning: Warning]
   listening: [data: ListeningEvent]
-  listenerDisconnected: []
-  listenerReconnected: []
+  notListening: []
   wip: [data: WipData[]]
   stopped: []
   bam: [data: BamEvent]

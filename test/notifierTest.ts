@@ -183,7 +183,7 @@ describe('notifier', function () {
 
     await notifier.start()
 
-    expect(listening).toEqual([{ attempts: 1 }])
+    expect(listening).toEqual([{ attempts: 1, reconnected: false }])
 
     await notifier.stop()
   })
@@ -232,7 +232,7 @@ describe('notifier', function () {
     // Warned once, on the first failure, not on every retry.
     expect(warnings).toHaveLength(1)
     expect(warnings[0].data.error).toBe('connection refused')
-    expect(listening).toEqual([{ attempts: 4 }])
+    expect(listening).toEqual([{ attempts: 4, reconnected: false }])
 
     // Established: nothing further is scheduled.
     await clock.tick(60000)
@@ -323,31 +323,67 @@ describe('notifier', function () {
     pending[1]({ close: async () => {} })
     await restarted
 
-    expect(listening).toEqual([{ attempts: 1 }])
+    expect(listening).toEqual([{ attempts: 1, reconnected: false }])
     expect(notifier.available).toBe(true)
 
     await notifier.stop()
   })
 
-  it('emits one disconnect and one reconnect per outage', async function () {
+  it('emits notListening once per outage, and listening when it ends', async function () {
     const { db, session } = listeningDb()
     const notifier = new Notifier(db, fakeManager, config)
     const seen = recordConnectionEvents(notifier)
 
     await notifier.start()
-    expect(seen).toEqual([]) // the initial subscribe is reported by `listening`
+    const established = ['listening', { attempts: 1, reconnected: false }]
+    const back = ['listening', { attempts: 1, reconnected: true }]
+    expect(seen).toEqual([established]) // once, though the initial subscribe also calls onReconnect
 
     session.onDisconnect()
     session.onDisconnect() // a reconnect attempt that failed during the same outage
-    expect(seen).toEqual(['listenerDisconnected'])
+    expect(seen).toEqual([established, ['notListening']])
 
     session.onReconnect()
-    session.onReconnect()
-    expect(seen).toEqual(['listenerDisconnected', 'listenerReconnected'])
+    expect(seen).toEqual([established, ['notListening'], back])
 
     session.onDisconnect()
     session.onReconnect()
-    expect(seen).toEqual(['listenerDisconnected', 'listenerReconnected', 'listenerDisconnected', 'listenerReconnected'])
+    expect(seen).toEqual([established, ['notListening'], back, ['notListening'], back])
+
+    await notifier.stop()
+  })
+
+  it('emits listening on a reconnect whose loss the adapter did not report', async function () {
+    const { db, session } = listeningDb()
+    const notifier = new Notifier(db, fakeManager, config)
+    const seen = recordConnectionEvents(notifier)
+
+    await notifier.start()
+    session.onReconnect()
+    expect(seen).toEqual([['listening', { attempts: 1, reconnected: false }], ['listening', { attempts: 1, reconnected: true }]])
+
+    await notifier.stop()
+  })
+
+  it('counts the attempts since start() on a reconnect too', async function () {
+    const clock = new TestClock()
+    const { db, session } = listeningDb()
+    const listen = db.listen!
+    let calls = 0
+    db.listen = async (...args) => {
+      if (++calls === 1) throw new Error('connection refused')
+      return listen(...args)
+    }
+    const notifier = new Notifier(db, fakeManager, { schema: 'pgboss', clock } as any)
+    notifier.on('warning', () => {})
+    const seen = recordConnectionEvents(notifier)
+
+    await notifier.start()
+    await clock.tick(1000)
+    await flush()
+    session.onDisconnect()
+    session.onReconnect()
+    expect(seen).toEqual([['listening', { attempts: 2, reconnected: false }], ['notListening'], ['listening', { attempts: 2, reconnected: true }]])
 
     await notifier.stop()
   })
@@ -361,7 +397,8 @@ describe('notifier', function () {
     await notifier.stop()
     session.onDisconnect()
     session.onReconnect()
-    expect(seen).toEqual([])
+    const established = ['listening', { attempts: 1, reconnected: false }]
+    expect(seen).toEqual([established])
 
     // stop() during an outage: the reconnect that lands afterwards is not reported, and a new
     // start() does not inherit the outage.
@@ -371,8 +408,7 @@ describe('notifier', function () {
     await notifier.stop()
     await notifier.start()
     staleReconnect()
-    session.onReconnect()
-    expect(seen).toEqual(['listenerDisconnected'])
+    expect(seen).toEqual([established, established, ['notListening'], established])
 
     await notifier.stop()
   })
@@ -385,14 +421,14 @@ describe('notifier', function () {
 
     const errors: any[] = []
     notifier.on('error', e => errors.push(e.message))
-    notifier.on('listenerDisconnected', () => { throw new Error('disconnected listener') })
-    notifier.on('listenerReconnected', () => { throw new Error('reconnected listener') })
+    notifier.on('notListening', () => { throw new Error('notListening listener') })
+    notifier.on('listening', ({ reconnected }) => { if (reconnected) throw new Error('listening listener') })
 
     await notifier.start()
 
     expect(() => session.onDisconnect()).not.toThrow()
     expect(() => session.onReconnect()).not.toThrow()
-    expect(errors).toEqual(['disconnected listener', 'reconnected listener'])
+    expect(errors).toEqual(['notListening listener', 'listening listener'])
     expect(fetches).toBe(2)
 
     await notifier.stop()
@@ -415,9 +451,9 @@ function listeningDb () {
 }
 
 function recordConnectionEvents (notifier: Notifier) {
-  const seen: string[] = []
-  for (const event of ['listenerDisconnected', 'listenerReconnected']) {
-    notifier.on(event, () => seen.push(event))
+  const seen: unknown[][] = []
+  for (const event of ['listening', 'notListening']) {
+    notifier.on(event, (...args) => seen.push([event, ...args]))
   }
   return seen
 }

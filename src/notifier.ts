@@ -9,8 +9,7 @@ const events = {
   error: 'error',
   warning: 'warning',
   listening: 'listening',
-  listenerDisconnected: 'listenerDisconnected',
-  listenerReconnected: 'listenerReconnected'
+  notListening: 'notListening'
 }
 
 // Owns the LISTEN/NOTIFY listener lifecycle. A NOTIFY is only ever a latency hint: it
@@ -97,14 +96,16 @@ class Notifier extends EventEmitter implements types.EventsMixin {
         payload => this.#manager.notifyQueue(payload),
         () => {
           this.#manager.forceFetchLnWorkers()
-          if (!disconnected || !current()) return
+          // The first subscribe calls this before there is a handle, and is reported below. Later calls
+          // are reconnects. An adapter that can't detect the loss (Bun) reports only those.
+          if (!this.#handle || !current()) return
           disconnected = false
-          this.#emitConnectionEvent(events.listenerReconnected)
+          this.#emitConnectionEvent(events.listening, { attempts: this.#attempts, reconnected: true })
         },
         () => {
           if (disconnected || !current()) return
           disconnected = true
-          this.#emitConnectionEvent(events.listenerDisconnected)
+          this.#emitConnectionEvent(events.notListening)
         }
       )
     } catch (err: any) {
@@ -134,14 +135,14 @@ class Notifier extends EventEmitter implements types.EventsMixin {
     }
 
     this.#handle = handle
-    this.emit(events.listening, { attempts: this.#attempts })
+    this.emit(events.listening, { attempts: this.#attempts, reconnected: false })
   }
 
   // The db adapter calls this from its reconnect logic, where a throw from an event listener would
   // read as a failed connection. It is emitted as an error instead.
-  #emitConnectionEvent (event: string) {
+  #emitConnectionEvent (event: string, data?: types.ListeningEvent) {
     try {
-      this.emit(event)
+      this.emit(event, ...(data ? [data] : []))
     } catch (err) {
       this.emit(events.error, err)
     }
