@@ -231,7 +231,7 @@ class Bam extends EventEmitter implements types.EventsMixin {
       // that was due and found the row locked comes back sooner. See ClaimTimer.
       if (!claimed && claimTaken(rows[0]?.due)) {
         this.#pollTimer?.retry()
-        const locked = await this.#versionRow.blocked('bam')
+        const locked = await this.#versionRow.blocked('bam', this.#config.bamIntervalSeconds)
         if (locked && !this.#stopped) this.emit(events.error, locked)
       } else {
         this.#versionRow.clear('bam')

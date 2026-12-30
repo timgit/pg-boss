@@ -123,7 +123,7 @@ class Navigator extends EventEmitter implements types.EventsMixin {
       // that was due and found the row locked comes back sooner. See ClaimTimer.
       if (!claimed && claimTaken(rows[0]?.due)) {
         this.#pollTimer?.retry()
-        const locked = await this.#versionRow.blocked('flow')
+        const locked = await this.#versionRow.blocked('flow', this.#config.flowIntervalSeconds)
         if (locked && !this.#stopped) this.emit(events.error, locked)
       } else {
         this.#versionRow.clear('flow')

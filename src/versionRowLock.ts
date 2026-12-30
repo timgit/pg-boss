@@ -32,13 +32,18 @@ export class VersionRowLock {
     if (this.#blockedSince.size === 0) this.#reportedAt = null
   }
 
-  /** The pass was due and found the row locked. Resolves with an error when it is time to report it. */
-  async blocked (pass: VersionRowPass): Promise<VersionRowLockedError | null> {
+  /**
+   * The pass was due and found the row locked. Resolves with an error when it is time to report it.
+   *
+   * A pass on a long interval can be late by that much before it matters, and names its interval. Cron
+   * doesn't, because it only looks back 60 seconds.
+   */
+  async blocked (pass: VersionRowPass, intervalSeconds = 0): Promise<VersionRowLockedError | null> {
     const now = this.#clock.now()
     const since = this.#blockedSince.get(pass) ?? now
     this.#blockedSince.set(pass, since)
 
-    if (now - since < REPORT_AFTER_MS) return null
+    if (now - since < Math.max(REPORT_AFTER_MS, intervalSeconds * 1000)) return null
     if (this.#reportedAt !== null && now - this.#reportedAt < REPORT_EVERY_MS) return null
 
     // Before the query, because the other passes ask while it runs.

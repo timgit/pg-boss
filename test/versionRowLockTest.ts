@@ -40,6 +40,33 @@ describe('version row lock', function () {
     expect(await lock.blocked('flow')).toMatchObject({ blockedSeconds: 90 })
   })
 
+  it('waits for the interval of a pass when that is longer than 30 seconds', async function () {
+    const { lock, advance } = tracker()
+
+    await lock.blocked('flow', 3600)
+    advance(3599)
+    expect(await lock.blocked('flow', 3600)).toBeNull()
+    advance(1)
+    expect(await lock.blocked('flow', 3600)).toMatchObject({ passes: ['flow'], blockedSeconds: 3600 })
+
+    const short = tracker()
+    await short.lock.blocked('flow', 5)
+    short.advance(29)
+    expect(await short.lock.blocked('flow', 5)).toBeNull()
+    short.advance(1)
+    expect(await short.lock.blocked('flow', 5)).not.toBeNull()
+  })
+
+  it('reports a pass on a long interval with cron, which waits for 30 seconds', async function () {
+    const { lock, advance } = tracker()
+
+    await lock.blocked('cron')
+    await lock.blocked('flow', 3600)
+    advance(30)
+    expect(await lock.blocked('flow', 3600)).toBeNull()
+    expect(await lock.blocked('cron')).toMatchObject({ passes: ['cron', 'flow'], blockedSeconds: 30 })
+  })
+
   it('starts over once every pass got through', async function () {
     const { lock, advance } = tracker()
 

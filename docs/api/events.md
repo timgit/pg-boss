@@ -18,7 +18,13 @@ boss.on('error', error => logger.error(error));
 
 ### Version row locked
 
-pg-boss keeps the times of its background passes on the one row of the `version` table in its schema. Its cron, flow and BAM passes each update that row before they run. On PostgreSQL, a pass that finds the row locked by another session tries again every second. When a pass has been blocked for 30 seconds, pg-boss emits an `error` with the code `PGBOSS_VERSION_ROW_LOCKED`. It repeats the error once a minute while the lock lasts. Each instance emits its own.
+pg-boss keeps the times of its background passes on the one row of the `version` table in its schema. Its cron, flow and BAM passes each update that row before they run. On PostgreSQL, a pass that finds the row locked by another session tries again every second. When a pass has been blocked for too long, pg-boss emits an `error` with the code `PGBOSS_VERSION_ROW_LOCKED`. It repeats the error once a minute while the lock lasts. Each instance emits its own.
+
+| Pass | Blocked for |
+|---|---|
+| `cron` | 30 seconds |
+| `flow` | 30 seconds, or `flowIntervalSeconds` when that is longer |
+| `bam` | 30 seconds, or `bamIntervalSeconds` when that is longer (60 seconds by default) |
 
 The usual cause is a transaction that touched the `version` table and was left open, such as one in a database console. While it lasts, scheduled jobs aren't sent and the children of completed flow jobs stay blocked. Index builds that a migration left to run don't start. Sending and fetching jobs isn't affected.
 

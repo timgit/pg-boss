@@ -1854,7 +1854,7 @@ export interface VersionRowLockHolder {
 }
 
 /**
- * The `error` emitted when another session has kept background passes off the version row for 30 seconds.
+ * The `error` emitted when another session keeps background passes off the version row, after 30 seconds by default.
  * @see https://pgboss.io/api/events#version-row-locked
  */
 export interface VersionRowLockedError extends Error {
