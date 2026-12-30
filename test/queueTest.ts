@@ -365,6 +365,19 @@ describe('queues', function () {
       }
     })
 
+    // Deleting a queue's row reads every partition for the dead letter foreign key, so a delete that locks
+    // its own table before it waits for its turn would deadlock with the one ahead of it.
+    it('deletes two queues at once without a deadlock', async function () {
+      await partitioned()
+      const names = [`${ctx.schema}-a`, `${ctx.schema}-b`]
+
+      for (let round = 0; round < 5; round++) {
+        for (const name of names) await ctx.boss!.createQueue(name, { partition: true })
+        await Promise.all(names.map(name => ctx.boss!.deleteQueue(name)))
+        expect(await ctx.boss!.getQueues(names)).toEqual([])
+      }
+    })
+
     // Against a dropped table they would fail on every poll and hold the commands queued after them.
     it('removes the BAM commands for its table that have not completed', async function () {
       const table = await partitioned()
@@ -543,6 +556,35 @@ describe('queues', function () {
     // A truncate reports no count, and pg-boss does not count to find one.
     expect(await ctx.boss.deleteAllJobs(ctx.schema)).toBeNull()
     await ctx.boss.deleteQueue(ctx.schema)
+  })
+
+  // An application's own db runs each statement by itself, with no transaction around them.
+  helper.itPostgresOnly('should truncate a partitioned queue and release its flow children on a custom db', async function () {
+    const pool = await helper.getDb()
+    const db = { executeSql: (text: string, values?: unknown[]) => pool.executeSql(text, values) }
+    const childQueue = `${ctx.schema}_child`
+
+    try {
+      ctx.boss = await helper.start({ ...ctx.bossConfig, noDefault: true, db })
+      await ctx.boss.createQueue(ctx.schema, { partition: true })
+      await ctx.boss.createQueue(childQueue)
+
+      const flow = await ctx.boss.flow([
+        { ref: 'parent', name: ctx.schema },
+        { ref: 'child', name: childQueue, dependsOn: ['parent'] }
+      ])
+
+      await ctx.boss.fetch(ctx.schema)
+      await ctx.boss.complete(ctx.schema, flow.parent)
+      expect(await ctx.boss.deleteAllJobs(ctx.schema)).toBeNull()
+
+      expect(await ctx.boss.getJobById(ctx.schema, flow.parent)).toBeNull()
+      const [child] = await ctx.boss.fetch(childQueue)
+      expect(child?.id).toBe(flow.child)
+    } finally {
+      await ctx.boss?.stop({ graceful: false })
+      await pool.close()
+    }
   })
 
   it('should say how many jobs a delete removed', async function () {

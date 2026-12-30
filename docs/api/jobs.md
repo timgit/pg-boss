@@ -66,7 +66,7 @@ Creates a new job and returns the job id.
 
 * **retentionSeconds**, number
 
-  Default: 14 days. How many seconds a job can stay in created or retry state before it's deleted, counted from when it may start (`startAfter`). A retry, `retry()`, `resume()` and an `update()` that changes `startAfter` each start the count again from the job's new start time. A job sent 30 days ahead with the default retention is kept until 14 days after its start time. Must be >=1.
+  Default: 14 days. How many seconds a job can stay in created or retry state before it's deleted, counted from when it may start (`startAfter`). A retry, `retry()`, `resume()`, an `update()` that changes `startAfter` and a [flow](#flow-jobs-options) releasing the job each start the count again from the job's new start time. A job sent 30 days ahead with the default retention is kept until 14 days after its start time. Must be >=1.
 
 * **deleteAfterSeconds**, int
 
@@ -170,7 +170,7 @@ These options throttle jobs to one per time slot. You set them when sending, bec
 
 For example, if you set `singletonSeconds` to 60 and send 2 jobs within the same minute, only the first is accepted and resolves a job id. The second resolves `null`.
 
-When a job is throttled and `singletonNextSlot` is true, pg-boss schedules the job to run after the current time slot. For example, `sendDebounced()` sets this option to true.
+When a job is throttled and `singletonNextSlot` is true, pg-boss schedules the job to run after the current time slot. For example, `sendDebounced()` sets this option to true. A job whose `startAfter` is later than that waits for its `startAfter`.
 
 As with queue policies, the throttle allows one job per `singletonKey` within the time slot.
 
@@ -276,6 +276,8 @@ You can update these fields:
 * `deadLetter`
 * `heartbeatSeconds`
 * `group`
+
+`group` is replaced as a whole. A group without a `tier` clears the job's tier.
 
 The job always keeps its `singletonKey` and `singletonOn` (throttle slot). To change only options and keep the payload, pass `undefined` for `data`. Passing `null` clears the payload.
 
@@ -561,7 +563,7 @@ await Promise.allSettled(jobs.map(async job => {
 Deletes a job by id. Accepts a fetched job in place of its id, which only deletes the attempt that was fetched (see [passing jobs instead of ids](#passing-jobs-instead-of-ids)).
 
 > [!NOTE]
-> `deleteJob()` supports a "fetch then delete" workflow like SQS's. Everything works out of the box because workers don't delete jobs by default. Throttling and debouncing in particular need jobs to exist to enforce a unique constraint. For example, if you debounce a queue to "only allow 1 job per hour", deleting jobs after processing reopens that time slot and breaks your throttling policy.
+> `deleteJob()` supports a "fetch then delete" workflow like SQS's. Everything works out of the box because workers don't delete jobs by default. Throttling and debouncing in particular need jobs to exist to enforce a unique constraint. For example, if you debounce a queue to "only allow 1 job per hour", deleting jobs after processing reopens that time slot and breaks your throttling policy. Flow parents need `complete()` instead, because deleting an unfinished parent leaves its children blocked.
 
 ```js
 const [job] = await boss.fetch('email-send')
@@ -831,7 +833,9 @@ Marks a job as failed. The job can be active or still queued (`created` or `retr
 
 Resolves with `{ jobs, requested, affected }`, as [`complete()`](#complete-name-id-data-options) does. A job that is already completed, cancelled or failed, an id with no job in this queue, or a fetched job whose claim lapsed does not reject the promise. `affected` is then lower than `requested`.
 
-`data` is stored as the job's output and accepts a value of any type, such as the error a `catch` block receives. An `Error` is stored with its name, message and stack. A plain object is stored as it is, with any `Date` inside it as an ISO string. An array, a string, a number, or an object whose `toJSON()` returns a string or a number (such as a `Date` or a `URL`) is stored as `{ value }`. A `Map` or a `Set` loses its entries and is stored as `{}`. `null`, `undefined` or a function leaves the output empty.
+On a `key_strict_fifo` queue, a queued job stays queued while another job with its `singletonKey` is active, in retry or failed, and isn't counted in `affected`.
+
+`data` is stored as the job's output and accepts a value of any type, such as the error a `catch` block receives. An `Error` is stored with its name, message and stack. A plain object is stored as it is, with any `Date` inside it as an ISO string. An array, a string, a number, or an object whose `toJSON()` returns a string or a number (such as a `Date` or a `URL`) is stored as `{ value }`. A `Map` or a `Set` loses its entries and is stored as `{}`. Postgres can't store a NUL character or half of a surrogate pair in `jsonb`, and each is stored as `\uFFFD`. `null`, `undefined` or a function leaves the output empty.
 
 ```js
 const [job] = await boss.fetch('email-send')
@@ -855,7 +859,7 @@ const jobs = await boss.fetch('email-send', { batchSize: 10 })
 await boss.fail('email-send', jobs, { message: 'smtp outage' })
 ```
 
-Like `cancel([ids])`, this is a best-effort batch. Jobs that cannot be marked as failed are skipped, and `affected` counts the jobs that were. The promise resolves as it does for a single job.
+Like `cancel([ids])`, this is a best-effort batch. Jobs that cannot be marked as failed are skipped, and `affected` counts the jobs that were. The promise resolves as it does for a single job. On a `key_strict_fifo` queue, of the queued jobs in the batch that share a `singletonKey`, only the oldest is failed.
 
 
 ### `touch(name, id, options)`

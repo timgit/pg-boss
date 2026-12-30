@@ -536,7 +536,9 @@ for the duration of each script.
 `useListenNotify` works on **Bun 1.4.0 and later**, which is where `sql.listen()` arrived
 ([oven-sh/bun#32089](https://github.com/oven-sh/bun/pull/32089)). Bun reconnects and re-subscribes on
 its own, and reports each subscribe through the callback pg-boss uses to close the gap. The next
-fetch then picks up the work behind any notification missed while the listener was down.
+fetch then picks up the work behind any notification missed while the listener was down. Bun does not
+report the drop itself, and [`listenerDisconnected`](./api/events.md#listenerdisconnected) and
+[`listenerReconnected`](./api/events.md#listenerreconnected) are not emitted.
 
 On an earlier Bun, the adapter exposes no listener at all. pg-boss emits a
 `listen_notify_unavailable` warning and delivers by polling, which is the default and costs only

@@ -69,4 +69,22 @@ describe('retention window', function () {
 
     expect(await windowSeconds(id)).toBe(retentionSeconds)
   })
+
+  helper.itPglite('keeps the window when a flow releases a dependent job', async function () {
+    const { boss, clock } = await start()
+    const flow = await boss.flow([
+      { ref: 'parent', name: ctx.schema },
+      { ref: 'child', name: ctx.schema, options: { retentionSeconds }, dependsOn: ['parent'] }
+    ])
+
+    await boss.fetch(ctx.schema)
+    await clock.tick(60_000)
+    await boss.complete(ctx.schema, flow.parent)
+    await boss.resolveFlow()
+
+    const child = await boss.getJobById(ctx.schema, flow.child)
+    expect(child?.blocked).toBe(false)
+    expect(child?.startAfter.getTime()).toBe(clock.now())
+    expect(await windowSeconds(flow.child)).toBe(retentionSeconds)
+  })
 })

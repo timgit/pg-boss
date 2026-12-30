@@ -8,6 +8,7 @@ import {
   DialogHeader,
   DialogTitle,
 } from '~/components/ui/dialog'
+import { copyText } from '~/components/clipboard'
 import { cn } from '~/lib/utils'
 import {
   DEFAULT_JOB_COLUMNS,
@@ -36,7 +37,7 @@ export function JobColumnsEditor ({
 
   const handleCopyLink = async () => {
     const url = getShareUrl(columns)
-    await navigator.clipboard.writeText(url)
+    await copyText(url)
     setCopied(true)
     window.setTimeout(() => setCopied(false), 2000)
   }

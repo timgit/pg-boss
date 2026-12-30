@@ -418,7 +418,7 @@ function queueListConditions (
   }
 
   if (search && search.trim()) {
-    params.push(`%${search.trim()}%`)
+    params.push(`%${search.trim().replace(/[\\%_]/g, '\\$&')}%`)
     conditions.push(`name ILIKE $${params.length}`)
   }
 

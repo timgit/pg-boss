@@ -12,11 +12,11 @@ import * as plans from './plans.ts'
 import { percentile } from './latency.ts'
 import type Timekeeper from './timekeeper.ts'
 import * as timekeeper from './timekeeper.ts'
-import { delay, isConnectionError, resolveWithinSeconds, toJsonText } from './tools.ts'
+import { delay, isConnectionError, resolveWithinSeconds, toJsonText, toStorableJson } from './tools.ts'
 import * as types from './types.ts'
 import Worker from './worker.ts'
 import { JobSpy, type JobSpyInterface } from './spy.ts'
-import { persistWarning } from './warning.ts'
+import { emitWarning, persistWarning, WARNING_TYPES } from './warning.ts'
 import Telemetry, { type TraceCarrier } from './telemetry.ts'
 
 // The waits before each retry of a worker's complete() or fail() that lost its connection or a deadlock.
@@ -54,12 +54,6 @@ const DEFAULT_POOL_MAX = 10
 // deleting or redriving the found jobs wouldn't notice. Unknown keys throw instead.
 const FIND_JOBS_WHERE_FIELDS: string[] = ['id', 'singletonKey', 'data', 'state'] satisfies Array<keyof types.FindJobsWhere>
 const FIND_JOBS_TOP_LEVEL_FILTERS = ['id', 'key', 'data', 'queued'] as const
-
-const WARNING_TYPES = {
-  TRANSACTIONAL_POOL_HEADROOM: 'transactional_pool_headroom',
-  TRANSACTION_TIMEOUT_PROBE: 'transaction_timeout_probe',
-  HANDLER_OVERRUN: 'handler_overrun'
-} as const
 
 function overrunMessage (name: string, expireInSeconds: number) {
   return `a handler on queue ${name} is still running after exceeding ${expireInSeconds}s. Its jobs were failed and their signals aborted, and this worker fetches nothing until it returns. Stop the handler on job.signal.`
@@ -266,8 +260,16 @@ function brokenForeignKey (err: any): { constraint?: string, value?: string } | 
 }
 
 interface LocalGroups {
+  config: types.GroupConcurrencyConfig
   maxLimit: number
   active: ReadonlyMap<string, number> | undefined
+}
+
+// A job over its own tier's limit must not be claimed. Handing it back returns it to the head of
+// the queue, where it blocks the groups behind it.
+function localGroupTiers (config: types.GroupConcurrencyConfig | undefined, active: ReadonlyMap<string, number> | undefined): plans.FetchJobOptions['localGroupTiers'] {
+  if (!config?.tiers || !active?.size) return undefined
+  return { default: config.default, tiers: config.tiers, active: Object.fromEntries(active) }
 }
 
 // The group fetch statements return their status columns on every row, and one row with no job
@@ -1030,10 +1032,10 @@ class Manager extends EventEmitter implements types.EventsMixin {
     // worker's: its wip counts none, and a shutdown has none of its to fail.
     if (worker) worker.jobs = []
 
-    this.emit(events.warning, {
-      message: overrunMessage(name, expireInSeconds),
-      data: { type: WARNING_TYPES.HANDLER_OVERRUN, instance: this.#instanceId, queue: name, jobs: jobIds, expireInSeconds }
-    })
+    emitWarning(this, WARNING_TYPES.handler_overrun,
+      overrunMessage(name, expireInSeconds),
+      { type: WARNING_TYPES.handler_overrun, instance: this.#instanceId, queue: name, jobs: jobIds, expireInSeconds }
+    )
 
     this.#recordOverrun(name, jobIds, expireInSeconds)
 
@@ -1102,7 +1104,7 @@ class Manager extends EventEmitter implements types.EventsMixin {
       : `${count} handlers on queue ${name} kept running after exceeding their timeout of up to ${expireInSeconds}s between ${new Date(since).toISOString()} and ${new Date(until).toISOString()}. Their jobs were failed and their signals aborted, and each held its worker until it returned. Stop the handler on job.signal.`
 
     const data = {
-      type: WARNING_TYPES.HANDLER_OVERRUN,
+      type: WARNING_TYPES.handler_overrun,
       instance: this.#instanceId,
       queue: name,
       count,
@@ -1112,7 +1114,7 @@ class Manager extends EventEmitter implements types.EventsMixin {
       jobs: jobIds.slice(0, HANDLER_OVERRUN_SAMPLE_JOBS)
     }
 
-    const write = persistWarning({ emitter: this, db: this.db, schema: this.config.schema, errorEvent: events.error }, WARNING_TYPES.HANDLER_OVERRUN, message, data)
+    const write = persistWarning({ emitter: this, db: this.db, schema: this.config.schema, errorEvent: events.error }, WARNING_TYPES.handler_overrun, message, data)
       .finally(() => this.#overrunWrites.delete(write))
 
     this.#overrunWrites.add(write)
@@ -1198,10 +1200,10 @@ class Manager extends EventEmitter implements types.EventsMixin {
         if (!this.#warnedTransactionTimeoutProbe) {
           this.#warnedTransactionTimeoutProbe = true
 
-          this.emit(events.warning, {
-            message: `could not ask this server which transaction timeout it supports, or read the bound it already carries, so transactional handlers run with no database-side bound until the next probe: ${err.message}`,
-            data: { type: WARNING_TYPES.TRANSACTION_TIMEOUT_PROBE }
-          })
+          emitWarning(this, WARNING_TYPES.transaction_timeout_probe,
+            `could not ask this server which transaction timeout it supports, or read the bound it already carries, so transactional handlers run with no database-side bound until the next probe: ${err.message}`,
+            { type: WARNING_TYPES.transaction_timeout_probe }
+          )
         }
 
         return null
@@ -1566,13 +1568,18 @@ class Manager extends EventEmitter implements types.EventsMixin {
       return isNotifyActive() ? notifyInterval : interval
     }
 
-    const getNextDeferredDelay = async (): Promise<number | null> => {
+    const getNextDeferredDelay = async (since: string | null): Promise<{ delayMs: number | null, now: string | null } | null> => {
       if (!isNotifyActive()) return null
 
       const { table } = this.queues![name]
-      const { rows } = await this.db.executeSql(plans.nextDeferredStartAfter(this.config.schema, table, name))
+      const sql = plans.nextDeferredStartAfter(this.config.schema, table, name, since !== null)
+      const { rows } = await this.db.executeSql(sql, since !== null ? [since] : [])
       const raw = rows[0]?.delayMs
-      return raw == null ? null : Number(raw)
+      const now = rows[0]?.now
+      return {
+        delayMs: raw == null ? null : Number(raw),
+        now: typeof now === 'string' ? now : null
+      }
     }
 
     const createWorker = (workerId: string, workId: string) => {
@@ -1581,7 +1588,7 @@ class Manager extends EventEmitter implements types.EventsMixin {
           ? this.#getGroupsAtLocalCapacity(name)
           : undefined
         const localGroups = localGroupConcurrency != null
-          ? { maxLimit: this.#localGroupMaxLimit.get(name)!, active: this.#localGroupActive.get(name) }
+          ? { config: this.#localGroupConfig.get(name)!, maxLimit: this.#localGroupMaxLimit.get(name)!, active: this.#localGroupActive.get(name) }
           : undefined
         return this.#fetch<ReqData>(name, { batchSize, includeMetadata, priority, orderByCreatedOn, groupConcurrency, ignoreGroups, minPriority, maxPriority }, localGroups)
       }
@@ -1748,10 +1755,10 @@ class Manager extends EventEmitter implements types.EventsMixin {
 
     if (pinned < max) return
 
-    this.emit(events.warning, {
-      message: `transactional workers can hold ${pinned} of this pool's ${max} connections while their handlers run, leaving nothing for fetches, failures, or maintenance. Raise max above ${pinned}, or lower localConcurrency.`,
-      data: { type: WARNING_TYPES.TRANSACTIONAL_POOL_HEADROOM, max, transactionalWorkers: pinned }
-    })
+    emitWarning(this, WARNING_TYPES.transactional_pool_headroom,
+      `transactional workers can hold ${pinned} of this pool's ${max} connections while their handlers run, leaving nothing for fetches, failures, or maintenance. Raise max above ${pinned}, or lower localConcurrency.`,
+      { type: WARNING_TYPES.transactional_pool_headroom, max, transactionalWorkers: pinned }
+    )
   }
 
   private addWorker (worker: Worker<any>) {
@@ -2224,8 +2231,10 @@ class Manager extends EventEmitter implements types.EventsMixin {
       throw new Error(`${plans.QUEUE_POLICIES.key_strict_fifo} queues require a singletonKey`)
     }
 
-    const sql = plans.insertJobs(this.config.schema, { table, name, returnId: true, notify: this.#notifyEnabled(notify) })
-    const insert = () => db.executeSql(sql, [JSON.stringify([job])]).catch(err => this.#rethrowInsertError(err, [name], !wrapper))
+    const insert = (minDelay?: number) => {
+      const sql = plans.insertJobs(this.config.schema, { table, name, returnId: true, notify: this.#notifyEnabled(notify), minDelay })
+      return db.executeSql(sql, [JSON.stringify([job])]).catch(err => this.#rethrowInsertError(err, [name], !wrapper))
+    }
 
     const { rows: try1 } = await insert()
 
@@ -2241,11 +2250,10 @@ class Manager extends EventEmitter implements types.EventsMixin {
     }
 
     if (singletonNextSlot) {
-      // delay starting by the offset to honor throttling config
-      job.startAfter = this.getDebounceStartAfter(singletonSeconds!, this.timekeeper!.clockSkew)
       job.singletonOffset = singletonSeconds
 
-      const { rows: try2 } = await insert()
+      // delay starting by the offset to honor throttling config
+      const { rows: try2 } = await insert(this.getDebounceStartAfter(singletonSeconds!, this.timekeeper!.clockSkew))
 
       if (try2.length === 1) {
         const jobId = try2[0].id
@@ -2264,7 +2272,8 @@ class Manager extends EventEmitter implements types.EventsMixin {
 
   // Builds the partial-edit payload for update()/upsert(): ONLY the fields the caller actually
   // supplied end up as keys (undefined is dropped by JSON.stringify), so plans.updateJob leaves
-  // every other column untouched. Compatible with both plans.updateJob ($1 = this object) and
+  // every other column untouched. A group counts as one field, so a group without a tier sends null
+  // and clears the tier the job had. Compatible with both plans.updateJob ($1 = this object) and
   // plans.insertJobs ($1 = [this object]), whose json_to_recordset treats absent keys as null.
   #toUpdatePayload (data: object | null | undefined, options: types.UpdateOptions) {
     return {
@@ -2281,7 +2290,7 @@ class Manager extends EventEmitter implements types.EventsMixin {
       deadLetter: options.deadLetter,
       heartbeatSeconds: options.heartbeatSeconds,
       groupId: options.group?.id,
-      groupTier: options.group?.tier,
+      groupTier: options.group ? options.group.tier ?? null : undefined,
       id: options.id,
       singletonKey: options.singletonKey
     }
@@ -2688,8 +2697,8 @@ class Manager extends EventEmitter implements types.EventsMixin {
     return this.#telemetry.receive(name, () => this.#fetch<T>(name, options), job => this.#traceContexts.get(job))
   }
 
-  // `localGroups` comes from a worker with localGroupConcurrency. It carries the worker's highest local
-  // limit and the jobs the worker holds per group. The group hop needs both, and the database cannot count them.
+  // `localGroups` comes from a worker with localGroupConcurrency. It carries the worker's local
+  // limits and the jobs the worker holds per group. The fetch needs both, and the database cannot count them.
   async #fetch<T> (name: string, options: types.FetchOptions, localGroups?: LocalGroups, attempt = 1): Promise<types.Job<T>[]> {
     this.#warnDeprecatedFetchOptions(options)
 
@@ -2704,14 +2713,15 @@ class Manager extends EventEmitter implements types.EventsMixin {
       name,
       policy,
       limit: options.batchSize || 1,
-      includeTraceContext: this.#telemetry.enabled
+      includeTraceContext: this.#telemetry.enabled,
+      localGroupTiers: localGroupTiers(localGroups?.config, localGroups?.active)
     }
 
     // key_strict_fifo reads its key heads from job_i10 before any group filter. A skipped group's
     // backlog never slows that read. Inside a caller's db the fetch stays one statement. That keeps a
     // caller's db from holding a committed claim after a failed second statement.
     const grouped = policy !== plans.QUEUE_POLICIES.key_strict_fifo && !options.db &&
-      (options.groupConcurrency != null || (options.ignoreGroups?.length ?? 0) > 0)
+      (options.groupConcurrency != null || (options.ignoreGroups?.length ?? 0) > 0 || fetchOptions.localGroupTiers != null)
 
     let rows = grouped
       ? await this.#fetchGrouped(db, fetchOptions, localGroups)
@@ -2836,6 +2846,7 @@ class Manager extends EventEmitter implements types.EventsMixin {
       }
 
       rest.ignoreGroups = [...active].filter(([, count]) => count >= localGroups.maxLimit).map(([groupId]) => groupId)
+      rest.localGroupTiers = localGroupTiers(localGroups.config, active)
       local = { localMaxLimit: localGroups.maxLimit, localActive: Object.fromEntries(active) }
     }
 
@@ -2956,9 +2967,11 @@ class Manager extends EventEmitter implements types.EventsMixin {
       : { value: data })
 
     // An object's toJSON() can return something else. A Date or a URL becomes a string here.
-    return (typeof result === 'object' && !Array.isArray(result))
+    // jsonb refuses a NUL and half of a surrogate pair. An error message can hold either, and a
+    // refused fail() would leave the job active until it expires.
+    return toStorableJson((typeof result === 'object' && !Array.isArray(result))
       ? result
-      : { value: result }
+      : { value: result })
   }
 
   private mapCommandResponse (ids: string[], result: { rows: any[] } | null): types.CommandResponse {
@@ -3097,10 +3110,10 @@ class Manager extends EventEmitter implements types.EventsMixin {
   // batch of completed blocking parents, then decrement their children and clear blocking per
   // parent queue (decrementDependents and clearBlocking are each keyed by a single name). Returns
   // the number of parents resolved so the resolver can loop until a batch drains.
-  async resolveFlowJobsDistributed (table: string, names: string[], childNames: string[]): Promise<number> {
-    const select = plans.selectBlockingParents(this.config.schema, table, names, childNames, this.config.noSkipLocked)
+  async resolveFlowJobsDistributed (table: string, names: string[], childNames: string[], db: types.IDatabase = this.db, ids?: string[]): Promise<number> {
+    const select = plans.selectBlockingParents(this.config.schema, table, names, childNames, this.config.noSkipLocked, ids)
 
-    return this.ensureTransaction(this.db, async (tx) => {
+    return this.ensureTransaction(db, async (tx) => {
       const { rows } = await tx.executeSql(select.text, select.values)
 
       if (rows.length === 0) {
@@ -3126,6 +3139,29 @@ class Manager extends EventEmitter implements types.EventsMixin {
     })
   }
 
+  // Runs before a delete that can remove completed flow parents, and releases their children as the
+  // flow resolver would. It clears `blocking` in the statement that releases them. A delete that then
+  // fails leaves nothing to release twice, on any `db`. A parent that completes after this counts as
+  // deleted while it was active. One read of job_i9 when no parent waits.
+  async #releaseChildren (db: types.IDatabase, name: string, table: string, ids?: string[]): Promise<void> {
+    const { schema, noMultiMutationCte } = this.config
+    const probe = plans.getQueuesToResolve(schema, [{ table, names: [name] }], ids)
+
+    for (;;) {
+      const { rows } = await db.executeSql(probe.text, probe.values)
+      if (!rows.length) return
+
+      const childNames = rows.map((row: { childName: string }) => row.childName)
+      const audit = plans.resolveFlowJobs(schema, table, [name], childNames, ids)
+      const resolved = noMultiMutationCte
+        ? await this.resolveFlowJobsDistributed(table, [name], childNames, db, ids)
+        : Number((await db.executeSql(audit.text, audit.values)).rows[0].resolved)
+
+      // Fewer than a batch: the rest are locked by a resolver pass that is releasing them.
+      if (resolved < plans.FLOW_BATCH_SIZE) return
+    }
+  }
+
   private async expireJobsDistributed (table: string, select: plans.SqlQuery, outputData: any): Promise<number> {
     return this.ensureTransaction(this.db, async (tx) => {
       const { rows: jobs } = await tx.executeSql(select.text, [])
@@ -3143,7 +3179,7 @@ class Manager extends EventEmitter implements types.EventsMixin {
 
   // Re-insert a set of just-deleted jobs as retry (when retries remain) or failed (+ dead letter),
   // preserving the flow/heartbeat columns. Shared by failDistributed and the distributed
-  // maintenance expiry above. Returns the number of jobs processed.
+  // maintenance expiry above. Returns the number of jobs re-inserted.
   private async reinsertFailedJobs (tx: types.IDatabase, table: string, jobs: any[], outputData: any, outputById?: Map<string, any>, forceTerminal = false): Promise<number> {
     const insertSql = plans.insertRetryJob(this.config.schema, table)
     const dlqSql = plans.insertDeadLetterJob(this.config.schema)
@@ -3223,7 +3259,7 @@ class Manager extends EventEmitter implements types.EventsMixin {
       }
 
       if (!retried) {
-        await tx.executeSql(insertSql, [
+        const { rows } = await tx.executeSql(insertSql, [
           job.id, job.name, job.priority, data, 'failed', job.retry_limit, job.retry_count,
           job.retry_delay, job.retry_backoff, job.retry_delay_max, startAfterColumn, startedOn,
           job.singleton_key, singletonOn, job.group_id, job.group_tier, job.expire_seconds,
@@ -3237,6 +3273,11 @@ class Manager extends EventEmitter implements types.EventsMixin {
         // Insert to dead letter queue if failed and has dead_letter configured
         if (job.dead_letter) {
           await tx.executeSql(dlqSql, [job.dead_letter, data, output, job.name, job.id, createdOn, job.retry_count, job.singleton_key, job.priority, job.group_id, job.group_tier, job.source_root_id, traceContext])
+        }
+
+        // The failed insert has ON CONFLICT DO NOTHING too. A job it drops is not counted.
+        if (rows.length === 0) {
+          continue
         }
       }
 
@@ -3255,6 +3296,9 @@ class Manager extends EventEmitter implements types.EventsMixin {
 
     return this.#telemetry.settle('delete', name, ids, async () => {
       const { table } = await this.getQueueCache(name)
+
+      // A fenced id only matches an active job, which has no children to release.
+      if (!attempts || attempts.includes(undefined)) await this.#releaseChildren(db, name, table, ids)
 
       const sql = plans.deleteJobsById(this.config.schema, table, attempts)
       const result = await db.executeSql(sql, attempts ? [name, ids, plans.attemptPairs(ids, attempts)] : [name, ids])
@@ -3620,7 +3664,16 @@ class Manager extends EventEmitter implements types.EventsMixin {
           ? `Queue ${name} was not deleted: queue ${referrer.name} uses it as its dead letter queue`
           : `Queue ${name} was not deleted: jobs in queue ${referrer.name} name it as their dead letter queue`)
       }
+    }
 
+    try {
+      await this.#releaseChildren(this.db, name, queue.table)
+    } catch (err: any) {
+      // Another instance already deleted the queue and dropped its table.
+      if (err?.code !== plans.PG_ERROR.undefinedTable) throw err
+    }
+
+    if (!queue.partition) {
       await this.#deleteInBatches(name, (options) => plans.deleteAllJobs(this.config.schema, queue.table, name, options))
     }
 
@@ -3683,6 +3736,7 @@ class Manager extends EventEmitter implements types.EventsMixin {
   async deleteStoredJobs (name: string): Promise<number> {
     Attorney.assertQueueName(name)
     const { table } = await this.getQueueCache(name)
+    await this.#releaseChildren(this.db, name, table)
     return this.#deleteInBatches(name, (options) => plans.deleteStoredJobs(this.config.schema, table, name, options))
   }
 
@@ -3699,6 +3753,7 @@ class Manager extends EventEmitter implements types.EventsMixin {
 
     Attorney.assertQueueName(name)
     const { table, partition } = await this.getQueueCache(name)
+    await this.#releaseChildren(this.db, name, table)
 
     if (partition) {
       const sql = plans.truncateTable(this.config.schema, table)

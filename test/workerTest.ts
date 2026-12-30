@@ -231,8 +231,9 @@ describe('worker', function () {
   })
 
   it('skips the next deferred job lookup after a failed fetch', async function () {
-    const failed = latch()
+    const clock = new TestClock(Date.parse('2026-01-01T12:00:00Z'))
     const errors: string[] = []
+    let fetches = 0
     let lookups = 0
 
     const worker = new Worker<unknown>({
@@ -241,22 +242,137 @@ describe('worker', function () {
       name: 'queue',
       options: {},
       resolveInterval: () => 60_000,
-      getNextDeferredDelay: async () => { lookups++; return null },
-      fetch: async () => { throw new Error('fetch refused') },
+      getNextDeferredDelay: async () => { lookups++; return { delayMs: null, now: new Date(clock.now()).toISOString() } },
+      fetch: async () => {
+        fetches++
+        if (fetches === 1) return []
+        throw new Error('fetch refused')
+      },
       onFetch: async () => {},
       onError: (err: any) => {
         errors.push(err.message)
-        failed.open()
       },
-      clock: systemClock
+      clock
     })
 
     worker.start()
-    await failed.opened
+    await clock.tick(100)
+    expect(fetches).toBe(1)
+    expect(lookups).toBe(1)
+
+    // Wake to trigger a failing fetch. Round 2's pre-fetch runs before fetch() fails; after the
+    // failure, neither round 2's post-fetch nor round 3's pre-fetch may run while backing off.
+    worker.notify()
+    await clock.tick(100)
+    expect(fetches).toBe(2)
+    const lookupsAfterFailure = lookups
+
+    await clock.tick(60_000)
+    expect(fetches).toBe(3)
+    expect(lookups).toBe(lookupsAfterFailure)
+
     await worker.stop()
 
-    expect(errors).toEqual(['fetch refused (Queue: queue, Worker: worker-id)'])
-    expect(lookups).toBe(0)
+    expect(errors).toEqual([
+      'fetch refused (Queue: queue, Worker: worker-id)',
+      'fetch refused (Queue: queue, Worker: worker-id)'
+    ])
+  })
+
+  it('wakes for a deferred job that becomes due between pre-fetch lookup and empty fetch', async function () {
+    const start = Date.parse('2026-01-01T12:00:00Z')
+    const clock = new TestClock(start)
+    let dbNow = start
+    let jobDueAt = start + 200
+    let fetches = 0
+    const processed: number[] = []
+
+    const worker = new Worker<number>({
+      id: 'worker-id',
+      workId: 'work-id',
+      name: 'queue',
+      options: {},
+      resolveInterval: () => 30_000,
+      getNextDeferredDelay: async (since) => {
+        const minDue = since === null ? dbNow + 1 : Date.parse(since)
+        return {
+          delayMs: jobDueAt >= minDue ? jobDueAt - dbNow : null,
+          now: new Date(dbNow).toISOString()
+        }
+      },
+      fetch: async () => {
+        fetches++
+        if (dbNow >= jobDueAt) {
+          jobDueAt = Infinity
+          return [{ id: 'j1', data: 1 } as Job<number>]
+        }
+        // Advance the simulated DB clock past jobDueAt right before the empty fetch returns.
+        dbNow = jobDueAt + 5
+        return []
+      },
+      onFetch: async (jobs) => {
+        for (const job of jobs) processed.push(job.data)
+      },
+      onError: () => {},
+      clock
+    })
+
+    worker.start()
+    await clock.tick(250)
+
+    expect(fetches).toBe(2)
+    expect(processed).toEqual([1])
+
+    await worker.stop()
+  })
+
+  it('advances the watermark on an empty fetch so an unclaimable due job does not hot-loop', async function () {
+    const start = Date.parse('2026-01-01T12:00:00Z')
+    const clock = new TestClock(start)
+    let dbNow = start
+    const unclaimableDueAt = start + 500
+    let fetches = 0
+    let firstJob = true
+
+    const worker = new Worker<number>({
+      id: 'worker-id',
+      workId: 'work-id',
+      name: 'queue',
+      options: {},
+      resolveInterval: () => 30_000,
+      getNextDeferredDelay: async (since) => {
+        const matches = since === null ? unclaimableDueAt > dbNow : unclaimableDueAt >= Date.parse(since)
+        return {
+          delayMs: matches ? unclaimableDueAt - dbNow : null,
+          now: new Date(dbNow).toISOString()
+        }
+      },
+      fetch: async () => {
+        fetches++
+        if (firstJob) {
+          firstJob = false
+          return [{ id: 'j1', data: 1 } as Job<number>]
+        }
+        return []
+      },
+      onFetch: async () => {
+        dbNow = unclaimableDueAt + 100
+      },
+      onError: () => {},
+      clock
+    })
+
+    worker.start()
+    await clock.tick(100)
+    // One round handles j1, one wakes because unclaimableDueAt >= initial watermark, then the
+    // empty fetch resets the watermark and sleeps for the backstop.
+    const settledFetches = fetches
+    expect(settledFetches).toBeLessThanOrEqual(3)
+
+    await clock.tick(10_000)
+    expect(fetches).toBe(settledFetches)
+
+    await worker.stop()
   })
 
   it('notifyDeferred keeps the earliest wake-up timer, ignores out-of-range delays, and clears on stop', async function () {
@@ -305,5 +421,123 @@ describe('worker', function () {
 
     await clock.tick(10_000)
     expect(fetches).toBe(2)
+  })
+
+  it('property: wakes before the backstop for random deferred, retry, self-delete, and gap schedules', async function () {
+    const BACKSTOP_MS = 30_000
+    // Deterministic Mulberry32 PRNG so any counterexample reproduces identically.
+    const makeRng = (seed: number) => () => {
+      seed = (seed + 0x6D2B79F5) | 0
+      let t = Math.imul(seed ^ (seed >>> 15), 1 | seed)
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296
+    }
+
+    for (let seed = 1; seed <= 500; seed++) {
+      const rand = makeRng(seed)
+      const start = Date.parse('2026-01-01T12:00:00Z')
+      const clock = new TestClock(start)
+      let dbOffset = 0
+      const dbNow = () => clock.now() + dbOffset
+
+      type SimJob = { id: string, dueAt: number, priority: number, retriesLeft: number, handlerMs: number, claimable: boolean, selfDelete: boolean }
+      const jobs: SimJob[] = []
+
+      const count = 2 + Math.floor(rand() * 4)
+      for (let i = 0; i < count; i++) {
+        const dueOffset = i === 0 ? 0 : Math.floor(rand() * 2500)
+        jobs.push({
+          id: `j${i}`,
+          dueAt: start + dueOffset,
+          priority: Math.floor(rand() * 3),
+          retriesLeft: rand() < 0.35 ? 1 : 0,
+          handlerMs: Math.floor(rand() * 800),
+          claimable: true,
+          selfDelete: rand() < 0.3
+        })
+      }
+      // Inject an unclaimable due job on half of runs to verify no hot loop occurs.
+      if (rand() < 0.5) {
+        jobs.push({
+          id: 'unclaimable',
+          dueAt: start + Math.floor(rand() * 1000),
+          priority: 0,
+          retriesLeft: 0,
+          handlerMs: 0,
+          claimable: false,
+          selfDelete: false
+        })
+      }
+      const injectGap = rand() < 0.4
+      let gapUsed = false
+      let fetches = 0
+
+      const worker = new Worker<SimJob>({
+        id: 'w',
+        workId: 'wk',
+        name: 'q',
+        options: {},
+        resolveInterval: () => BACKSTOP_MS,
+        getNextDeferredDelay: async (since) => {
+          const now = dbNow()
+          const candidates = jobs.filter(j => since === null ? j.dueAt > now : j.dueAt >= Date.parse(since))
+          if (!candidates.length) return { delayMs: null, now: new Date(now).toISOString() }
+          const earliest = Math.min(...candidates.map(j => j.dueAt))
+          return { delayMs: earliest - now, now: new Date(now).toISOString() }
+        },
+        fetch: async () => {
+          fetches++
+          const now = dbNow()
+          const ready = jobs
+            .filter(j => j.claimable && j.dueAt <= now)
+            .sort((a, b) => b.priority - a.priority || a.dueAt - b.dueAt)
+          if (ready.length > 0) {
+            const job = ready[0]
+            jobs.splice(jobs.indexOf(job), 1)
+            return [{ id: job.id, data: job } as Job<SimJob>]
+          }
+          if (injectGap && !gapUsed) {
+            const future = jobs.filter(j => j.claimable && j.dueAt > now).sort((a, b) => a.dueAt - b.dueAt)
+            if (future.length > 0) {
+              gapUsed = true
+              dbOffset += future[0].dueAt + 1 - now
+            }
+          }
+          return []
+        },
+        onFetch: async (fetchedJobs) => {
+          if (!fetchedJobs.length) return
+          const sim = fetchedJobs[0].data
+          if (sim.handlerMs > 0) dbOffset += sim.handlerMs
+          if (sim.retriesLeft > 0) {
+            // Retries emit no NOTIFY, matching pg-boss behavior.
+            jobs.push({
+              ...sim,
+              dueAt: dbNow(),
+              retriesLeft: sim.retriesLeft - 1,
+              handlerMs: 0,
+              selfDelete: false
+            })
+          }
+        },
+        onError: (err) => { throw err },
+        clock
+      })
+
+      worker.start()
+      // Advance far enough for all deferred jobs (< 2.5s) and handler durations, well under the
+      // 30s backstop. Any job that needed the backstop fails the assertion.
+      await clock.tick(10_000)
+      const fetchesAt10s = fetches
+
+      const remainingClaimable = jobs.filter(j => j.claimable)
+      expect(remainingClaimable, `seed=${seed} stranded jobs before 30s backstop`).toEqual([])
+
+      // Once all claimable jobs finished, an unclaimable due job must not cause continuous fetches.
+      await clock.tick(10_000)
+      expect(fetches - fetchesAt10s, `seed=${seed} hot-looped with fetches=${fetches}`).toBeLessThanOrEqual(2)
+
+      await worker.stop()
+    }
   })
 })

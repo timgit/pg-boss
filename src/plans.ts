@@ -1321,14 +1321,26 @@ export function notifyQueue (schema: string, name: string): string {
   return `SELECT pg_notify(${notifyChannelSql(schema)}, '${name}')`
 }
 
-// Earliest future start_after among unblocked queued jobs on a notify-enabled queue, as ms from
-// job_now(). Two single-state LIMIT 1 probes keep exact prefix equality on job_i14
+// Earliest start_after among unblocked queued jobs on a notify-enabled queue, as ms from job_now(),
+// alongside job_now() formatted at microsecond precision as a watermark for the next lookup. With
+// `since`, $1 holds that watermark and jobs that came due at or after it count too, such as retries
+// with no delay, multiple deferred jobs that came due during a handler, or a job whose sibling
+// deleted itself. Without `since`, only future jobs count, which keeps a worker from looping on a
+// due job it cannot claim.
+//
+// Two single-state LIMIT 1 probes keep exact prefix equality on job_i14
 // (name, state, blocked, start_after). Each probe reads the first matching index entry, which keeps
 // the lookup cheap on a large deferred backlog. Computing the delta in SQL avoids clock skew between
 // Postgres and the worker.
-export function nextDeferredStartAfter (schema: string, table: string, name: string): string {
+export function nextDeferredStartAfter (schema: string, table: string, name: string, since = false): string {
+  const due = since
+    ? '>= $1::timestamptz'
+    : `> ${schema}.job_now()`
+
   return `
-    SELECT CAST(CEIL(EXTRACT(EPOCH FROM (MIN(start_after) - ${schema}.job_now())) * 1000) AS bigint) AS "delayMs"
+    SELECT
+      CAST(CEIL(EXTRACT(EPOCH FROM (MIN(start_after) - ${schema}.job_now())) * 1000) AS bigint) AS "delayMs",
+      ${utcIsoText(`${schema}.job_now()`)} AS "now"
     FROM (
       (
         SELECT start_after
@@ -1336,7 +1348,7 @@ export function nextDeferredStartAfter (schema: string, table: string, name: str
         WHERE name = '${name}'
           AND state = '${JOB_STATES.created}'
           AND NOT blocked
-          AND start_after > ${schema}.job_now()
+          AND start_after ${due}
         ORDER BY start_after ASC
         LIMIT 1
       )
@@ -1347,7 +1359,7 @@ export function nextDeferredStartAfter (schema: string, table: string, name: str
         WHERE name = '${name}'
           AND state = '${JOB_STATES.retry}'
           AND NOT blocked
-          AND start_after > ${schema}.job_now()
+          AND start_after ${due}
         ORDER BY start_after ASC
         LIMIT 1
       )
@@ -2692,6 +2704,7 @@ export interface FetchJobOptions {
   ignoreStartAfter?: boolean
   ignoreGroups?: string[] | null
   groupConcurrency?: number | GroupConcurrencyConfig
+  localGroupTiers?: GroupConcurrencyConfig & { active: Record<string, number> }
   minPriority?: number
   maxPriority?: number
 }
@@ -2816,8 +2829,8 @@ export function fetchNextJob (options: FetchJobOptions, noSkipLocked = false): S
 }
 
 /**
- * Step one of a fetch with a group option (`groupConcurrency` or `ignoreGroups`), on any policy but
- * key_strict_fifo. It claims like fetchNextJob, from at most `windowSize` waiting jobs in fetch
+ * Step one of a fetch with a group option (`groupConcurrency`, `ignoreGroups` or `localGroupTiers`), on any
+ * policy but key_strict_fifo. It claims like fetchNextJob, from at most `windowSize` waiting jobs in fetch
  * order, which bounds what a skipped group's backlog costs the read. The filters run on the window's
  * rows before the lock step looks any of them up.
  *
@@ -2889,7 +2902,8 @@ export interface GroupHopOptions {
   // The most waiting groups the hop visits, skipped ones included.
   maxVisits: number
   // Set with localGroupConcurrency. They carry the highest local limit and the jobs this process holds
-  // per group, step one's claims included. The database cannot count these.
+  // per group, step one's claims included. The database cannot count these. `localGroupTiers`
+  // replaces both when it is set.
   localMaxLimit?: number
   localActive?: Record<string, number>
 }
@@ -2942,7 +2956,9 @@ export function fetchGroupHop (options: FetchJobOptions, noSkipLocked: boolean, 
     capacity.push(`GREATEST(${groupLimit} - ${activeCount}, 0)`)
   }
 
-  if (hop.localMaxLimit != null) {
+  if (parts.localGroupCapacity) {
+    capacity.push(`GREATEST(${parts.localGroupCapacity('f', 'v')}, 0)`)
+  } else if (hop.localMaxLimit != null) {
     const localMaxParam = addParam(values, hop.localMaxLimit, 'int')
     const localActiveParam = addParam(values, JSON.stringify(hop.localActive ?? {}), 'text::jsonb')
     capacity.push(`GREATEST(${localMaxParam} - COALESCE((${localActiveParam} ->> v.group_id)::int, 0), 0)`)
@@ -3096,6 +3112,7 @@ interface FetchParts {
   singletonProbe: string
   singletonProbeFor: (alias: string) => string
   groupFilters: string
+  localGroupCapacity?: (job: string, group: string) => string
   whereConditions: string
   lockClause: string
   claimCtes: string
@@ -3105,7 +3122,7 @@ interface FetchParts {
 // The pieces fetchNextJob, fetchGroupWindow and fetchGroupHop share: the conditions a waiting job
 // must meet, and the ranking and UPDATE that claim the locked rows in `next`.
 function fetchParts (options: FetchJobOptions, noSkipLocked: boolean): FetchParts {
-  const { schema, table, name, policy, limit, includeMetadata, includeTraceContext = false, ignoreStartAfter = false, groupConcurrency, minPriority, maxPriority } = options
+  const { schema, table, name, policy, limit, includeMetadata, includeTraceContext = false, ignoreStartAfter = false, groupConcurrency, localGroupTiers, minPriority, maxPriority } = options
 
   const keyStrictFifo = policy === QUEUE_POLICIES.key_strict_fifo
   const singletonPolicy = policy === QUEUE_POLICIES.singleton || policy === QUEUE_POLICIES.stately
@@ -3237,7 +3254,20 @@ function fetchParts (options: FetchJobOptions, noSkipLocked: boolean): FetchPart
     : ''
   const singletonProbe = singletonProbeFor('j')
 
-  const groupFilters = [ignoreGroupsFilter, groupConcurrencyFilter].filter(Boolean).join('\n          AND ')
+  let localGroupCapacity: FetchParts['localGroupCapacity']
+
+  if (localGroupTiers) {
+    const tiers = addParam(params.values, JSON.stringify(localGroupTiers.tiers), 'text::jsonb')
+    const defaultLimit = addParam(params.values, localGroupTiers.default, 'int')
+    const active = addParam(params.values, JSON.stringify(localGroupTiers.active), 'text::jsonb')
+
+    localGroupCapacity = (job, group) =>
+      `COALESCE((${tiers} ->> ${job}.group_tier)::int, ${defaultLimit}) - COALESCE((${active} ->> ${group}.group_id)::int, 0)`
+  }
+
+  const localTierFilter = localGroupCapacity ? `(j.group_id IS NULL OR ${localGroupCapacity('j', 'j')} > 0)` : ''
+
+  const groupFilters = [ignoreGroupsFilter, groupConcurrencyFilter, localTierFilter].filter(Boolean).join('\n          AND ')
 
   const whereConditions = [
     `j.name = '${name}'`,
@@ -3261,7 +3291,8 @@ function fetchParts (options: FetchJobOptions, noSkipLocked: boolean): FetchPart
     ignoreGroupsFilter,
     minPriorityCondition,
     maxPriorityCondition,
-    groupConcurrencyFilter
+    groupConcurrencyFilter,
+    localTierFilter
   ].filter(Boolean).join('\n          AND ')
 
   const singletonCte = singletonFetch
@@ -3334,6 +3365,7 @@ function fetchParts (options: FetchJobOptions, noSkipLocked: boolean): FetchPart
     singletonProbe,
     singletonProbeFor,
     groupFilters,
+    localGroupCapacity,
     whereConditions,
     lockClause,
     claimCtes: `${singletonCte}
@@ -3462,14 +3494,19 @@ function childrenListed (schema: string, parent: string, childNames: string): st
 
 // A child released by its last parent has its start_after moved up to the release, so its wait (in
 // the monitor's histograms and ready_oldest_seconds) counts from when it could first run rather than
-// from when the flow was sent. A start_after still in the future is kept.
+// from when the flow was sent. A start_after still in the future is kept. keep_until moves by the same
+// amount, as in failJobsBody. The deletion sweep would otherwise remove a released child whose
+// retention window ran down while its parents ran.
 function unblockChildrenUpdate (schema: string, childNames: string): string {
   return `UPDATE ${schema}.job j
       SET pending_dependencies = GREATEST(j.pending_dependencies - lc.n, 0),
           blocked = GREATEST(j.pending_dependencies - lc.n, 0) > 0,
           start_after = CASE WHEN GREATEST(j.pending_dependencies - lc.n, 0) = 0
             THEN GREATEST(j.start_after, ${schema}.job_now())
-            ELSE j.start_after END
+            ELSE j.start_after END,
+          keep_until = CASE WHEN GREATEST(j.pending_dependencies - lc.n, 0) = 0
+            THEN GREATEST(j.start_after, ${schema}.job_now()) + ${retentionWindow('j.keep_until', 'j.start_after')}
+            ELSE j.keep_until END
       FROM locked_children lc
       WHERE j.name = lc.name
         AND j.id = lc.id
@@ -3660,13 +3697,26 @@ const JOB_INSERT_COLUMNS = `
       pending_dependencies,
       trace_context`
 
+// job_now() is the transaction start, and every job one transaction inserts shares it. A
+// key_strict_fifo queue orders a key by created_on, which has to follow the inserts. Its jobs add
+// the time from the start of the transaction to the start of the statement, then a microsecond per
+// position in the statement (jobPosition). Adding them to job_now() keeps a test clock in effect.
+/* eslint-disable no-restricted-syntax -- statement_timestamp() only measures the offset from the transaction start; the time itself comes from job_now() */
+function jobCreatedOn (schema: string) {
+  return `CASE
+        WHEN q.policy = '${QUEUE_POLICIES.key_strict_fifo}' THEN ${schema}.job_now() + (statement_timestamp() - pg_catalog.now()) + j.position * interval '1 microsecond'
+        ELSE ${schema}.job_now()
+        END`
+}
+/* eslint-enable no-restricted-syntax */
+
 function jobInsertValues (schema: string, name: string, slotClause = '') {
   return `COALESCE(id, gen_random_uuid()) as id,
       ${name} as name,
       data,
       COALESCE(priority, 0) as priority,
       j.start_after,
-      ${schema}.job_now() as created_on,
+      ${jobCreatedOn(schema)} as created_on,
       "singletonKey",
       CASE
         ${slotClause}
@@ -3691,11 +3741,21 @@ function jobInsertValues (schema: string, name: string, slotClause = '') {
       "__traceContext" as trace_context`
 }
 
-function jobStartAfter (schema: string) {
-  return `CASE
+// The order of a statement's jobs, for jobCreatedOn(). It has to be read from the recordset, before
+// a join or a sort can move the rows.
+function jobPosition (orderBy = '') {
+  return `row_number() OVER (${orderBy}) as position`
+}
+
+function jobStartAfter (schema: string, minDelay = 0) {
+  const startAfter = `CASE
           WHEN ${isDateTimeString('"startAfter"')} THEN CAST("startAfter" as timestamp with time zone)
           ELSE ${schema}.job_now() + CAST(COALESCE("startAfter",'0') as interval)
-          END as start_after`
+          END`
+
+  return minDelay
+    ? `GREATEST(${startAfter}, ${schema}.job_now() + ${minDelay} * interval '1s') as start_after`
+    : `${startAfter} as start_after`
 }
 
 function jobRecordsetColumns (extra = '') {
@@ -3736,6 +3796,9 @@ interface InsertJobsOptions {
   // Marks the jobs as inserted by upsert() by singletonKey, for job_i13. Set by the statement, never
   // read from the recordset, so insert() cannot mark a job.
   upsertByKey?: boolean
+  // Seconds from now before which no job starts, whatever its startAfter. A debounced job sent to the
+  // next slot waits for that slot.
+  minDelay?: number
 }
 
 // Rows go in sorted by singletonKey. An insert that meets another transaction's uncommitted row on a
@@ -3767,7 +3830,7 @@ function notifyPayload (schema: string, name: string, startAfter: string): strin
 function notifyDue (schema: string, startAfter: string): string {
   return `bool_or(${startAfter} <= ${schema}.job_now() + ${NOTIFY_DEFERRED_CUTOFF})`
 }
-export function insertJobs (schema: string, { table, name, returnId = true, notify = false, slots = false, upsertByKey = false }: InsertJobsOptions) {
+export function insertJobs (schema: string, { table, name, returnId = true, notify = false, slots = false, upsertByKey = false, minDelay }: InsertJobsOptions) {
   // When notify is enabled we always RETURN start_after so the wrapper below can gate
   // the NOTIFY on immediate availability, regardless of whether the caller wants ids.
   const returning = notify ? 'RETURNING id, start_after' : returnId ? 'RETURNING id' : ''
@@ -3788,7 +3851,7 @@ export function insertJobs (schema: string, { table, name, returnId = true, noti
     SELECT
       ${jobInsertValues(schema, `'${name}'`, slotClause)}${upsertByKey ? ', true as upsert_by_key' : ''}
     FROM (
-      SELECT *, ${jobStartAfter(schema)}
+      SELECT *, ${jobPosition()}, ${jobStartAfter(schema, minDelay)}
       FROM json_to_recordset($1::text::json) as x (
         ${jobRecordsetColumns(slots ? '"__singletonSlot" text,' : '')}
       )
@@ -3854,7 +3917,7 @@ export function sendScheduledJobs (schema: string, notify: string[] = [], { next
   const sendIt = '__pgboss__send-it'
 
   const eligible = `
-      SELECT x.*, ${jobStartAfter(schema)}
+      SELECT x.*, ${jobPosition('ORDER BY x.occurrence')}, ${jobStartAfter(schema)}
       FROM json_to_recordset($2::text::json) as x (
         ${jobRecordsetColumns('name text, "scheduleName" text, "scheduleKey" text, occurrence timestamptz, slot text, "bridgeKey" text, "bridgeSlot" text, state text, "nextSlot" boolean,')}
       )
@@ -3951,8 +4014,24 @@ export function insertFlowJobs (schema: string, { table, name }: { table: string
   `
 }
 
+// A queued key_strict_fifo job whose key another job holds stays queued behind it, as redriveWhere
+// leaves it. job_i8 allows one active, retry or failed job per key, and its re-insert as retry or
+// failed would collide. Of the created jobs in $2 that share a key, only the oldest is failed. It
+// then holds the key and the rest wait behind it. A retry job holds its own key and is always failed.
+function keyStrictFifoFailable (schema: string, table: string): string {
+  return `NOT (${table}.state = '${JOB_STATES.created}' AND ${table}.policy = '${QUEUE_POLICIES.key_strict_fifo}' AND EXISTS (
+          SELECT 1 FROM ${schema}.${table} k
+          WHERE k.name = ${table}.name
+            AND k.singleton_key = ${table}.singleton_key
+            AND k.id <> ${table}.id
+            AND k.policy = '${QUEUE_POLICIES.key_strict_fifo}'
+            AND (k.state IN ('${JOB_STATES.active}', '${JOB_STATES.retry}', '${JOB_STATES.failed}')
+              OR (k.state = '${JOB_STATES.created}' AND k.id = ANY($2::uuid[]) AND (k.created_on, k.id) < (${table}.created_on, ${table}.id)))
+        ))`
+}
+
 export function failJobsById (schema: string, table: string, attempts?: Attempts) {
-  const where = `name = $1 AND id = ANY($2::uuid[]) AND state < '${JOB_STATES.completed}' ${attempts ? attemptFence(4, attempts) : ''}`
+  const where = `name = $1 AND id = ANY($2::uuid[]) AND state < '${JOB_STATES.completed}' AND ${keyStrictFifoFailable(schema, table)} ${attempts ? attemptFence(4, attempts) : ''}`
   const output = '$3::jsonb'
 
   return failJobs(schema, table, where, output)
@@ -4155,7 +4234,7 @@ function failJobsBody (schema: string, table: string, where: string, output: str
         source_root_id,
         trace_context
       FROM deleted_jobs, LATERAL (
-        SELECT CASE WHEN retry_count = retry_limit THEN start_after
+        SELECT CASE WHEN ${forceTerminal ? 'true' : 'retry_count >= retry_limit'} THEN start_after
              WHEN NOT retry_backoff THEN ${schema}.job_now() + retry_delay * interval '1'
              ELSE ${schema}.job_now() + LEAST(
                retry_delay_max,
@@ -4340,7 +4419,7 @@ const REBOUND_TIMESTAMPS_AS_TEXT = `started_on::text as started_on_text,
 export function selectJobsToFailById (schema: string, table: string, attempts?: Attempts): SqlQuery {
   return {
     text: `SELECT *, ${REBOUND_TIMESTAMPS_AS_TEXT}
-      FROM ${schema}.${table} WHERE name = $1 AND id = ANY($2::uuid[]) AND state < '${JOB_STATES.completed}' ${attempts ? attemptFence(3, attempts) : ''}`,
+      FROM ${schema}.${table} WHERE name = $1 AND id = ANY($2::uuid[]) AND state < '${JOB_STATES.completed}' AND ${keyStrictFifoFailable(schema, table)} ${attempts ? attemptFence(3, attempts) : ''}`,
     values: []
   }
 }
@@ -4435,7 +4514,8 @@ export function getFlowParentQueues (schema: string): string {
 // parents' dependency rows. The statement opens only the tables it names and never every partition
 // through job. $n holds the queue names in the nth table. A parent with no dependency rows left is
 // released by maintenance (clearEdgelessBlocking).
-export function getQueuesToResolve (schema: string, groups: Array<{ table: string, names: string[] }>): SqlQuery {
+// With `ids`, only those parents, for a delete that is about to remove them.
+export function getQueuesToResolve (schema: string, groups: Array<{ table: string, names: string[] }>, ids?: string[]): SqlQuery {
   return {
     text: groups.map((group, i) => `(
       SELECT DISTINCT p.name, d.child_name AS "childName"
@@ -4445,8 +4525,9 @@ export function getQueuesToResolve (schema: string, groups: Array<{ table: strin
       WHERE p.blocking
         AND p.state = '${JOB_STATES.completed}'
         AND p.name = ANY($${i + 1}::text[])
+        ${ids ? `AND p.id = ANY($${groups.length + 1}::uuid[])` : ''}
     )`).join(' UNION ALL '),
-    values: groups.map(group => group.names)
+    values: ids ? [...groups.map(group => group.names), ids] : groups.map(group => group.names)
   }
 }
 
@@ -4489,8 +4570,8 @@ export function clearEdgelessBlocking (schema: string, table: string): string {
 // that reach zero, and clears `blocking` on the resolved parents so they leave the job_i9 index
 // and are never reprocessed. $1 is the chunk of queue names (for partition pruning), $2 the queue
 // names of their children (see lockedChildrenCte and childrenListed). Returns the number of parents
-// resolved so the caller can loop until a batch drains.
-export function resolveFlowJobs (schema: string, table: string, names: string[], childNames: string[]): SqlQuery {
+// resolved so the caller can loop until a batch drains. `ids` limits it to those parents.
+export function resolveFlowJobs (schema: string, table: string, names: string[], childNames: string[], ids?: string[]): SqlQuery {
   return {
     text: `
     WITH locked_parents AS (
@@ -4499,6 +4580,7 @@ export function resolveFlowJobs (schema: string, table: string, names: string[],
       WHERE j.blocking
         AND j.state = '${JOB_STATES.completed}'
         AND j.name = ANY($1::text[])
+        ${ids ? 'AND j.id = ANY($3::uuid[])' : ''}
         AND ${childrenListed(schema, 'j', '$2')}
       ORDER BY j.name, j.id
       FOR UPDATE OF j SKIP LOCKED
@@ -4526,7 +4608,7 @@ export function resolveFlowJobs (schema: string, table: string, names: string[],
     )
     SELECT COUNT(*)::int AS resolved FROM cleared
   `,
-    values: [names, childNames]
+    values: ids ? [names, childNames, ids] : [names, childNames]
   }
 }
 
@@ -4534,7 +4616,7 @@ export function resolveFlowJobs (schema: string, table: string, names: string[],
 // parents without mutating, so the caller can run the single-mutation decrementDependents() and
 // clearBlocking() separately within one transaction. $1 is the chunk of queue names, $2 the queue
 // names of their children (see childrenListed); SKIP LOCKED is omitted under noSkipLocked.
-export function selectBlockingParents (schema: string, table: string, names: string[], childNames: string[], noSkipLocked?: boolean): SqlQuery {
+export function selectBlockingParents (schema: string, table: string, names: string[], childNames: string[], noSkipLocked?: boolean, ids?: string[]): SqlQuery {
   return {
     text: `
       SELECT j.name, j.id
@@ -4542,12 +4624,13 @@ export function selectBlockingParents (schema: string, table: string, names: str
       WHERE j.blocking
         AND j.state = '${JOB_STATES.completed}'
         AND j.name = ANY($1::text[])
+        ${ids ? 'AND j.id = ANY($3::uuid[])' : ''}
         AND ${childrenListed(schema, 'j', '$2')}
       ORDER BY j.name, j.id
       FOR UPDATE${noSkipLocked ? '' : ' SKIP LOCKED'}
       LIMIT ${FLOW_BATCH_SIZE}
     `,
-    values: [names, childNames]
+    values: ids ? [names, childNames, ids] : [names, childNames]
   }
 }
 
@@ -4881,8 +4964,10 @@ export function deleteQueuedJobs (schema: string, table: string, name: string, o
   return deleteJobsBatch(schema, table, name, `state < '${JOB_STATES.active}'`, options)
 }
 
+// deleteStoredJobs() releases the children of the queue's completed parents first. A parent that
+// completes during the walk stays for the flow resolver, as in deletion().
 export function deleteStoredJobs (schema: string, table: string, name: string, options: WalkBatchOptions = {}): string {
-  return deleteJobsBatch(schema, table, name, `state > '${JOB_STATES.active}'`, options)
+  return deleteJobsBatch(schema, table, name, `state > '${JOB_STATES.active}' AND NOT (blocking AND state = '${JOB_STATES.completed}')`, options)
 }
 
 export function deleteAllJobs (schema: string, table: string, name: string, options: WalkBatchOptions = {}): string {

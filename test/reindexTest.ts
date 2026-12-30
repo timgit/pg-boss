@@ -166,6 +166,7 @@ helper.describePostgresOnly('reindex', { timeout: blockTimeout }, function () {
 
     const bloatWarnings = warnings.filter(w => w.message.includes('is bloated'))
     expect(bloatWarnings.length).toBeGreaterThan(0)
+    expect(bloatWarnings[0].type).toBe('index_bloat')
     expect(bloatWarnings[0].message).toContain('automatic reindexing is disabled')
 
     const persisted = await collectWarnings(ctx.schema, 'index_bloat')

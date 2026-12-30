@@ -590,7 +590,7 @@ describe('migration', function () {
 
       await ctx.boss.start()
 
-      expect(warnings.filter(w => (w.data as any).type === 'schema_newer').map(w => w.data)).toEqual([
+      expect(warnings.filter(w => w.type === 'schema_newer').map(w => w.data)).toEqual([
         { type: 'schema_newer', schemaVersion: currentSchemaVersion + 1, releaseSchemaVersion: currentSchemaVersion }
       ])
       expect(await ctx.boss.schemaVersion()).toBe(currentSchemaVersion + 1)

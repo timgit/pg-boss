@@ -230,6 +230,7 @@ helper.describeMultiConnectionOnly('vacuum monitoring', function () {
       // needs the signal.
       const emitted = warnings.filter(w => w.message.includes('transaction horizon is pinned'))
       expect(emitted).toHaveLength(1)
+      expect(emitted[0].type).toBe('xmin_horizon')
       expect((emitted[0].data as { source: string }).source).toBe('backends')
     } finally {
       await release()
@@ -456,6 +457,8 @@ helper.describeMultiConnectionOnly('vacuum monitoring', function () {
 
   it('warns that autovacuum is off rather than blaming the horizon', async function () {
     const boss = await startBoss()
+    const emitted: string[] = []
+    boss.on('warning', warning => emitted.push(warning.type))
 
     // Nothing is vacuuming this table, so surviving dead tuples say nothing about the horizon.
     // Reported as its own diagnosis because the fix is the opposite one.
@@ -469,6 +472,7 @@ helper.describeMultiConnectionOnly('vacuum monitoring', function () {
 
     const [stored] = await storedWarnings(ctx.schema, 'autovacuum_disabled')
 
+    expect(emitted).toContain('autovacuum_disabled')
     expect(stored.data.table).toBe(plans.COMMON_JOB_TABLE)
     expect(stored.data.deadTuples).toBeGreaterThan(stored.data.budget)
     expect(stored.message).toContain('autovacuum_enabled = false')
@@ -598,6 +602,7 @@ helper.describeMultiConnectionOnly('vacuum monitoring', function () {
       const disabled = warnings.filter(w => w.message.includes('xmin_horizon check is disabled'))
 
       expect(disabled).toHaveLength(1)
+      expect(disabled[0].type).toBe('xmin_horizon')
       expect((disabled[0].data as { type: string }).type).toBe('xmin_horizon')
       expect((disabled[0].data as { error: string }).error).toContain('permission denied')
 

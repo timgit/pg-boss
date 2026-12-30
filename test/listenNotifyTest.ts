@@ -1,4 +1,4 @@
-import { describe, it, expect } from 'vitest'
+import { describe, it, expect, vi } from 'vitest'
 import pg from 'pg'
 import * as helper from './testHelper.ts'
 import { ctx } from './hooks.ts'
@@ -285,6 +285,34 @@ helper.describeListenNotify('listen/notify', function () {
     expect(notifyProcessed).toBe(2)
   })
 
+  helper.itPglite('emits a disconnect and a reconnect when the listener drops, and neither on stop', async function () {
+    ctx.boss = await helper.start({ ...ctx.bossConfig, useListenNotify: true, noDefault: true })
+    const boss = ctx.boss
+    boss.on('error', () => {})
+
+    const seen: string[] = []
+    boss.on('listening', () => seen.push('listening'))
+    boss.on('listenerDisconnected', () => seen.push('listenerDisconnected'))
+    boss.on('listenerReconnected', () => seen.push('listenerReconnected'))
+
+    const killer = await helper.getDb()
+    try {
+      await terminateListener(killer, ctx.schema)
+
+      for (let i = 0; i < 100; i++) {
+        if (seen.length >= 2) break
+        await delay(100)
+      }
+    } finally {
+      await killer.close()
+    }
+
+    expect(seen).toEqual(['listenerDisconnected', 'listenerReconnected'])
+
+    await boss.stop({ timeout: 2000 })
+    expect(seen).toEqual(['listenerDisconnected', 'listenerReconnected'])
+  })
+
   helper.itPglite('warns and continues polling when the database connection cannot LISTEN', async function () {
     const config = helper.getConfig({ schema: ctx.schema })
 
@@ -317,7 +345,7 @@ helper.describeListenNotify('listen/notify', function () {
       await boss.send(queue)
 
       expect(await completed).toBe(true)
-      expect(warnings.some(w => w?.data?.type === 'listen_notify_unavailable')).toBe(true)
+      expect(warnings.some(w => w.type === 'listen_notify_unavailable')).toBe(true)
     } finally {
       await boss.stop({ timeout: 2000 })
       await pool.end()
@@ -543,6 +571,124 @@ helper.describeListenNotify('listen/notify deferred wake-up', function () {
 
     await clock.tick(600)
     expect(attempts).toBe(2)
+  })
+
+  it('wakes a notify worker for a retry with no delay', async function () {
+    ctx.boss = await helper.start({ ...ctx.bossConfig, useListenNotify: true, noDefault: true })
+    const queue = ctx.schema
+    await ctx.boss.createQueue(queue, { notify: true })
+
+    let attempts = 0
+    await ctx.boss.work(queue, { notifyPollingIntervalSeconds: 30 }, async () => {
+      attempts++
+      if (attempts <= 5) throw new Error('try again now')
+    })
+
+    await delay(250)
+    await ctx.boss.send(queue, {}, { retryLimit: 5, retryDelay: 0 })
+
+    await vi.waitFor(() => expect(attempts).toBe(6), { timeout: 5000 })
+  })
+
+  it('wakes a notify worker for a job that came due while its handler ran', async function () {
+    const clock = new TestClock(Date.parse('2026-01-01T12:00:00Z'))
+    ctx.boss = await helper.start({ ...ctx.bossConfig, useListenNotify: true, noDefault: true, clock })
+    const queue = ctx.schema
+    await ctx.boss.createQueue(queue, { notify: true })
+
+    await ctx.boss.send(queue, { n: 1 })
+    await ctx.boss.send(queue, { n: 2 }, { startAfter: 2 })
+    // Lets both notifications pass before the worker exists.
+    await delay(250)
+
+    const { promise: released, resolve: release } = Promise.withResolvers<void>()
+    const processed: number[] = []
+    await ctx.boss.work<{ n: number }>(queue, { pollingIntervalSeconds: 30, notifyPollingIntervalSeconds: 30 }, async ([job]) => {
+      processed.push(job.data.n)
+      if (job.data.n === 1) await released
+    })
+
+    await vi.waitFor(() => expect(processed).toEqual([1]))
+    await clock.tick(3000)
+    release()
+    await delay(250)
+
+    await clock.tick(100)
+    expect(processed).toEqual([1, 2])
+  })
+
+  it('wakes a notify worker for multiple deferred jobs that came due while its handler ran', async function () {
+    const clock = new TestClock(Date.parse('2026-01-01T12:00:00Z'))
+    ctx.boss = await helper.start({ ...ctx.bossConfig, useListenNotify: true, noDefault: true, clock })
+    const queue = ctx.schema
+    await ctx.boss.createQueue(queue, { notify: true })
+
+    await ctx.boss.send(queue, { n: 1 })
+    await ctx.boss.send(queue, { n: 2 }, { startAfter: 1 })
+    await ctx.boss.send(queue, { n: 3 }, { startAfter: 2 })
+    // Lets all notifications pass before the worker exists.
+    await delay(250)
+
+    const { promise: released, resolve: release } = Promise.withResolvers<void>()
+    const processed: number[] = []
+    await ctx.boss.work<{ n: number }>(queue, { pollingIntervalSeconds: 30, notifyPollingIntervalSeconds: 30 }, async ([job]) => {
+      processed.push(job.data.n)
+      if (job.data.n === 1) await released
+    })
+
+    await vi.waitFor(() => expect(processed).toEqual([1]))
+    await clock.tick(3000)
+    release()
+
+    await vi.waitFor(() => expect(processed).toEqual([1, 2, 3]), { timeout: 5000 })
+  })
+
+  it('wakes a notify worker for a deferred job after a handler deletes its own job', async function () {
+    const clock = new TestClock(Date.parse('2026-01-01T12:00:00Z'))
+    ctx.boss = await helper.start({ ...ctx.bossConfig, useListenNotify: true, noDefault: true, clock })
+    const queue = ctx.schema
+    await ctx.boss.createQueue(queue, { notify: true })
+
+    await ctx.boss.send(queue, { n: 1 })
+    await ctx.boss.send(queue, { n: 2 }, { startAfter: 2 })
+    await delay(250)
+
+    const { promise: released, resolve: release } = Promise.withResolvers<void>()
+    const processed: number[] = []
+    await ctx.boss.work<{ n: number }>(queue, { pollingIntervalSeconds: 30, notifyPollingIntervalSeconds: 30 }, async ([job]) => {
+      processed.push(job.data.n)
+      if (job.data.n === 1) {
+        await released
+        await ctx.boss!.deleteJob(queue, job.id)
+      }
+    })
+
+    await vi.waitFor(() => expect(processed).toEqual([1]))
+    await clock.tick(3000)
+    release()
+
+    await vi.waitFor(() => expect(processed).toEqual([1, 2]), { timeout: 5000 })
+  })
+
+  it('runs a lower-priority ready job promptly after a higher-priority job retries with no delay', async function () {
+    ctx.boss = await helper.start({ ...ctx.bossConfig, useListenNotify: true, noDefault: true })
+    const queue = ctx.schema
+    await ctx.boss.createQueue(queue, { notify: true })
+
+    const hits: string[] = []
+    await ctx.boss.work<{ id: string }>(queue, { batchSize: 1, notifyPollingIntervalSeconds: 30 }, async ([job]) => {
+      hits.push(`${job.data.id}:${job.retryCount ?? 0}`)
+      if (job.data.id === 'A' && job.retryCount === 0) {
+        await delay(50)
+        throw new Error('retry now')
+      }
+    })
+
+    await delay(250)
+    await ctx.boss.send(queue, { id: 'A' }, { retryLimit: 2, retryDelay: 0, priority: 10 })
+    await ctx.boss.send(queue, { id: 'B' }, { retryLimit: 2, retryDelay: 0, priority: 5 })
+
+    await vi.waitFor(() => expect(hits).toEqual(['A:0', 'A:1', 'B:0']), { timeout: 5000 })
   })
 
   it('discovers deferred jobs created before the worker started', async function () {

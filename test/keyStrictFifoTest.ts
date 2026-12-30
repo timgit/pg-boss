@@ -1,8 +1,35 @@
+import pg from 'pg'
 import { expect } from 'vitest'
 import * as helper from './testHelper.ts'
 import { assertTruthy } from './testHelper.ts'
 import { delay } from '../src/tools.ts'
 import { ctx } from './hooks.ts'
+import type { PgBoss } from '../src/index.ts'
+
+// Five jobs, because a random order of two is right half the time.
+const sequence = [1, 2, 3, 4, 5]
+
+async function connect () {
+  const client = new pg.Client({ connectionString: helper.getConnectionString() })
+  await client.connect()
+  return client
+}
+
+function asDb (client: pg.Client) {
+  return { executeSql: (text: string, values?: unknown[]) => client.query(text, values) }
+}
+
+// Fetches and completes one job at a time, and returns each job's `order`.
+async function drain (boss: PgBoss) {
+  const orders: number[] = []
+
+  for (;;) {
+    const [job] = await boss.fetch<{ order: number }>(ctx.schema)
+    if (!job) return orders
+    orders.push(job.data.order)
+    await boss.complete(ctx.schema, job.id)
+  }
+}
 
 describe('key_strict_fifo', function () {
   // CockroachDB disables partitioning (noTablePartitioning), so only run the non-partitioned variant there
@@ -202,6 +229,65 @@ describe('key_strict_fifo', function () {
       expect(second.id).toBe(newer)
     })
 
+    it(`key_strict_fifo runs one insert() in array order within a key using partition=${partition}`, async function () {
+      ctx.boss = await helper.start({ ...ctx.bossConfig, noDefault: true })
+
+      await ctx.boss.createQueue(ctx.schema, { policy: 'key_strict_fifo', partition })
+
+      await ctx.boss.insert(ctx.schema, sequence.map(order => ({ data: { order }, singletonKey: 'A' })))
+
+      expect(await drain(ctx.boss)).toEqual(sequence)
+    })
+
+    helper.itPglite(`key_strict_fifo runs jobs sent in one transaction in send order using partition=${partition}`, async function () {
+      ctx.boss = await helper.start({ ...ctx.bossConfig, noDefault: true })
+
+      await ctx.boss.createQueue(ctx.schema, { policy: 'key_strict_fifo', partition })
+
+      const tx = await connect()
+
+      try {
+        await tx.query('BEGIN')
+        for (const order of sequence) {
+          await ctx.boss.send(ctx.schema, { order }, { singletonKey: 'A', db: asDb(tx) })
+        }
+        await tx.query('COMMIT')
+      } finally {
+        await tx.end()
+      }
+
+      expect(await drain(ctx.boss)).toEqual(sequence)
+    })
+
+    // CockroachDB aborts the transaction that started first with a retry error.
+    helper.describeMultiConnectionOnly('overlapping transactions', function () {
+      it(`key_strict_fifo runs jobs in send order when a later sender's transaction started first using partition=${partition}`, async function () {
+        ctx.boss = await helper.start({ ...ctx.bossConfig, noDefault: true })
+
+        await ctx.boss.createQueue(ctx.schema, { policy: 'key_strict_fifo', partition })
+
+        const early = await connect()
+        const late = await connect()
+
+        try {
+          await early.query('BEGIN')
+          await early.query('SELECT now()')
+
+          await late.query('BEGIN')
+          await ctx.boss.send(ctx.schema, { order: 1 }, { singletonKey: 'A', db: asDb(late) })
+          await late.query('COMMIT')
+
+          await ctx.boss.send(ctx.schema, { order: 2 }, { singletonKey: 'A', db: asDb(early) })
+          await early.query('COMMIT')
+        } finally {
+          await early.end()
+          await late.end()
+        }
+
+        expect(await drain(ctx.boss)).toEqual([1, 2])
+      })
+    })
+
     it(`key_strict_fifo allows a ready job past a deferred job using partition=${partition}`, async function () {
       ctx.boss = await helper.start({ ...ctx.bossConfig, noDefault: true })
 
@@ -352,6 +438,46 @@ describe('key_strict_fifo', function () {
       const [job2] = await ctx.boss.fetch(ctx.schema)
       expect(job2).toBeTruthy()
       expect(job2.id).toBe(jobId2)
+    })
+
+    it(`fail() leaves a queued job queued while another job holds its key using partition=${partition}`, async function () {
+      ctx.boss = await helper.start({ ...ctx.bossConfig, noDefault: true })
+
+      await ctx.boss.createQueue(ctx.schema, { policy: 'key_strict_fifo', partition })
+
+      const jobId1 = await ctx.boss.send(ctx.schema, { order: 1 }, { singletonKey: 'order-123' })
+      const jobId2 = await ctx.boss.send(ctx.schema, { order: 2 }, { singletonKey: 'order-123', retryLimit: 0 })
+      assertTruthy(jobId2)
+
+      const [job1] = await ctx.boss.fetch(ctx.schema)
+      expect(job1.id).toBe(jobId1)
+
+      // job_i8 allows one active, retry or failed job per key, and the active job holds it
+      const result = await ctx.boss.fail(ctx.schema, jobId2)
+      expect(result.affected).toBe(0)
+
+      const job2 = await ctx.boss.getJobById(ctx.schema, jobId2)
+      assertTruthy(job2)
+      expect(job2.state).toBe('created')
+    })
+
+    it(`fail() of queued jobs with the same key fails only the oldest using partition=${partition}`, async function () {
+      ctx.boss = await helper.start({ ...ctx.bossConfig, noDefault: true })
+
+      await ctx.boss.createQueue(ctx.schema, { policy: 'key_strict_fifo', partition })
+
+      const jobId1 = await ctx.boss.send(ctx.schema, { order: 1 }, { singletonKey: 'order-123', retryLimit: 0 })
+      const jobId2 = await ctx.boss.send(ctx.schema, { order: 2 }, { singletonKey: 'order-123', retryLimit: 0 })
+      assertTruthy(jobId1)
+      assertTruthy(jobId2)
+
+      const result = await ctx.boss.fail(ctx.schema, [jobId2, jobId1])
+      expect(result.affected).toBe(1)
+
+      const job1 = await ctx.boss.getJobById(ctx.schema, jobId1)
+      const job2 = await ctx.boss.getJobById(ctx.schema, jobId2)
+      expect(job1?.state).toBe('failed')
+      expect(job2?.state).toBe('created')
     })
 
     it(`getBlockedKeys returns blocked singletonKeys using partition=${partition}`, async function () {

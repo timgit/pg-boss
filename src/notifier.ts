@@ -3,15 +3,15 @@ import type Manager from './manager.ts'
 import * as plans from './plans.ts'
 import type * as types from './types.ts'
 import { listenRetryDelayMs } from './tools.ts'
-import { emitAndPersistWarning } from './warning.ts'
+import { emitAndPersistWarning, emitWarning, WARNING_TYPES } from './warning.ts'
 
 const events = {
   error: 'error',
   warning: 'warning',
-  listening: 'listening'
+  listening: 'listening',
+  listenerDisconnected: 'listenerDisconnected',
+  listenerReconnected: 'listenerReconnected'
 }
-
-const WARNING_TYPE = 'listen_notify_unavailable'
 
 // Owns the LISTEN/NOTIFY listener lifecycle. A NOTIFY is only ever a latency hint: it
 // wakes workers so they run their normal locking fetch sooner than the polling interval
@@ -55,18 +55,18 @@ class Notifier extends EventEmitter implements types.EventsMixin {
     // Some backends (e.g. CockroachDB) don't implement LISTEN/NOTIFY at all. Skip the
     // listener there even when useListenNotify was requested; polling still runs.
     if (this.#config.noListenNotify) {
-      this.emit(events.warning, {
-        message: `useListenNotify is not supported on the ${this.#config.backend} backend. Continuing with polling only.`,
-        data: { type: WARNING_TYPE, backend: this.#config.backend }
-      })
+      emitWarning(this, WARNING_TYPES.listen_notify_unavailable,
+        `useListenNotify is not supported on the ${this.#config.backend} backend. Continuing with polling only.`,
+        { type: WARNING_TYPES.listen_notify_unavailable, backend: this.#config.backend }
+      )
       return
     }
 
     if (typeof this.#db.listen !== 'function') {
-      this.emit(events.warning, {
-        message: 'useListenNotify is enabled but the database connection does not support LISTEN/NOTIFY. Continuing with polling only.',
-        data: { type: WARNING_TYPE }
-      })
+      emitWarning(this, WARNING_TYPES.listen_notify_unavailable,
+        'useListenNotify is enabled but the database connection does not support LISTEN/NOTIFY. Continuing with polling only.',
+        { type: WARNING_TYPES.listen_notify_unavailable }
+      )
       return
     }
 
@@ -81,6 +81,9 @@ class Notifier extends EventEmitter implements types.EventsMixin {
     this.#attempts++
 
     let handle: types.ListenHandle
+    // True from the loss of an established session until LISTEN succeeds again. Failed reconnect
+    // attempts in between belong to the same outage.
+    let disconnected = false
 
     try {
       // Resolve the channel literal once from the shared SQL expression. LISTEN can't take an
@@ -92,7 +95,17 @@ class Notifier extends EventEmitter implements types.EventsMixin {
       handle = await this.#db.listen!(
         channel,
         payload => this.#manager.notifyQueue(payload),
-        () => this.#manager.forceFetchLnWorkers()
+        () => {
+          this.#manager.forceFetchLnWorkers()
+          if (!disconnected || !current()) return
+          disconnected = false
+          this.#emitConnectionEvent(events.listenerReconnected)
+        },
+        () => {
+          if (disconnected || !current()) return
+          disconnected = true
+          this.#emitConnectionEvent(events.listenerDisconnected)
+        }
       )
     } catch (err: any) {
       if (!current()) return
@@ -106,9 +119,8 @@ class Notifier extends EventEmitter implements types.EventsMixin {
           db: this.#db,
           schema: this.#config.schema,
           persistWarnings: this.#config.persistWarnings,
-          warningEvent: events.warning,
           errorEvent: events.error
-        }, WARNING_TYPE, 'Failed to start LISTEN/NOTIFY listener. Polling until a retry establishes it.', { type: WARNING_TYPE, instance: this.#manager.instanceId, error: err?.message })
+        }, WARNING_TYPES.listen_notify_unavailable, 'Failed to start LISTEN/NOTIFY listener. Polling until a retry establishes it.', { type: WARNING_TYPES.listen_notify_unavailable, instance: this.#manager.instanceId, error: err?.message })
       }
 
       if (current()) this.#scheduleRetry(generation)
@@ -123,6 +135,16 @@ class Notifier extends EventEmitter implements types.EventsMixin {
 
     this.#handle = handle
     this.emit(events.listening, { attempts: this.#attempts })
+  }
+
+  // The db adapter calls this from its reconnect logic, where a throw from an event listener would
+  // read as a failed connection. It is emitted as an error instead.
+  #emitConnectionEvent (event: string) {
+    try {
+      this.emit(event)
+    } catch (err) {
+      this.emit(events.error, err)
+    }
   }
 
   #scheduleRetry (generation: number) {
