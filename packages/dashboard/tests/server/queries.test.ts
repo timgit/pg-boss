@@ -149,6 +149,17 @@ describe('Queue Queries', () => {
       expect(queues).toHaveLength(1)
       expect(queues[0].name).toBe('EMAIL-QUEUE')
     })
+
+    it('treats LIKE wildcards in the search as plain characters', async () => {
+      await createTestQueue('user_sync')
+      await createTestQueue('user-sync')
+
+      const names = async (search: string) =>
+        (await getQueuePage(ctx.connectionString, ctx.schema, { limit: L, search })).rows.map(q => q.name)
+
+      expect(await names('user_sync')).toEqual(['user_sync'])
+      expect(await names('%')).toEqual([])
+    })
   })
 
   describe('getQueue', () => {
@@ -291,6 +302,13 @@ describe('Queue Queries', () => {
 
       const count = await getQueueCount(ctx.connectionString, ctx.schema, { search: 'email' })
       expect(count).toBe(2)
+    })
+
+    it('counts LIKE wildcards in the search as plain characters', async () => {
+      await createTestQueue('user_sync')
+      await createTestQueue('user-sync')
+
+      expect(await getQueueCount(ctx.connectionString, ctx.schema, { search: 'user_sync' })).toBe(1)
     })
   })
 
