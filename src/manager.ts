@@ -1568,14 +1568,18 @@ class Manager extends EventEmitter implements types.EventsMixin {
       return isNotifyActive() ? notifyInterval : interval
     }
 
-    const getNextDeferredDelay = async (claimed: types.Job<ReqData>[]): Promise<number | null> => {
+    const getNextDeferredDelay = async (since: string | null): Promise<{ delayMs: number | null, now: string | null } | null> => {
       if (!isNotifyActive()) return null
 
       const { table } = this.queues![name]
-      const sql = plans.nextDeferredStartAfter(this.config.schema, table, name, claimed.length > 0)
-      const { rows } = await this.db.executeSql(sql, claimed.length > 0 ? [claimed.map(job => job.id)] : [])
+      const sql = plans.nextDeferredStartAfter(this.config.schema, table, name, since !== null)
+      const { rows } = await this.db.executeSql(sql, since !== null ? [since] : [])
       const raw = rows[0]?.delayMs
-      return raw == null ? null : Number(raw)
+      const now = rows[0]?.now
+      return {
+        delayMs: raw == null ? null : Number(raw),
+        now: typeof now === 'string' ? now : null
+      }
     }
 
     const createWorker = (workerId: string, workId: string) => {
