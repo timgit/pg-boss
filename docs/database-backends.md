@@ -682,9 +682,9 @@ to distribute write load across ranges. Hash-sharded indexes help avoid hotspots
 - Fire-and-forget semantics are acceptable
 
 **Throughput reference points:**
-- PostgreSQL job queues: 7-30k jobs/sec ([benchmarks](https://gist.github.com/chanks/7585810), [Tembo MQ](https://legacy.tembo.io/blog/mq-stack-benchmarking/))
+- PostgreSQL job queues: 7-30k jobs/sec ([benchmarks](https://gist.github.com/chanks/7585810), [Tembo MQ](https://web.archive.org/web/20260115011504/https://legacy.tembo.io/blog/mq-stack-benchmarking))
 - Kafka: 1-2M messages/sec ([LinkedIn](https://engineering.linkedin.com/kafka/benchmarking-apache-kafka-2-million-writes-second-three-cheap-machines), [Honeycomb](https://developer.confluent.io/learn-more/podcasts/handling-2-million-apache-kafka-messages-per-second-at-honeycomb/))
-- Redis Streams: 1-7M messages/sec ([benchmarks](https://goatreview.com/building-a-high-performance-message-queue-with-redis-streams/))
+- Redis Streams: 1-7M messages/sec ([benchmarks](https://web.archive.org/web/20260712120407/https://goatreview.com/building-a-high-performance-message-queue-with-redis-streams/))
 
 ## Known limitations and race conditions
 
