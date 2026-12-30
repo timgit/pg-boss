@@ -3106,10 +3106,10 @@ class Manager extends EventEmitter implements types.EventsMixin {
   // batch of completed blocking parents, then decrement their children and clear blocking per
   // parent queue (decrementDependents and clearBlocking are each keyed by a single name). Returns
   // the number of parents resolved so the resolver can loop until a batch drains.
-  async resolveFlowJobsDistributed (table: string, names: string[], childNames: string[]): Promise<number> {
-    const select = plans.selectBlockingParents(this.config.schema, table, names, childNames, this.config.noSkipLocked)
+  async resolveFlowJobsDistributed (table: string, names: string[], childNames: string[], db: types.IDatabase = this.db, ids?: string[]): Promise<number> {
+    const select = plans.selectBlockingParents(this.config.schema, table, names, childNames, this.config.noSkipLocked, ids)
 
-    return this.ensureTransaction(this.db, async (tx) => {
+    return this.ensureTransaction(db, async (tx) => {
       const { rows } = await tx.executeSql(select.text, select.values)
 
       if (rows.length === 0) {
@@ -3133,6 +3133,29 @@ class Manager extends EventEmitter implements types.EventsMixin {
 
       return rows.length
     })
+  }
+
+  // Runs before a delete that can remove completed flow parents, and releases their children as the
+  // flow resolver would. It clears `blocking` in the statement that releases them. A delete that then
+  // fails leaves nothing to release twice, on any `db`. A parent that completes after this counts as
+  // deleted while it was active. One read of job_i9 when no parent waits.
+  async #releaseChildren (db: types.IDatabase, name: string, table: string, ids?: string[]): Promise<void> {
+    const { schema, noMultiMutationCte } = this.config
+    const probe = plans.getQueuesToResolve(schema, [{ table, names: [name] }], ids)
+
+    for (;;) {
+      const { rows } = await db.executeSql(probe.text, probe.values)
+      if (!rows.length) return
+
+      const childNames = rows.map((row: { childName: string }) => row.childName)
+      const audit = plans.resolveFlowJobs(schema, table, [name], childNames, ids)
+      const resolved = noMultiMutationCte
+        ? await this.resolveFlowJobsDistributed(table, [name], childNames, db, ids)
+        : Number((await db.executeSql(audit.text, audit.values)).rows[0].resolved)
+
+      // Fewer than a batch: the rest are locked by a resolver pass that is releasing them.
+      if (resolved < plans.FLOW_BATCH_SIZE) return
+    }
   }
 
   private async expireJobsDistributed (table: string, select: plans.SqlQuery, outputData: any): Promise<number> {
@@ -3269,6 +3292,9 @@ class Manager extends EventEmitter implements types.EventsMixin {
 
     return this.#telemetry.settle('delete', name, ids, async () => {
       const { table } = await this.getQueueCache(name)
+
+      // A fenced id only matches an active job, which has no children to release.
+      if (!attempts || attempts.includes(undefined)) await this.#releaseChildren(db, name, table, ids)
 
       const sql = plans.deleteJobsById(this.config.schema, table, attempts)
       const result = await db.executeSql(sql, attempts ? [name, ids, plans.attemptPairs(ids, attempts)] : [name, ids])
@@ -3634,7 +3660,16 @@ class Manager extends EventEmitter implements types.EventsMixin {
           ? `Queue ${name} was not deleted: queue ${referrer.name} uses it as its dead letter queue`
           : `Queue ${name} was not deleted: jobs in queue ${referrer.name} name it as their dead letter queue`)
       }
+    }
 
+    try {
+      await this.#releaseChildren(this.db, name, queue.table)
+    } catch (err: any) {
+      // Another instance already deleted the queue and dropped its table.
+      if (err?.code !== plans.PG_ERROR.undefinedTable) throw err
+    }
+
+    if (!queue.partition) {
       await this.#deleteInBatches(name, (options) => plans.deleteAllJobs(this.config.schema, queue.table, name, options))
     }
 
@@ -3697,6 +3732,7 @@ class Manager extends EventEmitter implements types.EventsMixin {
   async deleteStoredJobs (name: string): Promise<number> {
     Attorney.assertQueueName(name)
     const { table } = await this.getQueueCache(name)
+    await this.#releaseChildren(this.db, name, table)
     return this.#deleteInBatches(name, (options) => plans.deleteStoredJobs(this.config.schema, table, name, options))
   }
 
@@ -3713,6 +3749,7 @@ class Manager extends EventEmitter implements types.EventsMixin {
 
     Attorney.assertQueueName(name)
     const { table, partition } = await this.getQueueCache(name)
+    await this.#releaseChildren(this.db, name, table)
 
     if (partition) {
       const sql = plans.truncateTable(this.config.schema, table)

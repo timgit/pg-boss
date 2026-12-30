@@ -131,6 +131,122 @@ describe('flows', function () {
     expect(await ctx.boss.getJobById(ctx.schema, flow.parent)).toBeFalsy()
   })
 
+  it('should release dependents when deleteJob() deletes a completed parent', async function () {
+    ctx.boss = await helper.start({ ...ctx.bossConfig, supervise: false })
+
+    const flow = await ctx.boss.flow([
+      { ref: 'parent', name: ctx.schema },
+      { ref: 'child', name: ctx.schema, dependsOn: ['parent'] }
+    ])
+
+    await ctx.boss.fetch(ctx.schema)
+    await ctx.boss.complete(ctx.schema, flow.parent)
+    await ctx.boss.deleteJob(ctx.schema, flow.parent)
+
+    const [child] = await ctx.boss.fetch(ctx.schema)
+    expect(child?.id).toBe(flow.child)
+  })
+
+  it('should not decrement dependents twice when deleteJob() follows resolveFlow()', async function () {
+    ctx.boss = await helper.start({ ...ctx.bossConfig, supervise: false })
+
+    const flow = await ctx.boss.flow([
+      { ref: 'p1', name: ctx.schema },
+      { ref: 'p2', name: ctx.schema },
+      { ref: 'child', name: ctx.schema, dependsOn: ['p1', 'p2'] }
+    ])
+
+    const [first] = await ctx.boss.fetch(ctx.schema)
+    await ctx.boss.complete(ctx.schema, first.id)
+    await ctx.boss.resolveFlow()
+    await ctx.boss.deleteJob(ctx.schema, first.id)
+
+    const child = await ctx.boss.getJobById(ctx.schema, flow.child)
+    assertTruthy(child)
+    expect(child.blocked).toBe(true)
+    expect(child.pendingDependencies).toBe(1)
+  })
+
+  it('should release dependents when deleteStoredJobs() deletes a completed parent', async function () {
+    ctx.boss = await helper.start({ ...ctx.bossConfig, supervise: false })
+
+    const flow = await ctx.boss.flow([
+      { ref: 'parent', name: ctx.schema },
+      { ref: 'child', name: ctx.schema, dependsOn: ['parent'] }
+    ])
+
+    await ctx.boss.fetch(ctx.schema)
+    await ctx.boss.complete(ctx.schema, flow.parent)
+    expect(await ctx.boss.deleteStoredJobs(ctx.schema)).toBe(1)
+
+    const [child] = await ctx.boss.fetch(ctx.schema)
+    expect(child?.id).toBe(flow.child)
+  })
+
+  it('should release dependents in another queue on deleteAllJobs(name) and deleteQueue(name)', async function () {
+    ctx.boss = await helper.start({ ...ctx.bossConfig, supervise: false })
+    const parentQueue = `${ctx.schema}_parent`
+    const childQueue = `${ctx.schema}_child`
+    await ctx.boss.createQueue(parentQueue)
+    await ctx.boss.createQueue(childQueue)
+
+    const flow1 = await ctx.boss.flow([
+      { ref: 'parent', name: parentQueue },
+      { ref: 'child', name: childQueue, dependsOn: ['parent'] }
+    ])
+
+    await ctx.boss.fetch(parentQueue)
+    await ctx.boss.complete(parentQueue, flow1.parent)
+    await ctx.boss.deleteAllJobs(parentQueue)
+
+    const [child1] = await ctx.boss.fetch(childQueue)
+    expect(child1?.id).toBe(flow1.child)
+
+    const flow2 = await ctx.boss.flow([
+      { ref: 'parent', name: parentQueue },
+      { ref: 'child', name: childQueue, dependsOn: ['parent'] }
+    ])
+
+    await ctx.boss.fetch(parentQueue)
+    await ctx.boss.complete(parentQueue, flow2.parent)
+    await ctx.boss.deleteQueue(parentQueue)
+
+    const [child2] = await ctx.boss.fetch(childQueue)
+    expect(child2?.id).toBe(flow2.child)
+  })
+
+  helper.itPostgresOnly('should release dependents in another queue on partitioned deleteAllJobs(name) and deleteQueue(name)', async function () {
+    ctx.boss = await helper.start({ ...ctx.bossConfig, supervise: false })
+    const parentQueue = `${ctx.schema}_p_parent`
+    const childQueue = `${ctx.schema}_p_child`
+    await ctx.boss.createQueue(parentQueue, { partition: true })
+    await ctx.boss.createQueue(childQueue, { partition: true })
+
+    const flow1 = await ctx.boss.flow([
+      { ref: 'parent', name: parentQueue },
+      { ref: 'child', name: childQueue, dependsOn: ['parent'] }
+    ])
+
+    await ctx.boss.fetch(parentQueue)
+    await ctx.boss.complete(parentQueue, flow1.parent)
+    expect(await ctx.boss.deleteAllJobs(parentQueue)).toBeNull()
+
+    const [child1] = await ctx.boss.fetch(childQueue)
+    expect(child1?.id).toBe(flow1.child)
+
+    const flow2 = await ctx.boss.flow([
+      { ref: 'parent', name: parentQueue },
+      { ref: 'child', name: childQueue, dependsOn: ['parent'] }
+    ])
+
+    await ctx.boss.fetch(parentQueue)
+    await ctx.boss.complete(parentQueue, flow2.parent)
+    await ctx.boss.deleteQueue(parentQueue)
+
+    const [child2] = await ctx.boss.fetch(childQueue)
+    expect(child2?.id).toBe(flow2.child)
+  })
+
   helper.itPostgresOnly('should only audit the queue tables that have a completed parent', async function () {
     const db = await helper.getDb()
     const statements: string[] = []

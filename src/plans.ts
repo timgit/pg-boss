@@ -4481,7 +4481,8 @@ export function getFlowParentQueues (schema: string): string {
 // parents' dependency rows. The statement opens only the tables it names and never every partition
 // through job. $n holds the queue names in the nth table. A parent with no dependency rows left is
 // released by maintenance (clearEdgelessBlocking).
-export function getQueuesToResolve (schema: string, groups: Array<{ table: string, names: string[] }>): SqlQuery {
+// With `ids`, only those parents, for a delete that is about to remove them.
+export function getQueuesToResolve (schema: string, groups: Array<{ table: string, names: string[] }>, ids?: string[]): SqlQuery {
   return {
     text: groups.map((group, i) => `(
       SELECT DISTINCT p.name, d.child_name AS "childName"
@@ -4491,8 +4492,9 @@ export function getQueuesToResolve (schema: string, groups: Array<{ table: strin
       WHERE p.blocking
         AND p.state = '${JOB_STATES.completed}'
         AND p.name = ANY($${i + 1}::text[])
+        ${ids ? `AND p.id = ANY($${groups.length + 1}::uuid[])` : ''}
     )`).join(' UNION ALL '),
-    values: groups.map(group => group.names)
+    values: ids ? [...groups.map(group => group.names), ids] : groups.map(group => group.names)
   }
 }
 
@@ -4535,8 +4537,8 @@ export function clearEdgelessBlocking (schema: string, table: string): string {
 // that reach zero, and clears `blocking` on the resolved parents so they leave the job_i9 index
 // and are never reprocessed. $1 is the chunk of queue names (for partition pruning), $2 the queue
 // names of their children (see lockedChildrenCte and childrenListed). Returns the number of parents
-// resolved so the caller can loop until a batch drains.
-export function resolveFlowJobs (schema: string, table: string, names: string[], childNames: string[]): SqlQuery {
+// resolved so the caller can loop until a batch drains. `ids` limits it to those parents.
+export function resolveFlowJobs (schema: string, table: string, names: string[], childNames: string[], ids?: string[]): SqlQuery {
   return {
     text: `
     WITH locked_parents AS (
@@ -4545,6 +4547,7 @@ export function resolveFlowJobs (schema: string, table: string, names: string[],
       WHERE j.blocking
         AND j.state = '${JOB_STATES.completed}'
         AND j.name = ANY($1::text[])
+        ${ids ? 'AND j.id = ANY($3::uuid[])' : ''}
         AND ${childrenListed(schema, 'j', '$2')}
       ORDER BY j.name, j.id
       FOR UPDATE OF j SKIP LOCKED
@@ -4572,7 +4575,7 @@ export function resolveFlowJobs (schema: string, table: string, names: string[],
     )
     SELECT COUNT(*)::int AS resolved FROM cleared
   `,
-    values: [names, childNames]
+    values: ids ? [names, childNames, ids] : [names, childNames]
   }
 }
 
@@ -4580,7 +4583,7 @@ export function resolveFlowJobs (schema: string, table: string, names: string[],
 // parents without mutating, so the caller can run the single-mutation decrementDependents() and
 // clearBlocking() separately within one transaction. $1 is the chunk of queue names, $2 the queue
 // names of their children (see childrenListed); SKIP LOCKED is omitted under noSkipLocked.
-export function selectBlockingParents (schema: string, table: string, names: string[], childNames: string[], noSkipLocked?: boolean): SqlQuery {
+export function selectBlockingParents (schema: string, table: string, names: string[], childNames: string[], noSkipLocked?: boolean, ids?: string[]): SqlQuery {
   return {
     text: `
       SELECT j.name, j.id
@@ -4588,12 +4591,13 @@ export function selectBlockingParents (schema: string, table: string, names: str
       WHERE j.blocking
         AND j.state = '${JOB_STATES.completed}'
         AND j.name = ANY($1::text[])
+        ${ids ? 'AND j.id = ANY($3::uuid[])' : ''}
         AND ${childrenListed(schema, 'j', '$2')}
       ORDER BY j.name, j.id
       FOR UPDATE${noSkipLocked ? '' : ' SKIP LOCKED'}
       LIMIT ${FLOW_BATCH_SIZE}
     `,
-    values: [names, childNames]
+    values: ids ? [names, childNames, ids] : [names, childNames]
   }
 }
 
@@ -4927,8 +4931,10 @@ export function deleteQueuedJobs (schema: string, table: string, name: string, o
   return deleteJobsBatch(schema, table, name, `state < '${JOB_STATES.active}'`, options)
 }
 
+// deleteStoredJobs() releases the children of the queue's completed parents first. A parent that
+// completes during the walk stays for the flow resolver, as in deletion().
 export function deleteStoredJobs (schema: string, table: string, name: string, options: WalkBatchOptions = {}): string {
-  return deleteJobsBatch(schema, table, name, `state > '${JOB_STATES.active}'`, options)
+  return deleteJobsBatch(schema, table, name, `state > '${JOB_STATES.active}' AND NOT (blocking AND state = '${JOB_STATES.completed}')`, options)
 }
 
 export function deleteAllJobs (schema: string, table: string, name: string, options: WalkBatchOptions = {}): string {
