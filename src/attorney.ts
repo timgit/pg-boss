@@ -138,7 +138,11 @@ const ISO_DATE = /^\d{4}-\d{2}-\d{2}/
 const ZONELESS_TIME = /^(?:[T ]\d{2}(?::\d{2}(?::\d{2}(?:[.,]\d+)?)?)?)?$/
 
 function pinZonelessDateTime (value: string) {
-  return ISO_DATE.test(value) && ZONELESS_TIME.test(value.slice(10)) ? value + 'Z' : value
+  // Postgres ignores whitespace around the literal, so a padded value reaches the same cast
+  // and needs the same pin. Judging the trimmed string keeps ' 2027-01-01T08:00:00 ' from
+  // resolving in the session zone while the unpadded spelling resolves as UTC.
+  const trimmed = value.trim()
+  return ISO_DATE.test(trimmed) && ZONELESS_TIME.test(trimmed.slice(10)) ? trimmed + 'Z' : value
 }
 
 // An option set to undefined counts as not set.

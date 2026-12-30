@@ -134,7 +134,8 @@ describe('delayed jobs', function () {
     ['a minute-precision date time string with no zone', '2027-01-01T08:00', INSTANT],
     ['a space-separated date time string', '2027-01-01 08:00:00', INSTANT],
     ['a fractional-second date time string with no zone', '2027-01-01 08:00:00.5', '2027-01-01T08:00:00.500Z'],
-    ['a date-only string', '2027-01-01', '2027-01-01T00:00:00.000Z']
+    ['a date-only string', '2027-01-01', '2027-01-01T00:00:00.000Z'],
+    ['a date time string padded with whitespace', '  2027-01-01T08:00:00  ', INSTANT]
   ] as const) {
     it(`should resolve ${label} as UTC`, async function () {
       ctx.boss = await helper.start(ctx.bossConfig)
