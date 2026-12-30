@@ -246,6 +246,23 @@ describe('failure', function () {
     expect((job.output as { message: string }).message).toBe(message)
   })
 
+  it('failure with an error message jsonb cannot hold should still fail the job', async function () {
+    ctx.boss = await helper.start(ctx.bossConfig)
+
+    // A NUL character, then an emoji cut in half.
+    const messages = ['a.txt\0b.txt', 'sent 🚀'.slice(0, 6)]
+
+    await ctx.boss.insert(ctx.schema, messages.map(() => ({ retryLimit: 0 })))
+    await ctx.boss.work(ctx.schema, async () => { throw new Error(messages.shift()) })
+
+    const result = await ctx.boss.drain(ctx.schema)
+    expect(result).toEqual({ processed: 2, failed: 2, timedOut: false })
+
+    const jobs = await ctx.boss.findJobs(ctx.schema)
+    expect(jobs.map(job => job.state)).toEqual(['failed', 'failed'])
+    expect(jobs.map(job => (job.output as { message: string }).message).sort()).toEqual(['a.txt\uFFFDb.txt', 'sent \uFFFD'])
+  })
+
   it('dead letter queues are working', async function () {
     ctx.boss = await helper.start({ ...ctx.bossConfig, noDefault: true })
 

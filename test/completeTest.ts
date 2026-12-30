@@ -77,6 +77,24 @@ describe('complete', function () {
     expect(job.output).toEqual({ value: finishedAt.toISOString() })
   })
 
+  it('should replace characters jsonb cannot store in job.output', async function () {
+    ctx.boss = await helper.start(ctx.bossConfig)
+
+    const jobId = await ctx.boss.send(ctx.schema)
+    assertTruthy(jobId)
+
+    // The last value is a backslash followed by the text u0000. It holds no NUL character.
+    await ctx.boss.work(ctx.schema, async () => ({ nul: 'a\0b', cut: '🚀'.slice(0, 1), whole: '🚀\n', text: '\\u0000' }))
+
+    const result = await ctx.boss.drain(ctx.schema)
+    expect(result).toEqual({ processed: 1, failed: 0, timedOut: false })
+
+    const job = await ctx.boss.getJobById(ctx.schema, jobId)
+    assertTruthy(job)
+    expect(job.state).toBe(states.completed)
+    expect(job.output).toEqual({ nul: 'a\uFFFDb', cut: '\uFFFD', whole: '🚀\n', text: '\\u0000' })
+  })
+
   it('should store job error in job.output from fail()', async function () {
     ctx.boss = await helper.start(ctx.bossConfig)
 

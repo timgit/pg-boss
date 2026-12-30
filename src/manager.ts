@@ -12,7 +12,7 @@ import * as plans from './plans.ts'
 import { percentile } from './latency.ts'
 import type Timekeeper from './timekeeper.ts'
 import * as timekeeper from './timekeeper.ts'
-import { delay, isConnectionError, resolveWithinSeconds, toJsonText } from './tools.ts'
+import { delay, isConnectionError, resolveWithinSeconds, toJsonText, toStorableJson } from './tools.ts'
 import * as types from './types.ts'
 import Worker from './worker.ts'
 import { JobSpy, type JobSpyInterface } from './spy.ts'
@@ -2963,9 +2963,11 @@ class Manager extends EventEmitter implements types.EventsMixin {
       : { value: data })
 
     // An object's toJSON() can return something else. A Date or a URL becomes a string here.
-    return (typeof result === 'object' && !Array.isArray(result))
+    // jsonb refuses a NUL and half of a surrogate pair. An error message can hold either, and a
+    // refused fail() would leave the job active until it expires.
+    return toStorableJson((typeof result === 'object' && !Array.isArray(result))
       ? result
-      : { value: result }
+      : { value: result })
   }
 
   private mapCommandResponse (ids: string[], result: { rows: any[] } | null): types.CommandResponse {

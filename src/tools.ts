@@ -193,6 +193,17 @@ function toJsonText (value: unknown): string | null {
   return value == null ? null : JSON.stringify(value)
 }
 
+// The JSON escapes jsonb refuses: a NUL character, and a surrogate, which JSON.stringify() escapes only
+// when it has no pair. An escaped backslash is matched first, because the text after it can look like one.
+const UNSTORABLE_ESCAPE = /(\\\\)|\\u(?:0000|d[89a-f][0-9a-f]{2})/g
+
+// Replaces each NUL character and unpaired surrogate in a value with U+FFFD, which jsonb can store.
+function toStorableJson (value: object): object {
+  const text = JSON.stringify(value)
+  const storable = text.replace(UNSTORABLE_ESCAPE, (_, backslash) => backslash ?? '\uFFFD')
+  return storable === text ? value : JSON.parse(storable)
+}
+
 export {
   clockDelay,
   delay,
@@ -203,5 +214,6 @@ export {
   resolveWithinSeconds,
   sqlLiteral,
   toJsonText,
+  toStorableJson,
   unwrapSQLResult
 }
