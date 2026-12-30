@@ -59,6 +59,24 @@ describe('complete', function () {
     expect((jobWithMetadata as any).output.msg).toBe(completionData.msg)
   })
 
+  it('should wrap a Date returned by a worker in value prop', async function () {
+    ctx.boss = await helper.start(ctx.bossConfig)
+
+    const jobId = await ctx.boss.send(ctx.schema)
+    assertTruthy(jobId)
+
+    const finishedAt = new Date()
+    await ctx.boss.work(ctx.schema, async () => finishedAt)
+
+    const result = await ctx.boss.drain(ctx.schema)
+    expect(result).toEqual({ processed: 1, failed: 0, timedOut: false })
+
+    const job = await ctx.boss.getJobById(ctx.schema, jobId)
+    assertTruthy(job)
+    expect(job.state).toBe(states.completed)
+    expect(job.output).toEqual({ value: finishedAt.toISOString() })
+  })
+
   it('should store job error in job.output from fail()', async function () {
     ctx.boss = await helper.start(ctx.bossConfig)
 

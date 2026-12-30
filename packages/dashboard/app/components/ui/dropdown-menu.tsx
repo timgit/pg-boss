@@ -27,7 +27,7 @@ function DropdownMenuSubTrigger ({
   return (
     <Menu.SubmenuTrigger
       className={cn(
-        'flex cursor-default select-none items-center rounded-sm px-2 py-1.5 text-sm outline-none',
+        'flex cursor-pointer select-none items-center rounded-sm px-2 py-1.5 text-sm outline-none',
         'focus:bg-[var(--surface-hover)]',
         'data-open:bg-[var(--surface-hover)]',
         inset && 'pl-8',
@@ -94,10 +94,24 @@ function DropdownMenuItem ({ className, inset, ...props }: ComponentProps<typeof
   return (
     <Menu.Item
       className={cn(
-        'relative flex cursor-default select-none items-center rounded-sm px-2 py-1.5 text-sm outline-none transition-colors',
+        'relative flex cursor-pointer select-none items-center rounded-sm px-2 py-1.5 text-sm outline-none transition-colors',
         'data-highlighted:bg-[var(--surface-hover)] data-highlighted:text-[var(--text-primary)]',
         'data-disabled:pointer-events-none data-disabled:opacity-50',
         inset && 'pl-8',
+        className
+      )}
+      {...props}
+    />
+  )
+}
+
+/** A menu item that is a link. Pass the link as `render`, such as a `SchemaLink`. */
+function DropdownMenuLinkItem ({ className, ...props }: ComponentProps<typeof Menu.LinkItem>) {
+  return (
+    <Menu.LinkItem
+      className={cn(
+        'relative flex cursor-pointer select-none items-center rounded-sm px-2 py-1.5 text-sm text-[var(--text-primary)] no-underline outline-none transition-colors',
+        'data-highlighted:bg-[var(--surface-hover)]',
         className
       )}
       {...props}
@@ -109,7 +123,7 @@ function DropdownMenuCheckboxItem ({ className, children, checked, ...props }: C
   return (
     <Menu.CheckboxItem
       className={cn(
-        'relative flex cursor-default select-none items-center rounded-sm py-1.5 pl-8 pr-2 text-sm outline-none transition-colors',
+        'relative flex cursor-pointer select-none items-center rounded-sm py-1.5 pl-8 pr-2 text-sm outline-none transition-colors',
         'data-highlighted:bg-[var(--surface-hover)] data-highlighted:text-[var(--text-primary)]',
         'data-disabled:pointer-events-none data-disabled:opacity-50',
         className
@@ -129,7 +143,7 @@ function DropdownMenuRadioItem ({ className, children, ...props }: ComponentProp
   return (
     <Menu.RadioItem
       className={cn(
-        'relative flex cursor-default select-none items-center rounded-sm py-1.5 pl-8 pr-2 text-sm outline-none transition-colors',
+        'relative flex cursor-pointer select-none items-center rounded-sm py-1.5 pl-8 pr-2 text-sm outline-none transition-colors',
         'data-highlighted:bg-[var(--surface-hover)] data-highlighted:text-[var(--text-primary)]',
         'data-disabled:pointer-events-none data-disabled:opacity-50',
         className
@@ -184,6 +198,7 @@ export {
   DropdownMenuTrigger,
   DropdownMenuContent,
   DropdownMenuItem,
+  DropdownMenuLinkItem,
   DropdownMenuCheckboxItem,
   DropdownMenuRadioItem,
   DropdownMenuLabel,

@@ -16,11 +16,38 @@ boss.on('error', error => logger.error(error));
 ```
 ## `warning`
 
-pg-boss can emit `warning` events during monitoring and maintenance. The payload has `message` and `data` properties with the details.
+pg-boss can emit `warning` events at startup, from workers, and during monitoring and maintenance. The payload has these properties:
+
+* `type`: one of the types under [Warning types](#warning-types) or [Startup and configuration warnings](#startup-and-configuration-warnings)
+* `message`: a description of the issue
+* `data`: the details, which depend on `type`
+
+Some warnings also repeat the type in `data.type`. That field is deprecated. Use the top-level `type` instead.
 
 ```js
-boss.on('warning', ({ message, data }) => {
-  console.log('pg-boss warning:', message, data);
+boss.on('warning', warning => {
+  switch (warning.type) {
+    case 'queue_paused':
+      alertPaused(warning.data.name, warning.data.pausedOn);
+      break;
+    case 'queue_backlog':
+      alertBacklog(warning.data.name, warning.data.queuedCount);
+      break;
+    default:
+      console.log('pg-boss warning:', warning.type, warning.message, warning.data);
+  }
+});
+```
+
+The exported `warningTypes` object has a constant for each type:
+
+```js
+import { warningTypes } from 'pg-boss';
+
+boss.on('warning', warning => {
+  if (warning.type === warningTypes.queue_paused) {
+    alertPaused(warning.data.name, warning.data.pausedOn);
+  }
 });
 ```
 
@@ -101,6 +128,7 @@ These warnings describe how this instance is set up. Each fires when the instanc
 | `transaction_timeout_probe` | pg-boss asked the server which transaction timeout it recognizes, or did a trial run of the `pg_settings` read it needs to apply a timeout, and the statement failed. Transactional handlers then run with no database-side bound (see [`transactionTimeoutSeconds`](./workers.md#work-name-options-handler)). Every other bound still applies: the handler's own timeout, the rollback deadline and `expireInSeconds`. pg-boss retries the probe a minute later and emits the warning once per process | `type` |
 | `start_retry` | [`start({ attempts })`](./ops.md#start-options) failed its first try and will try again. Emitted once per call, not per try | `type`, `attempts`, `error` |
 | `schema_newer` | The database's schema version is newer than the one this release of pg-boss uses, as during a rolling upgrade or after a rollback. The instance runs without honoring what the newer versions added (see [Upgrades](../install.md#upgrades)). Emitted once per `start()` | `type`, `schemaVersion`, `releaseSchemaVersion` |
+| `unsupported_backend` | The database is YugabyteDB, which pg-boss doesn't support, and the instance doesn't use `backend: 'yugabytedb'` (see [Database backends](../database-backends.md#not-supported-yugabytedb)). Emitted once per `start()` | `backend` |
 
 ## `wip`
 
@@ -147,11 +175,36 @@ After `stop({ close: false })` the event fires while the connection pool is stil
 
 ## `listening`
 
-Emitted when the [`LISTEN/NOTIFY`](./workers.md#low-latency-dispatch-with-listen-notify) listener is established by `start()` or by a retry after it failed. `attempts` counts the attempts since `start()`. A value above 1 means the listener recovered from a [`listen_notify_unavailable`](#warning-types) warning. Workers on notify-enabled queues then wait on NOTIFY and poll only at `notifyPollingIntervalSeconds`. A listener that drops later reconnects on its own without emitting this again.
+Emitted when the [`LISTEN/NOTIFY`](./workers.md#low-latency-dispatch-with-listen-notify) listener is established by `start()` or by a retry after it failed. `attempts` counts the attempts since `start()`. A value above 1 means the listener recovered from a [`listen_notify_unavailable`](#warning-types) warning. Workers on notify-enabled queues then wait on NOTIFY and poll only at `notifyPollingIntervalSeconds`. A listener that drops later reconnects on its own and emits [`listenerDisconnected`](#listenerdisconnected) and [`listenerReconnected`](#listenerreconnected) instead.
 
 ```js
 boss.on('listening', ({ attempts }) => {
   if (attempts > 1) logger.info(`LISTEN/NOTIFY listener established after ${attempts} attempts`)
+})
+```
+
+## `listenerDisconnected`
+
+Emitted when an established [`LISTEN/NOTIFY`](./workers.md#low-latency-dispatch-with-listen-notify) listener loses its connection. It fires once per outage and has no payload. pg-boss retries the connection with backoff (1 second doubling to 30). Until it succeeds, workers on notify-enabled queues find jobs by polling at `notifyPollingIntervalSeconds`.
+
+The connection failure itself is also emitted as an [`error`](#error). `stop()` closes the listener without emitting this event.
+
+This event and `listenerReconnected` need a connection that reports the loss. The built-in connection pool does. The Bun adapter reconnects without reporting it, and neither event fires there. A custom `db` adapter reports it by calling the `onDisconnect` argument of `listen`.
+
+## `listenerReconnected`
+
+Emitted once `LISTEN` succeeds again after [`listenerDisconnected`](#listenerdisconnected). It has no payload. Workers on notify-enabled queues fetch right away to pick up jobs whose notifications were missed.
+
+```js
+let disconnectedAt
+
+boss.on('listenerDisconnected', () => {
+  disconnectedAt = Date.now()
+  logger.warn('LISTEN/NOTIFY listener lost, polling until it reconnects')
+})
+
+boss.on('listenerReconnected', () => {
+  logger.info(`LISTEN/NOTIFY listener back after ${Date.now() - disconnectedAt}ms`)
 })
 ```
 

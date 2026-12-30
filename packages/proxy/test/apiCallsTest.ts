@@ -3,6 +3,7 @@ import { createProxyService } from '../src/index.js'
 import { bossMethodNames } from '../src/routes.js'
 import { findJobsOptionsSchema } from '../src/contracts.js'
 import { Hono, type MiddlewareHandler } from 'hono'
+import { HTTPException } from 'hono/http-exception'
 
 type BossMethod = string
 
@@ -260,8 +261,9 @@ describe('proxy api routes', () => {
       // Request without auth header should be rejected
       const request = await postJson('http://local/api/send', { name: 'queue' })
       const response = await app.fetch(request)
-      // Auth is enforced (may return 401, 403, or 500 if middleware throws)
-      expect(response.status).not.toBe(200)
+      expect(response.status).toBe(401)
+      expect(response.headers.get('www-authenticate')).toMatch(/^Basic/)
+      expect(await response.json()).toEqual({ ok: false, error: { message: 'Unauthorized' } })
     })
 
     it('rejects requests with wrong credentials', async () => {
@@ -281,7 +283,41 @@ describe('proxy api routes', () => {
         body: JSON.stringify({ name: 'queue' })
       })
       const response = await app.fetch(request)
-      expect(response.status).not.toBe(200)
+      expect(response.status).toBe(401)
+    })
+
+    it('answers a CORS preflight without credentials and still refuses the request itself', async () => {
+      const { boss, calls } = createBossMock()
+      const { app } = await createProxyService({
+        options: {},
+        bossFactory: () => boss as any,
+        env: {
+          PGBOSS_PROXY_AUTH_USERNAME: 'admin',
+          PGBOSS_PROXY_AUTH_PASSWORD: 'secret',
+          PGBOSS_PROXY_CORS_ORIGIN: 'https://example.com'
+        }
+      })
+
+      const preflight = await app.fetch(new Request('http://local/api/send', {
+        method: 'OPTIONS',
+        headers: {
+          origin: 'https://example.com',
+          'access-control-request-method': 'POST',
+          'access-control-request-headers': 'Content-Type,Authorization'
+        }
+      }))
+      expect(preflight.status).toBe(204)
+      expect(preflight.headers.get('access-control-allow-origin')).toBe('https://example.com')
+
+      const request = new Request('http://local/api/send', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', origin: 'https://example.com' },
+        body: JSON.stringify({ name: 'queue' })
+      })
+      const response = await app.fetch(request)
+      expect(response.status).toBe(401)
+      expect(response.headers.get('access-control-allow-origin')).toBe('https://example.com')
+      expect(calls.get('send')).toHaveLength(0)
     })
 
     it('accepts requests with correct credentials', async () => {
@@ -615,6 +651,59 @@ describe('proxy api routes', () => {
     expect(calls.get('findJobs')?.[0]).toEqual(['queue', { id: '1', queued: true, limit: 50 }])
   })
 
+  it('GET findJobs passes the state filter and the order to pg-boss', async () => {
+    const { boss, calls } = createBossMock()
+    const { app } = await createProxyService({ options: {}, bossFactory: () => boss as any })
+
+    const cases: Array<[string, object]> = [
+      ['state=completed', { where: { state: 'completed' } }],
+      ['orderByField=createdOn&orderByDirection=asc', { orderBy: { createdOn: 'asc' } }],
+      ['state=completed&orderByField=startedOn&orderByDirection=desc&limit=1&dataKey=schedule&dataValue=hourly', {
+        where: { state: 'completed', data: { schedule: 'hourly' } }, orderBy: { startedOn: 'desc' }, limit: 1
+      }],
+      ['state=failed&id=1&key=k', { where: { state: 'failed', id: '1', singletonKey: 'k' } }],
+      ['key=k&queued=true', { key: 'k', queued: true }],
+      ['state=failed&orderByField=completedOn&orderByDirection=desc', { where: { state: 'failed' }, orderBy: { completedOn: 'desc' } }]
+    ]
+
+    for (const [query, options] of cases) {
+      const res = await app.fetch(new Request(`http://local/api/findJobs?name=queue&${query}`))
+      expect(res.status, query).toBe(200)
+      expect(calls.get('findJobs')?.at(-1), query).toEqual(['queue', options])
+    }
+  })
+
+  it('GET findJobs rejects invalid states and incomplete or invalid order pairs', async () => {
+    const { boss, calls } = createBossMock()
+    const { app } = await createProxyService({ options: {}, bossFactory: () => boss as any })
+
+    for (const query of [
+      'state=running',
+      'orderByField=startedOn',
+      'orderByDirection=desc',
+      'orderByField=retainedOn&orderByDirection=desc',
+      'orderByField=startedOn&orderByDirection=sideways',
+      'state=created&queued=true'
+    ]) {
+      const res = await app.fetch(new Request(`http://local/api/findJobs?name=queue&${query}`))
+      expect(res.status, query).toBe(400)
+    }
+    expect(calls.get('findJobs')).toEqual([])
+  })
+
+  it('OpenAPI lists the findJobs state and order enums', async () => {
+    const { boss } = createBossMock()
+    const { app } = await createProxyService({ options: {}, bossFactory: () => boss as any })
+    const spec = await (await app.fetch(new Request('http://local/openapi.json'))).json() as any
+    const params = spec.paths['/api/findJobs'].get.parameters
+
+    expect(params).toEqual(expect.arrayContaining([
+      expect.objectContaining({ name: 'state', in: 'query', required: false, schema: { type: 'string', enum: ['created', 'retry', 'active', 'completed', 'cancelled', 'failed'] } }),
+      expect.objectContaining({ name: 'orderByField', in: 'query', required: false, schema: { type: 'string', enum: ['createdOn', 'startedOn', 'completedOn'] } }),
+      expect.objectContaining({ name: 'orderByDirection', in: 'query', required: false, schema: { type: 'string', enum: ['asc', 'desc'] } })
+    ]))
+  })
+
   it('GET list reads pass a limit through as ListOptions', async () => {
     const { boss, calls } = createBossMock()
     const { app } = await createProxyService({ options: {}, bossFactory: () => boss as any })
@@ -701,6 +790,20 @@ describe('proxy api routes', () => {
         expect(new RegExp(pattern).test(id), `${path} ${param} ${id}`).toBe(true)
       }
     }
+  })
+
+  it('validates nested findJobs options and a single sort field', () => {
+    expect(findJobsOptionsSchema.safeParse({
+      where: { state: 'completed', singletonKey: 'k', data: { schedule: 'hourly' } },
+      orderBy: { startedOn: 'desc' }
+    }).success).toBe(true)
+    expect(findJobsOptionsSchema.safeParse({ where: { key: 'k' } }).success).toBe(false)
+    expect(findJobsOptionsSchema.safeParse({ where: { queued: true } }).success).toBe(false)
+    expect(findJobsOptionsSchema.safeParse({ data: { source: 'legacy' }, where: { state: 'completed' } }).success).toBe(false)
+    expect(findJobsOptionsSchema.safeParse({ where: { state: 'running' } }).success).toBe(false)
+    expect(findJobsOptionsSchema.safeParse({ orderBy: { createdOn: 'asc', startedOn: 'desc' } }).success).toBe(false)
+    expect(findJobsOptionsSchema.safeParse({ orderBy: {} }).success).toBe(false)
+    expect(findJobsOptionsSchema.safeParse({ orderBy: { completedOn: 'desc' } }).success).toBe(true)
   })
 
   it('findJobsOptionsSchema takes the limit and after core accepts', () => {
@@ -838,6 +941,31 @@ describe('proxy api routes', () => {
 
     const body = await response.json() as any
     expect(body.ok).toBe(false)
+  })
+
+  it('rejects an oversized chunked body, which has no content-length', async () => {
+    const { boss, calls } = createBossMock()
+    const { app } = await createProxyService({ options: {}, bossFactory: () => boss as any, bodyLimit: 100 })
+
+    const jsonBody = new TextEncoder().encode(JSON.stringify({ name: 'queue', data: { payload: 'x'.repeat(200) } }))
+    const body = new ReadableStream({
+      start (controller) {
+        controller.enqueue(jsonBody)
+        controller.close()
+      }
+    })
+    const request = new Request('http://local/api/send', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body,
+      duplex: 'half'
+    } as RequestInit)
+
+    expect(request.headers.get('content-length')).toBeNull()
+
+    const response = await app.fetch(request)
+    expect(response.status).toBe(413)
+    expect(calls.get('send')).toHaveLength(0)
   })
 
   it('returns 400 for malformed POST body', async () => {
@@ -1092,6 +1220,65 @@ describe('proxy api routes', () => {
     expect(body.result.events).toBeDefined()
     expect(body.result.scheduleKinds).toEqual({ cron: 'cron', rrule: 'rrule' })
     expect(body.result.scheduleMissedPolicies).toEqual({ skip: 'skip', once: 'once' })
+  })
+
+  it('answers an HTTPException from middleware with its status and the JSON envelope', async () => {
+    const { boss } = createBossMock()
+    const middleware: MiddlewareHandler = async () => {
+      throw new HTTPException(403, { message: 'mw says no' })
+    }
+
+    const { app } = await createProxyService({ options: {}, bossFactory: () => boss as any, middleware })
+
+    const response = await app.fetch(await postJson('http://local/api/send', { name: 'queue' }))
+    expect(response.status).toBe(403)
+    expect(await response.json()).toEqual({ ok: false, error: { message: 'mw says no' } })
+  })
+
+  it('keeps the retry and cookie headers of an HTTPException refusal', async () => {
+    const { boss } = createBossMock()
+    const middleware: MiddlewareHandler = async () => {
+      const headers = new Headers({ 'retry-after': '30', 'content-encoding': 'gzip' })
+      headers.append('set-cookie', 'a=1')
+      headers.append('set-cookie', 'b=2')
+      throw new HTTPException(429, { res: new Response('slow down', { status: 429, headers }) })
+    }
+
+    const { app } = await createProxyService({ options: {}, bossFactory: () => boss as any, middleware })
+
+    const response = await app.fetch(await postJson('http://local/api/send', { name: 'queue' }))
+    expect(response.status).toBe(429)
+    expect(response.headers.get('retry-after')).toBe('30')
+    expect(response.headers.getSetCookie()).toEqual(['a=1', 'b=2'])
+    expect(response.headers.get('content-encoding')).toBeNull()
+    expect(response.headers.get('content-type')).toMatch(/application\/json/)
+    expect(await response.json()).toEqual({ ok: false, error: { message: 'slow down' } })
+  })
+
+  it('answers a POST with the wrong content type with 415 and the JSON envelope', async () => {
+    const { boss } = createBossMock()
+    const { app } = await createProxyService({ options: {}, bossFactory: () => boss as any })
+
+    const response = await app.fetch(new Request('http://local/api/send', {
+      method: 'POST',
+      headers: { 'content-type': 'text/plain' },
+      body: 'name'
+    }))
+    expect(response.status).toBe(415)
+    expect(response.headers.get('content-type')).toMatch(/application\/json/)
+  })
+
+  it('keeps the generic message for an HTTPException that is a server error', async () => {
+    const { boss } = createBossMock()
+    const middleware: MiddlewareHandler = async () => {
+      throw new HTTPException(502, { message: 'upstream detail' })
+    }
+
+    const { app } = await createProxyService({ options: {}, bossFactory: () => boss as any, middleware })
+
+    const response = await app.fetch(await postJson('http://local/api/send', { name: 'queue' }))
+    expect(response.status).toBe(500)
+    expect(await response.json()).toEqual({ ok: false, error: { message: 'Internal server error' } })
   })
 
   it('middleware can reject requests with 401', async () => {

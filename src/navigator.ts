@@ -20,6 +20,17 @@ const MAX_BATCHES_PER_PASS = 100
 // wins, audits for completed "blocking" parents via the job_i9 partial index, decrements their
 // children, unblocks those reaching zero, and clears the parents' blocking flag so they are not
 // reprocessed. The Guild Navigator that keeps the spice flowing.
+// Tables per idle probe. Each table and its indexes take a lock in the statement that reads it.
+const PROBE_TABLES = 100
+
+function groupByTable (queues: Array<{ name: string, table: string }>): Record<string, { table: string, names: string[] }> {
+  return queues.reduce<Record<string, { table: string, names: string[] }>>((acc, q) => {
+    acc[q.table] = acc[q.table] || { table: q.table, names: [] }
+    acc[q.table].names.push(q.name)
+    return acc
+  }, {})
+}
+
 class Navigator extends EventEmitter implements types.EventsMixin {
   #stopped: boolean
   #stopping: boolean
@@ -136,16 +147,33 @@ class Navigator extends EventEmitter implements types.EventsMixin {
   }
 
   async #resolve (): Promise<number> {
-    const queues = await this.#manager.getQueues()
-    let total = 0
+    // Only queues with flow parents are read, and only through their own tables. A statement over job
+    // is planned across every partition, which costs locks and cache on each pass when nothing waits.
+    const { rows: parents } = await this.#db.executeSql(plans.getFlowParentQueues(this.#config.schema))
+    if (parents.length === 0) return 0
+
+    const candidates = await this.#manager.getQueues(parents.map((row: { name: string }) => row.name))
+    // Each queue with a completed parent waiting, and the queues of that parent's children.
+    const waiting = new Map<string, Set<string>>()
+    const tables = Object.values(groupByTable(candidates))
+
+    // A chunk of tables per probe bounds the locks one statement takes.
+    for (let i = 0; i < tables.length; i += PROBE_TABLES) {
+      const query = plans.getQueuesToResolve(this.#config.schema, tables.slice(i, i + PROBE_TABLES))
+      const { rows } = await this.#db.executeSql(query.text, query.values)
+      for (const row of rows) {
+        const children = waiting.get(row.name) ?? new Set<string>()
+        children.add(row.childName)
+        waiting.set(row.name, children)
+      }
+    }
+
+    if (waiting.size === 0) return 0
 
     // Group queues by partition table so each audit statement targets a single table and prunes to
     // the chunk's queue names (mirrors boss.supervise()'s grouping).
-    const queueGroups = queues.reduce<Record<string, { table: string, names: string[] }>>((acc, q) => {
-      acc[q.table] = acc[q.table] || { table: q.table, names: [] }
-      acc[q.table].names.push(q.name)
-      return acc
-    }, {})
+    const queueGroups = groupByTable(candidates.filter(q => waiting.has(q.name)))
+    let total = 0
 
     for (const group of Object.values(queueGroups)) {
       if (this.#stopping) return total
@@ -157,6 +185,8 @@ class Navigator extends EventEmitter implements types.EventsMixin {
         if (this.#stopping) return total
 
         const chunk = names.splice(0, 100)
+        // The audit reads only these children's tables.
+        const childNames = [...new Set(chunk.flatMap(name => [...waiting.get(name)!]))]
 
         let batches = 0
         let resolved = 0
@@ -165,8 +195,8 @@ class Navigator extends EventEmitter implements types.EventsMixin {
           if (this.#stopping) return total
 
           resolved = this.#config.noMultiMutationCte
-            ? await this.#manager.resolveFlowJobsDistributed(table, chunk)
-            : await this.#resolveStandard(table, chunk)
+            ? await this.#manager.resolveFlowJobsDistributed(table, chunk, childNames)
+            : await this.#resolveStandard(table, chunk, childNames)
 
           total += resolved
 
@@ -180,8 +210,8 @@ class Navigator extends EventEmitter implements types.EventsMixin {
     return total
   }
 
-  async #resolveStandard (table: string, names: string[]): Promise<number> {
-    const query = plans.resolveFlowJobs(this.#config.schema, table, names)
+  async #resolveStandard (table: string, names: string[], childNames: string[]): Promise<number> {
+    const query = plans.resolveFlowJobs(this.#config.schema, table, names, childNames)
     const { rows } = await this.#db.executeSql(query.text, query.values)
     // CockroachDB returns integer columns as strings; coerce so the drain-loop comparison is numeric.
     return Number(rows[0]?.resolved ?? 0)

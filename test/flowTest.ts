@@ -2,8 +2,12 @@ import { randomUUID } from 'node:crypto'
 import { expect } from 'vitest'
 import * as helper from './testHelper.ts'
 import { assertTruthy } from './testHelper.ts'
+import { delay } from '../src/tools.ts'
 import { ctx } from './hooks.ts'
 import { PgBoss, states } from '../src/index.ts'
+import * as plans from '../src/plans.ts'
+import Manager from '../src/manager.ts'
+import * as Attorney from '../src/attorney.ts'
 
 describe('flows', function () {
   it('should block a job until its parent completes', async function () {
@@ -101,6 +105,194 @@ describe('flows', function () {
 
     expect(await helper.countJobs(ctx.schema, 'job_dependency', 'true')).toBe(1)
     expect(await ctx.boss.getDependencies(ctx.schema, kept.c)).toEqual([{ name: ctx.schema, id: kept.p }])
+  })
+
+  // A completed parent waits for the resolver to release its dependents. Retention must not delete
+  // it first, or nothing ever releases them.
+  it('should keep a completed parent past deleteAfterSeconds until its dependents are released', async function () {
+    ctx.boss = await helper.start({ ...ctx.bossConfig, maintenanceIntervalSeconds: 1 })
+
+    const flow = await ctx.boss.flow([
+      { ref: 'parent', name: ctx.schema, options: { deleteAfterSeconds: 1 } },
+      { ref: 'child', name: ctx.schema, dependsOn: ['parent'] }
+    ])
+
+    await ctx.boss.fetch(ctx.schema)
+    await ctx.boss.complete(ctx.schema, flow.parent)
+
+    await delay(1000)
+    await ctx.boss.supervise(ctx.schema)
+    await ctx.boss.resolveFlow()
+    const [child] = await ctx.boss.fetch(ctx.schema)
+    expect(child?.id).toBe(flow.child)
+
+    await delay(1000)
+    await ctx.boss.supervise(ctx.schema)
+    expect(await ctx.boss.getJobById(ctx.schema, flow.parent)).toBeFalsy()
+  })
+
+  helper.itPostgresOnly('should only audit the queue tables that have a completed parent', async function () {
+    const db = await helper.getDb()
+    const statements: string[] = []
+    const recorder = {
+      async executeSql (text: string, values?: unknown[]) {
+        statements.push(text)
+        return db.executeSql(text, values)
+      }
+    }
+
+    try {
+      ctx.boss = await helper.start({ ...ctx.bossConfig, db: recorder, supervise: false })
+
+      const queues = ['a', 'b', 'c'].map(suffix => `${ctx.schema}_${suffix}`)
+      for (const queue of queues) {
+        await ctx.boss.createQueue(queue, { partition: true })
+      }
+
+      const audits = () => statements.filter(text => text.includes('FOR UPDATE') && text.includes('blocking')).length
+      const probes = () => statements.filter(text => text.includes('blocking') && !text.includes('FOR UPDATE'))
+
+      // No flow: the pass reads no job table.
+      statements.length = 0
+      await ctx.boss.resolveFlow()
+      expect(audits()).toBe(0)
+      expect(probes()).toHaveLength(0)
+
+      const flow = await ctx.boss.flow([
+        { ref: 'parent', name: queues[0] },
+        { ref: 'child', name: queues[1], dependsOn: ['parent'] }
+      ])
+      await ctx.boss.fetch(queues[0])
+      await ctx.boss.complete(queues[0], flow.parent)
+
+      statements.length = 0
+      await ctx.boss.resolveFlow()
+      expect(audits()).toBe(1)
+
+      const [child] = await ctx.boss.fetch(queues[1])
+      expect(child?.id).toBe(flow.child)
+
+      // Resolved, with the dependency rows still there: the pass reads only the parent's table.
+      const tables = await Promise.all(queues.map(async queue => (await ctx.boss!.getQueue(queue))!.table))
+      statements.length = 0
+      await ctx.boss.resolveFlow()
+      expect(audits()).toBe(0)
+      expect(probes()).toHaveLength(1)
+      expect(probes()[0]).toContain(tables[0])
+      expect(probes()[0]).not.toContain(tables[1])
+      expect(probes()[0]).not.toContain(tables[2])
+      expect(probes()[0]).not.toMatch(/\.job\b/)
+    } finally {
+      await ctx.boss?.stop({ graceful: false })
+      await db.close()
+    }
+  })
+
+  // The audit reads a child's table through job with the child queue names it is given, so Postgres
+  // reads only those tables.
+  helper.itPostgresOnly('should release children in other queues, given only their queue names', async function () {
+    const db = await helper.getDb()
+    const audits: unknown[][] = []
+    const recorder = {
+      async executeSql (text: string, values?: unknown[]) {
+        if (text.includes('FOR UPDATE') && text.includes('blocking')) audits.push(values ?? [])
+        return db.executeSql(text, values)
+      }
+    }
+
+    try {
+      ctx.boss = await helper.start({ ...ctx.bossConfig, db: recorder, supervise: false })
+
+      const parentQueue = `${ctx.schema}_parent`
+      const partitionedChild = `${ctx.schema}_child`
+      const sharedChild = `${ctx.schema}_shared`
+      await ctx.boss.createQueue(parentQueue, { partition: true })
+      await ctx.boss.createQueue(partitionedChild, { partition: true })
+      await ctx.boss.createQueue(sharedChild)
+      await ctx.boss.createQueue(`${ctx.schema}_other`, { partition: true })
+
+      const flow = await ctx.boss.flow([
+        { ref: 'parent', name: parentQueue },
+        { ref: 'a', name: partitionedChild, dependsOn: ['parent'] },
+        { ref: 'b', name: sharedChild, dependsOn: ['parent'] }
+      ])
+      await ctx.boss.fetch(parentQueue)
+      await ctx.boss.complete(parentQueue, flow.parent)
+
+      await ctx.boss.resolveFlow()
+
+      expect(audits).toHaveLength(1)
+      expect([...(audits[0][1] as string[])].sort()).toEqual([partitionedChild, sharedChild].sort())
+
+      const [a] = await ctx.boss.fetch(partitionedChild)
+      const [b] = await ctx.boss.fetch(sharedChild)
+      expect(a?.id).toBe(flow.a)
+      expect(b?.id).toBe(flow.b)
+    } finally {
+      await ctx.boss?.stop({ graceful: false })
+      await db.close()
+    }
+  })
+
+  // A parent that completes after the child queue names were read may have a child in a queue the
+  // audit wasn't given. The audit leaves it blocking for the next pass instead of clearing it with
+  // its child still blocked. Both the standard and the distributed statements are checked.
+  helper.itPostgresOnly('should leave a parent blocking when its child queue is not in the audit', async function () {
+    ctx.boss = await helper.start({ ...ctx.bossConfig, supervise: false })
+    const childQueue = `${ctx.schema}_child`
+    await ctx.boss.createQueue(childQueue)
+
+    const flow = await ctx.boss.flow([
+      { ref: 'parent', name: ctx.schema },
+      { ref: 'child', name: childQueue, dependsOn: ['parent'] }
+    ])
+    await ctx.boss.fetch(ctx.schema)
+    await ctx.boss.complete(ctx.schema, flow.parent)
+
+    const queue = await ctx.boss.getQueue(ctx.schema)
+    assertTruthy(queue)
+    const db = await helper.getDb()
+
+    try {
+      const manager = new Manager(db, Attorney.getConfig({ ...ctx.bossConfig, supervise: false }))
+      expect(await manager.resolveFlowJobsDistributed(queue.table, [ctx.schema], [ctx.schema])).toBe(0)
+
+      const audit = plans.resolveFlowJobs(ctx.schema, queue.table, [ctx.schema], [ctx.schema])
+      expect(Number((await db.executeSql(audit.text, audit.values)).rows[0].resolved)).toBe(0)
+    } finally {
+      await db.close()
+    }
+
+    expect((await ctx.boss.getJobById(ctx.schema, flow.parent))?.blocking).toBe(true)
+    expect((await ctx.boss.getJobById(childQueue, flow.child))?.blocked).toBe(true)
+
+    await ctx.boss.resolveFlow()
+
+    expect((await ctx.boss.getJobById(ctx.schema, flow.parent))?.blocking).toBe(false)
+    expect((await ctx.boss.getJobById(childQueue, flow.child))?.blocked).toBe(false)
+  })
+
+  // Deleting the child removes the dependency rows, but the parent is still marked as blocking.
+  // Retention skips it until maintenance clears the flag, since the resolver reads only queues with
+  // dependency rows.
+  it('should release a completed parent whose dependency rows are gone', async function () {
+    ctx.boss = await helper.start(ctx.bossConfig)
+
+    const flow = await ctx.boss.flow([
+      { ref: 'parent', name: ctx.schema },
+      { ref: 'child', name: ctx.schema, dependsOn: ['parent'] }
+    ])
+
+    await ctx.boss.deleteJob(ctx.schema, flow.child)
+    await ctx.boss.fetch(ctx.schema)
+    await ctx.boss.complete(ctx.schema, flow.parent)
+
+    // One maintenance pass deletes the dependency row, then clears the flag.
+    await ctx.boss.supervise(ctx.schema)
+    expect(await helper.countJobs(ctx.schema, 'job_dependency', 'true')).toBe(0)
+
+    const parent = await ctx.boss.getJobById(ctx.schema, flow.parent)
+    expect(parent?.blocking).toBe(false)
   })
 
   it('should allow getDependencies and getDependents', async function () {

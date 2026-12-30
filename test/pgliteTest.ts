@@ -1,12 +1,16 @@
 import { describe, it, expect, afterEach } from 'vitest'
 import { PGlite } from '@electric-sql/pglite'
 import { PgBoss, fromPglite } from '../src/index.ts'
+import { isDistributedBackend, distributedTimeout } from './timeouts.ts'
 
 // End-to-end coverage against a real (in-memory) PGlite instance. PGlite is full PostgreSQL, so it
 // runs with the `pglite` backend profile (no compatibility flags) and supports features the
 // distributed backends cannot, including declarative table partitioning. Each test owns its own
 // instance, so these are independent of the shared pg-backed test harness.
-describe('pglite', () => {
+// Every test boots its own PGlite and installs the schema, which is CPU-bound WASM work of a few
+// seconds on an idle machine. With the suite's files running in parallel it outgrows the 10s
+// default. Lifting only, per the rule in test/timeouts.ts.
+describe('pglite', { timeout: isDistributedBackend ? distributedTimeout : 30000 }, () => {
   let instances: PGlite[] = []
 
   afterEach(async () => {

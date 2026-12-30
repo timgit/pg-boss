@@ -5,7 +5,9 @@ import {
   getQueueStatsCollectionStatus,
   isDeadLetterQueue,
   getSubscriptionEventCount,
+  getQueueStatsHistory,
 } from './queries.server'
+import { PREVIEW_SECONDS } from './queue-metrics'
 import { isValidJobState, DEFAULT_STATE_FILTER } from './utils'
 import { DEFAULT_QUEUE_JOB_COLUMNS, defaultJobColumnsFor } from './job-columns'
 import { PAGE_SIZE } from './pagination'
@@ -59,3 +61,18 @@ export async function loadQueuePage (dbUrl: string, schema: string, name: string
 }
 
 export type QueuePageData = Awaited<ReturnType<typeof loadQueuePage>>
+
+/**
+ * The queue page's backlog chart: the queue's stats over the last hour, a point a minute as the
+ * monitor records them, and the hour's end in unix seconds. Apart from `loadQueuePage` so an
+ * overlay that draws its own charts reads it only where it draws it.
+ */
+export async function loadBacklog (dbUrl: string, schema: string, name: string) {
+  const until = Math.floor(Date.now() / 1000)
+  const history = await getQueueStatsHistory(dbUrl, schema, name, {
+    from: new Date((until - PREVIEW_SECONDS) * 1000),
+    aggregate: 'max',
+    maxDataPoints: PREVIEW_SECONDS / 60,
+  })
+  return { history, until }
+}

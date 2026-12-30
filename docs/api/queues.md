@@ -51,6 +51,8 @@ Allowed policy values:
 > - **retry**: waiting to be retried after a failure
 > - **failed**: permanently failed (exhausted all retries)
 >
+> The order within a key is the order in which the jobs were inserted, including jobs inserted in one transaction. Two transactions that insert jobs for the same key at the same time have no fixed order, because the first to commit can run its job before the other commits. Take a lock for the key before `send()` when that order matters.
+>
 > Jobs with other keys remain fetchable, because blocking is scoped to the individual key. Priority can order work across keys but can't reorder jobs within a key. When pg-boss picks a key's FIFO head, it skips any job that can't be fetched yet. A later job can then run ahead of the skipped job. A job can't be fetched yet when `startAfter` defers it or an unmet flow dependency holds it. If that later job fails into `retry`, it keeps the key's head position until it completes or permanently fails, even once the earlier job becomes eligible. A job that has started must finish before any sibling runs. Fetch filters such as `minPriority` and `maxPriority` can't skip the head, because pg-boss applies them after it selects the head.
 >
 > **Fetch cost.** Each fetch selects one head per key across the whole queue before it applies priority and the batch limit. Its cost grows with the number of *distinct keys that have queued jobs* and doesn't depend on the `batchSize` or the total number of queued jobs. A few keys each holding a long backlog is the cheap case: 200 keys holding 1,000 jobs each means only 200 heads to rank. Many keys holding one job each is the expensive case, because every job is its own head. At 200,000 distinct keys with a single job each, a fetch takes roughly 1s, where a `standard` queue over the same rows takes 0.1s. If your keys are that numerous and don't build up a backlog, `standard` might be a better policy, because their jobs don't wait on each other.
@@ -84,11 +86,19 @@ Each policy except `standard` has a unique index on the queue name and `singleto
   When true, pg-boss creates a dedicated table for the queue in the partition scheme. By default every queue's jobs share one table. A queue that grows large or builds an unexpected backlog can slow that table down for the other queues. A dedicated table keeps a large queue from being that "noisy neighbor".
 
   > [!NOTE]
-  > pg-boss keeps jobs in one logical `job` table using Postgres's declarative list partitioning. Each queue created with `partition` gets a partition of its own. According to [the Postgres docs](https://www.postgresql.org/docs/current/ddl-partitioning.html#DDL-PARTITIONING-DECLARATIVE-BEST-PRACTICES), a partitioning hierarchy handles thousands of partitions well. Choose how many dedicated tables to use based on your own needs. If a database outgrows thousands of partitions, consider putting queues in separate schemas.
+  > Each partitioned queue has its own table with its own indexes. Sending, fetching and completing jobs read only that table. The number of partitioned queues doesn't slow them down, but it does raise the memory each database connection uses and the number of locks some statements take.
+  >
+  > Every database connection keeps the definitions of the tables and indexes it has used in memory until it closes. Behind a pooler such as PgBouncer, each server connection ends up using every queue's table. Memory use then grows with the number of partitioned queues multiplied by the number of server connections.
+  >
+  > Some statements read every queue's table at once, such as `deleteQueue()` and `uninstall`. Postgres locks each table and index the statement reads. When its lock table is full, the statement fails with `out of shared memory`. The lock table's size is set by `max_locks_per_transaction` and `max_connections`. With their default values, a statement that reads every queue's table fails past about 1,000 partitioned queues.
+  >
+  > Give a partition to a queue that handles high volume or can build a large backlog, and keep other queues in the shared table. Up to about 100 partitioned queues needs no tuning. For more, raise `max_locks_per_transaction` and allow for the memory each pooled connection uses. To separate many tenants, use one queue with `groupConcurrency` ([`work()`](./workers.md#work-name-options-handler)) and give a queue of its own only to a tenant that needs one.
 
 * **deadLetter**, string
 
-  When a job fails after all its retries, pg-boss copies its payload into the queue named here. The copy is a job on the dead letter queue and runs under *that* queue's configuration. Its retry, retention, expiration, and heartbeat settings come from the dead letter queue. Ordering weight and group concurrency limits still apply, because the copy keeps the original job's `priority`, `singletonKey`, and `group`. The dead-lettered job also records its source in the `sourceName`, `sourceId`, `sourceCreatedOn`, `sourceRetryCount`, and `sourceOutput` fields. Its `sourceRootId` field names the first job in the chain and survives any number of redrives. See [`redrive()`](jobs#redrive-name-options).
+  When a job fails after all its retries, pg-boss copies its payload into the queue named here. The copy is a job on the dead letter queue and runs under *that* queue's configuration. Its own `deadLetter` and its retry, retention, expiration, and heartbeat settings come from the dead letter queue. Ordering weight and group concurrency limits still apply, because the copy keeps the original job's `priority`, `singletonKey`, and `group`. The dead-lettered job also records its source in the `sourceName`, `sourceId`, `sourceCreatedOn`, `sourceRetryCount`, and `sourceOutput` fields. Its `sourceRootId` field names the first job in the chain and survives any number of redrives. See [`redrive()`](jobs#redrive-name-options).
+
+  Every failed job gets its copy. A `singleton` or `key_strict_fifo` dead letter queue applies its policy to the copies. Copies from different source queues count as the same key when their `singletonKey` matches. A copy doesn't take a `short`, `stately` or `exclusive` policy, which would refuse a copy whose key another job holds. Copies with the same key can then be active at the same time. A `key_strict_fifo` dead letter queue fetches only copies of jobs that have a `singletonKey`. A copy without a key isn't fetched, and retention deletes it once the dead letter queue's `retentionSeconds` passes. For a dead letter queue that many queues share, use `standard` or `singleton`.
 
 * **warningQueueSize**, int
 
@@ -96,7 +106,7 @@ Each policy except `standard` has a unique index on the queue name and `singleto
 
 * **notify**, boolean, default false
 
-  When true, creating a job on this queue that can run now emits a Postgres `NOTIFY`. Workers then wake right away instead of waiting for their next poll. The option has an effect only when the instance starts with the [`useListenNotify`](./constructor.md#uselistennotify) option, which runs the listener. Jobs scheduled for the future (through `sendAfter()` or throttling or debouncing, for example) do **not** emit a notification. Polling picks them up once they're due. See [Workers › Low-latency dispatch with LISTEN/NOTIFY](./workers.md#low-latency-dispatch-with-listen-notify).
+  When true, creating a job on this queue emits a Postgres `NOTIFY` when the job can run now or comes due within 30 seconds, the default [`notifyPollingIntervalSeconds`](./workers.md#work-name-options-handler). Workers then wake right away, or set a timer for the job's due time, instead of waiting for their next poll. A job due later emits no notification, and workers find it through polling. The option has an effect only when the instance starts with the [`useListenNotify`](./constructor.md#uselistennotify) option, which runs the listener. Postgres commits each transaction that emitted a `NOTIFY` on its own, without sharing a disk flush with other commits. Concurrent producers on a notify queue therefore commit fewer transactions per second than on a queue without it. Commits that emit no notification are not affected. See [Workers › Low-latency dispatch with LISTEN/NOTIFY](./workers.md#low-latency-dispatch-with-listen-notify).
 
 **Retry options**
 
@@ -171,7 +181,7 @@ Actual detection time is `heartbeatSeconds` plus up to the longer of [`monitorIn
 
 * **retentionSeconds**, number
 
-  How many seconds a job can stay in the created or retry state before pg-boss deletes it, counted from when it may start (`startAfter`). A retry, `retry()`, `resume()` and an `update()` that changes `startAfter` each start the count again from the job's new start time. A job sent 30 days ahead with the default retention is kept until 14 days after its start time. Default: 14 days. Must be >=1.
+  How many seconds a job can stay in the created or retry state before pg-boss deletes it, counted from when it may start (`startAfter`). A retry, `retry()`, `resume()`, an `update()` that changes `startAfter` and a [flow](./jobs.md#flow-jobs-options) releasing the job each start the count again from the job's new start time. A job sent 30 days ahead with the default retention is kept until 14 days after its start time. Default: 14 days. Must be >=1.
 
 * **deleteAfterSeconds**, int
 
@@ -205,7 +215,7 @@ await boss.deleteQueue('email-send')
 
 For a queue in the shared job table, `deleteQueue()` first deletes its jobs in batches, as [`deleteAllJobs()`](./jobs.md#deletealljobs-name) does, and then deletes the queue. If it fails partway, the jobs already deleted stay deleted and the queue remains. While another queue, or a job in another queue, names the queue as its dead letter queue, `deleteQueue()` rejects before it deletes anything.
 
-A queue created with `partition: true` has its own table. Dropping that table needs brief exclusive locks on the job tables. Because `deleteQueue()` takes the locks without waiting, it doesn't deadlock with work in flight. While the locks are busy, `deleteQueue()` tries again for about 3 seconds, then rejects with `Queue <name> was not deleted` and leaves the queue as it was.
+A queue created with `partition: true` has its own table. Dropping that table needs brief exclusive locks on it and on the shared job table, but not on other partitioned queues' tables. Because `deleteQueue()` takes the locks without waiting, it doesn't deadlock with work in flight. While the locks are busy, `deleteQueue()` tries again for about 3 seconds, then rejects with `Queue <name> was not deleted` and leaves the queue as it was.
 
 Other instances find out on their next write to the deleted queue. Their `send()`, `insert()`, `upsert()` and `flow()` calls reject with `Queue <name> does not exist`, as for a queue that wasn't created. A job naming the deleted queue as its `deadLetter` rejects with `Dead letter queue <name> does not exist`.
 

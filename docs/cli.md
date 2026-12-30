@@ -129,7 +129,7 @@ pg-boss rollback --connection-string postgres://localhost/myapp
 pg-boss rollback --connection-string postgres://localhost/myapp --dry-run
 ```
 
-### `plans <subcommand>`
+### `plans <subcommand>` {#plans}
 
 Prints SQL to stdout without touching the database. Use the SQL for review, manual execution, or checking into version control. Subcommands:
 
@@ -204,12 +204,12 @@ The CLI reads the database connection from these sources, in order of precedence
 |--------|-------|-------------|
 | `--connection-string` | | PostgreSQL connection string |
 | `--host` | | Database host |
-| `--port` | | Database port |
+| `--port` | | Database port, from 1 to 65535 |
 | `--database` | `-d` | Database name |
 | `--user` | `-u` | Database user |
 | `--password` | `-p` | Database password |
 | `--schema` | `-s` | pg-boss schema name (default: pgboss) |
-| `--config` | `-c` | Path to config file (default: pgboss.json, .pgbossrc, .pgbossrc.json) |
+| `--config` | `-c` | Path to config file (default: pgboss.json, .pgbossrc, .pgbossrc.json). A file named here must exist. |
 | `--ssl` | | Enable SSL connection (`rejectUnauthorized: false`) |
 | `--backend` | | Database backend profile: `postgres` (default), `cockroachdb`, `citus` |
 | `--dry-run` | | Show SQL without executing (for `migrate`, `create`, `rollback`, `plans`, `reindex`) |

@@ -102,7 +102,7 @@ what to empty picks the call:
 | Queued jobs | Created and retry jobs, none started | `deleteQueuedJobs()` |
 | Finished jobs | Completed, cancelled and failed jobs | `deleteStoredJobs()` |
 
-A queue's page offers **Purge** to users who can delete jobs. Purging needs
+A queue's **Actions** menu offers **Purge** to users who can delete jobs. Purging needs
 `job:delete`, as deleting does. The count before confirming reads at most 1,000
 jobs. Because the call takes no filter, the purge empties the queue as it is at run
 time, including jobs that arrive after the count. Purging everything also

@@ -93,6 +93,20 @@ Examples:
 }
 
 function loadConfigFile (configPath?: string): CliConfig {
+  // A file named with --config is required. Only the default locations are optional.
+  if (configPath !== undefined) {
+    // The value is not printed here, because it can hold a password.
+    if (/^\s*[a-z][a-z0-9+.-]*:\/\//i.test(configPath)) {
+      console.error('Error: --config (-c) takes a config file path. Pass a connection string with --connection-string.')
+      process.exit(1)
+    }
+
+    if (!configPath || !existsSync(resolve(configPath))) {
+      console.error(`Error: Config file not found: ${configPath}`)
+      process.exit(1)
+    }
+  }
+
   const paths = configPath
     ? [resolve(configPath)]
     : [
@@ -102,12 +116,9 @@ function loadConfigFile (configPath?: string): CliConfig {
       ]
 
   for (const filePath of paths) {
-    if (existsSync(filePath)) {
+    if (configPath || existsSync(filePath)) {
       try {
-        const content = readFileSync(filePath, 'utf-8')
-        const config = JSON.parse(content)
-        console.log(`Loaded config from ${filePath}`)
-        return config
+        return JSON.parse(readFileSync(filePath, 'utf-8'))
       } catch (err: any) {
         console.error(`Error reading config file ${filePath}: ${err.message}`)
         process.exit(1)
@@ -116,6 +127,25 @@ function loadConfigFile (configPath?: string): CliConfig {
   }
 
   return {}
+}
+
+// An invalid port exits. The driver would replace it with the default port and connect there.
+function parsePort (value: string | number, source: string): number {
+  const port = /^\d+$/.test(`${value}`) ? Number(value) : NaN
+
+  if (!(port >= 1 && port <= 65535)) {
+    console.error(`Error: ${source} must be a port number from 1 to 65535. Received: ${JSON.stringify(value)}`)
+    process.exit(1)
+  }
+
+  return port
+}
+
+// Reads the port from the first source that sets it. A connection string overrides every one of them.
+function resolvePort (args: ReturnType<typeof parseCliArgs>, fileConfig: CliConfig): number | undefined {
+  if (args.port !== undefined) return parsePort(args.port, '--port')
+  if (process.env.PGBOSS_PORT) return parsePort(process.env.PGBOSS_PORT, 'PGBOSS_PORT')
+  if (fileConfig.port != null) return parsePort(fileConfig.port, 'port in the config file')
 }
 
 // Resolves the connection AND the backend compatibility flags, because every command that writes
@@ -128,10 +158,12 @@ function loadConfigFile (configPath?: string): CliConfig {
 function getConnectionConfig (args: ReturnType<typeof parseCliArgs>): types.ResolvedConstructorOptions {
   const fileConfig = loadConfigFile(args.config)
 
+  const connectionString = args.connectionString || process.env.PGBOSS_DATABASE_URL || fileConfig.connectionString
+
   const config: types.ConstructorOptions = {
-    connectionString: args.connectionString || process.env.PGBOSS_DATABASE_URL || fileConfig.connectionString,
+    connectionString,
     host: args.host || process.env.PGBOSS_HOST || fileConfig.host,
-    port: args.port ? parseInt(args.port, 10) : (process.env.PGBOSS_PORT ? parseInt(process.env.PGBOSS_PORT, 10) : fileConfig.port),
+    port: connectionString ? undefined : resolvePort(args, fileConfig),
     database: args.database || process.env.PGBOSS_DATABASE || fileConfig.database,
     user: args.user || process.env.PGBOSS_USER || fileConfig.user,
     password: args.password || process.env.PGBOSS_PASSWORD || fileConfig.password,
@@ -806,7 +838,16 @@ async function cmdPlans (args: ReturnType<typeof parseCliArgs>): Promise<void> {
 }
 
 async function main (): Promise<void> {
-  const args = parseCliArgs()
+  let args: ReturnType<typeof parseCliArgs>
+
+  try {
+    args = parseCliArgs()
+  } catch (err: any) {
+    // The first sentence names the option. The rest is advice on passing values that start with a dash.
+    console.error(`Error: ${err.message.split(/\.\s/)[0]}`)
+    console.error('Run "pg-boss --help" for more information.')
+    process.exit(1)
+  }
 
   if (args.help || !args.command) {
     printHelp()

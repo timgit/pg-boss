@@ -163,9 +163,11 @@ html:not(.dark) .vp-doc img.dark-only {
   margin: 0 0 0 16px;
 }
 
-/* The Pro pages' site title. */
-.pro-site-title {
-  margin-left: 0.3em;
+/* The release date under each version's heading on the Pro release notes page. */
+.vp-doc .release-date {
+  margin-top: -8px;
+  color: var(--vp-c-text-2);
+  font-size: 14px;
 }
 
 /* The network page's table. What gets a width that keeps its labels on one line, and When and Where

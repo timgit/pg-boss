@@ -5,7 +5,7 @@ import type Manager from './manager.ts'
 import * as plans from './plans.ts'
 import { delay, unwrapSQLResult } from './tools.ts'
 import * as types from './types.ts'
-import { emitAndPersistWarning, type WarningContext } from './warning.ts'
+import { emitAndPersistWarning, WARNING_TYPES, type WarningContext } from './warning.ts'
 
 const events = {
   error: 'error',
@@ -31,16 +31,6 @@ const WARNINGS = {
 
 // How often #warnPaused repeats queue_paused for a queue that stays paused.
 const PAUSED_WARNING_INTERVAL_MS = 60 * 60 * 1000
-
-const WARNING_TYPES = {
-  SLOW_QUERY: 'slow_query',
-  QUEUE_BACKLOG: 'queue_backlog',
-  QUEUE_PAUSED: 'queue_paused',
-  INDEX_BLOAT: 'index_bloat',
-  XMIN_HORIZON: 'xmin_horizon',
-  AUTOVACUUM_DISABLED: 'autovacuum_disabled',
-  MONITOR_BACKOFF: 'monitor_backoff'
-} as const
 
 // Which holder class each source in the horizon query represents, phrased so the warning names
 // something an operator can go and look at.
@@ -237,7 +227,6 @@ class Boss extends EventEmitter implements types.EventsMixin {
       db: this.#db,
       schema: this.#config.schema,
       persistWarnings: this.#config.persistWarnings,
-      warningEvent: events.warning,
       errorEvent: events.error
     }
   }
@@ -259,7 +248,7 @@ class Boss extends EventEmitter implements types.EventsMixin {
       this.#config.__test__warn_slow_query
     ) {
       await emitAndPersistWarning(this.#warningContext,
-        WARNING_TYPES.SLOW_QUERY,
+        WARNING_TYPES.slow_query,
         WARNINGS.SLOW_QUERY.message,
         { elapsed, sql: query.text, values: query.values }
       )
@@ -507,10 +496,15 @@ class Boss extends EventEmitter implements types.EventsMixin {
 
         for (const { row, threshold } of warnings) {
           await emitAndPersistWarning(this.#warningContext,
-            WARNING_TYPES.QUEUE_BACKLOG,
+            WARNING_TYPES.queue_backlog,
             `${WARNINGS.LARGE_QUEUE.message}: queue "${row.name}" has ${Number(row.queuedCount)} jobs in the ` +
             `created or retry state, over its warning threshold of ${threshold}. Your queue should be reviewed`,
-            row
+            {
+              name: row.name,
+              queuedCount: Number(row.queuedCount),
+              warningQueueSize: Number(row.warningQueueSize),
+              pinSeconds: Number(row.pinSeconds)
+            }
           )
         }
       }
@@ -561,7 +555,7 @@ class Boss extends EventEmitter implements types.EventsMixin {
       this.#warnedPaused.set(row.name, { pausedOn: pausedOn.getTime(), at: now })
 
       await emitAndPersistWarning(this.#warningContext,
-        WARNING_TYPES.QUEUE_PAUSED,
+        WARNING_TYPES.queue_paused,
         `${WARNINGS.PAUSED_QUEUE.message}: queue "${row.name}" has been paused since ${pausedOn.toISOString()} and has ` +
         `${queuedCount} jobs in the created or retry state. Fetches return none of them until resumeQueue() is called`,
         { name: row.name, pausedOn, queuedCount }
@@ -650,6 +644,13 @@ class Boss extends EventEmitter implements types.EventsMixin {
     const children = await this.#walk((after) => plans.cleanupDependencies(schema, table, name, 'child', { after, batchSize, backend, noAdvisoryLocks }))
     const parents = await this.#walk((after) => plans.cleanupDependencies(schema, table, name, 'parent', { after, batchSize, backend, noAdvisoryLocks }))
 
+    // The flow resolver reads only queues with dependency rows. A parent whose rows are all gone is
+    // released here. CockroachDB returns the count as a string.
+    await this.#repeatWhileFull(plans.CLEAR_EDGELESS_BATCH_SIZE, async () => {
+      const { rows } = await this.#executeQuery({ text: plans.clearEdgelessBlocking(schema, table), values: [name] })
+      return Number(rows[0]?.cleared ?? 0)
+    })
+
     return done && children && parents
   }
 
@@ -728,7 +729,7 @@ class Boss extends EventEmitter implements types.EventsMixin {
     if (!engaged) return
 
     await emitAndPersistWarning(this.#warningContext,
-      WARNING_TYPES.MONITOR_BACKOFF,
+      WARNING_TYPES.monitor_backoff,
       `${WARNINGS.MONITOR_BACKOFF.message}: ${elapsed.toFixed(1)}s of aggregate against an ` +
       `autovacuum_naptime of ${Number(engaged.naptimeSeconds)}s. ` +
       'Shrink the job table (retention, deleteAfterSeconds) or partition its busiest queues.',
@@ -736,7 +737,7 @@ class Boss extends EventEmitter implements types.EventsMixin {
         elapsedSeconds: elapsed,
         naptimeSeconds: Number(engaged.naptimeSeconds),
         backoffSeconds: Number(engaged.backoffSeconds),
-        backoffUntil: engaged.backoffUntil
+        backoffUntil: new Date(engaged.backoffUntil)
       }
     )
   }
@@ -875,7 +876,7 @@ class Boss extends EventEmitter implements types.EventsMixin {
       : `was last vacuumed ${worst.vacuumAgeSeconds}s ago`
 
     await emitAndPersistWarning(this.#warningContext,
-      WARNING_TYPES.AUTOVACUUM_DISABLED,
+      WARNING_TYPES.autovacuum_disabled,
       `${WARNINGS.AUTOVACUUM_DISABLED.message}: ${worst.name} has autovacuum_enabled = false, holds ` +
       `${worst.deadTuples} dead rows and is still growing, and ${since} ` +
       `(Postgres would vacuum this table at ${Math.round(worst.budget)})`,
@@ -921,7 +922,7 @@ class Boss extends EventEmitter implements types.EventsMixin {
       : ''
 
     await emitAndPersistWarning(this.#warningContext,
-      WARNING_TYPES.XMIN_HORIZON,
+      WARNING_TYPES.xmin_horizon,
       `${WARNINGS.XMIN_HORIZON.message}: ${describeXminHolder(holder.source, horizon.row)}, ` +
       `holding it ${holder.age} transactions back. ` +
       `${worst.name} has ${worst.deadTuples} dead rows that a vacuum ${worst.vacuumAgeSeconds}s ago could not reclaim ` +
@@ -1010,9 +1011,9 @@ class Boss extends EventEmitter implements types.EventsMixin {
       // Persisted like the horizon warnings themselves, so a table with none of them does not read
       // as a healthy horizon on an instance that cannot check it.
       if (!readable.length) {
-        await emitAndPersistWarning(this.#warningContext, WARNING_TYPES.XMIN_HORIZON,
+        await emitAndPersistWarning(this.#warningContext, WARNING_TYPES.xmin_horizon,
           'Unable to read the transaction horizon; the xmin_horizon check is disabled for this instance.',
-          { type: WARNING_TYPES.XMIN_HORIZON, instance: this.#manager.instanceId, error: (err as Error)?.message })
+          { type: WARNING_TYPES.xmin_horizon, instance: this.#manager.instanceId, error: (err as Error)?.message })
       }
 
       return null
@@ -1043,7 +1044,7 @@ class Boss extends EventEmitter implements types.EventsMixin {
   }
 
   #resolveReindexOptions (options?: types.SuperviseOptions): types.ReindexOptions | null {
-    const setting = options && 'reindex' in options ? options.reindex : this.#config.reindex
+    const setting = options?.reindex !== undefined ? options.reindex : this.#config.reindex
 
     if (setting === false) return null
     if (setting === true || setting === undefined) return {}
@@ -1188,7 +1189,7 @@ class Boss extends EventEmitter implements types.EventsMixin {
               : 'the index is larger than maxIndexBytes'))
 
       await emitAndPersistWarning(this.#warningContext,
-        WARNING_TYPES.INDEX_BLOAT,
+        WARNING_TYPES.index_bloat,
         `Warning: index "${index.name}" is bloated (${Math.round(Number(index.bytes) / 1024 / 1024)} MB across ${index.pages} pages for ~${index.entries} live entries) and was not rebuilt: ${reason}. See getReindexCommands()`,
         index
       )

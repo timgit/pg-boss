@@ -1,6 +1,5 @@
 import { type ReactNode } from 'react'
 import { useSearchParams } from 'react-router'
-import { LineChart } from 'lucide-react'
 import { SchemaLink } from '~/components/schema-link'
 import { DeadLetterBadge } from '~/components/dead-letter-badge'
 import { PausedBadge } from '~/components/paused-badge'
@@ -8,12 +7,12 @@ import { PolicyBadge } from '~/components/policy-badge'
 import { ConfigCard, type ConfigRow } from '~/components/job-detail'
 import { CountsCard, strong } from '~/components/stats-cards'
 import { ProSlot, hasProSlot } from '~/components/pro-slot'
-import { SendJobButton } from '~/components/send-job-button'
+import { PausedNotice, QueueActionsMenu, ResumeQueueButton, usePauseQueue } from '~/components/pause-queue'
+import { SendJobButton, useReadOnly } from '~/components/send-job-button'
 import { Sparkline } from '~/components/ui/sparkline'
-import { StatsDisabledBanner } from '~/components/stats-disabled-banner'
 import { Card, CardHeader, CardTitle, CardContent } from '~/components/ui/card'
 import { PageHeader } from '~/components/ui/page-header'
-import { Button } from '~/components/ui/button'
+import { DropdownMenuItem } from '~/components/ui/dropdown-menu'
 import {
   Table,
   TableHeader,
@@ -30,6 +29,8 @@ import { formatSeconds } from '~/lib/job-detail'
 import type { JobColumn } from '~/lib/job-columns'
 import type { QueuePageData } from '~/lib/queue-page.server'
 import { Count } from '~/components/ui/count'
+import { BacklogPlaceholder, BacklogPreview, metricsPath } from '~/components/queue-backlog'
+import type { QueueStatsPoint } from '~/lib/types'
 
 /**
  * What an overlay that replaces a queue's page adds to the sections it composes. Every field is
@@ -40,56 +41,78 @@ export interface QueuePageExtensions {
   title?: ReactNode
   /** Under the title. */
   subtitle?: ReactNode
-  /** In the header, on its own line under the queue actions and View metrics, such as a range switch. */
+  /** In the header, on its own line under the queue's actions, such as a range switch. */
   toolbar?: ReactNode
+  /** In the paused strip, the overlay's Resume queue. The strip has no button without it once an overlay fills `queueActions`. */
+  resume?: ReactNode
   /** Between the header and the counts. */
   afterHeader?: ReactNode
   /** At the end of the page, under the jobs. */
   below?: ReactNode
 }
 
-const metricsPath = (name: string) => `/queues/${encodeURIComponent(name)}/metrics`
-
-/** The queue's name, with a badge while it is paused and one when other queues send it their failed jobs, the overlay's actions and View metrics. */
+/**
+ * The queue's name and badges, then its actions: an Actions menu and Send job, or the overlay's in
+ * their place. A paused queue gets a strip under the header with Resume queue.
+ */
 export function QueuePageHeader ({ data, extensions }: { data: QueuePageData, extensions?: QueuePageExtensions }) {
   const { queue, isDeadLetter } = data
+  const overlay = hasProSlot('queueActions')
+  const readOnly = useReadOnly()
+  const resume = overlay
+    ? extensions?.resume
+    : !readOnly && <ResumeQueueButton key={queue.name} name={queue.name} ready={queue.readyCount} />
   return (
-    <PageHeader
-      parent={{ to: '/queues', label: 'Queues' }}
-      title={extensions?.title ?? `Queue: ${queue.name}`}
-      subtitle={extensions?.subtitle}
-      badge={queue.paused || isDeadLetter ? <><PausedBadge paused={queue.paused} />{isDeadLetter && <DeadLetterBadge />}</> : undefined}
-      action={
-        <div className="flex flex-col items-start gap-2 sm:items-end">
-          <div className="flex flex-wrap items-center gap-2 sm:justify-end">
-            {hasProSlot('queueActions')
-              ? <ProSlot name="queueActions" queue={{ name: queue.name, isDeadLetter }} />
-              : <SendJobButton queue={queue.name} />}
-            <Button
-              variant="outline"
-              size="md"
-              render={<SchemaLink to={metricsPath(queue.name)} />}
-            >
-              <LineChart className="h-4 w-4 mr-1.5" aria-hidden="true" />
-              View metrics
-            </Button>
+    <>
+      <PageHeader
+        parent={{ to: '/queues', label: 'Queues' }}
+        title={extensions?.title ?? `Queue: ${queue.name}`}
+        subtitle={extensions?.subtitle}
+        badge={queue.paused || isDeadLetter ? <><PausedBadge paused={queue.paused} />{isDeadLetter && <DeadLetterBadge />}</> : undefined}
+        action={
+          <div className="flex flex-col items-start gap-2 sm:items-end">
+            <div className="flex flex-wrap items-center gap-2 sm:justify-end">
+              {overlay
+                ? <ProSlot name="queueActions" queue={{ name: queue.name, isDeadLetter, paused: queue.paused, readyCount: queue.readyCount }} />
+                : <QueueActions key={queue.name} queue={queue} />}
+            </div>
+            {extensions?.toolbar}
           </div>
-          {extensions?.toolbar}
-        </div>
-      }
-    />
+        }
+      />
+      {queue.paused && <PausedNotice name={queue.name} pausedOn={queue.pausedOn} ready={queue.readyCount} action={resume || undefined} />}
+    </>
+  )
+}
+
+/** The dashboard's own actions: Pause queue or Resume queue in the Actions menu, then Send job. Nothing in read-only mode. */
+function QueueActions ({ queue }: { queue: QueueResult }) {
+  const pause = usePauseQueue({ name: queue.name, paused: queue.paused, ready: queue.readyCount })
+  if (useReadOnly()) return null
+
+  return (
+    <>
+      <QueueActionsMenu>
+        <DropdownMenuItem onClick={pause.open} className="gap-2">
+          <pause.Icon className="h-4 w-4" aria-hidden="true" />
+          {pause.label}
+        </DropdownMenuItem>
+      </QueueActionsMenu>
+      {pause.dialog}
+      <SendJobButton queue={queue.name} />
+    </>
   )
 }
 
 /**
- * Ready, active, failed and total in one card, as on the overview, each opening the metrics page at
- * the chart that holds it. An overlay that knows the queue's workers gives Active its own lines.
+ * Ready, active, failed and total in one card, as on the overview. Each count opens the chart that
+ * holds it on the metrics page, drawn in front of the chart's other series, unless `linked` is false.
+ * An overlay that knows the queue's workers gives Active its own lines.
  */
-export function QueueCounts ({ queue, activeLines = ['processing now'] }: { queue: QueueResult, activeLines?: ReactNode[] }) {
+export function QueueCounts ({ queue, activeLines = ['processing now'], linked = true }: { queue: QueueResult, activeLines?: ReactNode[], linked?: boolean }) {
   // ready_history is stored newest-first; reverse to chronological (oldest → newest) for the chart.
   const readyTrend = queue.readyHistory ? [...queue.readyHistory].reverse() : []
-  const waitingHref = `${metricsPath(queue.name)}#waiting`
-  const activeHref = `${metricsPath(queue.name)}#active`
+  const metricsHref = (focus: string, chart: string) => (linked ? `${metricsPath(queue.name)}?focus=${focus}#${chart}` : undefined)
   const warningSize = queue.warningQueueSize ?? 0
   const overWarning = warningSize > 0 && queue.queuedCount > warningSize
   // Total counts the completed and cancelled jobs still kept as well as the live ones.
@@ -104,7 +127,7 @@ export function QueueCounts ({ queue, activeLines = ['processing now'] }: { queu
           label: 'Ready',
           value: queue.readyCount,
           primary: true,
-          to: waitingHref,
+          to: metricsHref('ready', 'waiting'),
           aside: readyTrend.length > 0 && (
             <Sparkline
               data={readyTrend}
@@ -122,13 +145,13 @@ export function QueueCounts ({ queue, activeLines = ['processing now'] }: { queu
             <>{queue.deferredCount > 0 ? <><Count value={queue.deferredCount} /> deferred for later</> : 'none deferred'}{queue.blockedCount > 0 && <> · <Count value={queue.blockedCount} /> blocked</>}</>,
           ],
         },
-        { key: 'active', label: 'Active', value: queue.activeCount, primary: true, to: activeHref, lines: activeLines },
-        { key: 'failed', label: 'Failed', value: queue.failedCount, to: activeHref, lines: ['recent failures'] },
+        { key: 'active', label: 'Active', value: queue.activeCount, primary: true, to: metricsHref('active', 'active'), lines: activeLines },
+        { key: 'failed', label: 'Failed', value: queue.failedCount, to: metricsHref('failed', 'active'), lines: ['recent failures'] },
         {
           key: 'total',
           label: 'Total Jobs',
           value: queue.totalCount,
-          to: `${metricsPath(queue.name)}?total=1#active`,
+          to: linked ? `${metricsPath(queue.name)}?total=1#active` : undefined,
           lines: ['stored in this queue', ...(finished > 0 ? [<><Count value={finished} /> completed or cancelled</>] : [])],
         },
       ]}
@@ -267,19 +290,20 @@ export function QueueJobs ({ data }: { data: QueuePageData }) {
 }
 
 /**
- * The dashboard's page whole: header, then the counts and jobs beside the queue's settings, as a job's page
- * sets its details beside its data. An overlay that replaces the page composes it with its own
- * `extensions`.
+ * A queue's page: its header, counts, the last hour of its backlog (in gray where the schema records
+ * no stats), and its jobs, with its settings and upkeep beside them.
  */
-export function QueuePage ({ data, extensions }: { data: QueuePageData, extensions?: QueuePageExtensions }) {
+export function QueuePage ({ data, extensions, backlog }: { data: QueuePageData, extensions?: QueuePageExtensions, backlog?: { history: QueueStatsPoint[], until: number } }) {
   return (
     <div>
       <QueuePageHeader data={data} extensions={extensions} />
       {extensions?.afterHeader && <div className="mb-6">{extensions.afterHeader}</div>}
       <div className="grid grid-cols-1 items-start gap-6 lg:grid-cols-[minmax(0,1fr)_360px]">
         <div className="flex min-w-0 flex-col gap-6">
-          {!data.statsAvailable && <StatsDisabledBanner />}
-          <QueueCounts queue={data.queue} />
+          <QueueCounts queue={data.queue} linked={data.statsAvailable} />
+          {!data.statsAvailable
+            ? <BacklogPlaceholder name={data.queue.name} />
+            : backlog && <BacklogPreview name={data.queue.name} history={backlog.history} until={backlog.until} />}
           <QueueJobs data={data} />
         </div>
         <aside className="flex flex-col gap-6" aria-label="Queue settings">

@@ -4,6 +4,7 @@ import { PgBoss } from '../src/index.ts'
 import type * as types from '../src/types.ts'
 import * as plans from '../src/plans.ts'
 import { delay } from '../src/tools.ts'
+import { TRANSACTION_ROLLBACK_TIMEOUT_MS } from '../src/db.ts'
 import { ctx } from './hooks.ts'
 
 // PGlite is a single in-process connection supplied as a `db` adapter, which has no
@@ -60,6 +61,25 @@ describeTransactional('transactional work', function () {
 
     expect(rows.length).toBe(1)
     expect(rows[0].job_id).toBe(jobId)
+  })
+
+  it('should complete only the original claim when the handler replaces a batch entry', async function () {
+    const boss = ctx.boss = await helper.start(ctx.bossConfig)
+    await boss.send(ctx.schema)
+    const [other] = await boss.fetch(ctx.schema)
+    const id = await boss.send(ctx.schema)
+    helper.assertTruthy(id)
+    const entered = Promise.withResolvers<void>()
+
+    await boss.work(ctx.schema, { transactional: true }, async jobs => {
+      jobs[0] = other
+      entered.resolve()
+    })
+
+    await entered.promise
+    await boss.offWork(ctx.schema)
+    expect((await boss.getJobById(ctx.schema, id))?.state).toBe('completed')
+    expect((await boss.getJobById(ctx.schema, other.id))?.state).toBe('active')
   })
 
   it('should roll handler writes back when the handler throws', async function () {
@@ -391,9 +411,9 @@ describeTransactional('transactional work', function () {
 
     await ctx.boss.stop({ graceful: false, close: false })
 
-    // The transaction refusing statements is the worker having settled it, which is what the
-    // assertions below are waiting on: an uncommitted insert is invisible from another connection
-    // either way, so an empty table only means anything once the transaction is over.
+    // stop() waits for the batch to settle, and a settled transaction refuses statements. The check
+    // matters because an uncommitted insert is invisible from another connection, and an empty table
+    // only means anything once the transaction is over.
     await until(async () => {
       try {
         await handlerTx!.executeSql('SELECT 1')
@@ -410,6 +430,38 @@ describeTransactional('transactional work', function () {
     const job = await ctx.boss.getJobById(ctx.schema, jobId)
     helper.assertTruthy(job)
     expect(job.state).toBe('failed')
+  })
+
+  it('should refuse a write from a handler abandoned at its expiration', async function () {
+    ctx.boss = await helper.start(ctx.bossConfig)
+
+    const sideEffects = `${ctx.schema}.side_effect`
+    const db = ctx.boss.getDb()
+
+    await db.executeSql(`CREATE TABLE ${sideEffects} (job_id uuid primary key)`)
+
+    const jobId = await ctx.boss.send(ctx.schema, null, { expireInSeconds: 1, retryLimit: 0 })
+    helper.assertTruthy(jobId)
+
+    const { promise: lateWrite, resolve } = Promise.withResolvers<unknown>()
+
+    // The sleep outlives the expiration. The ROLLBACK is queued behind it, and the insert is issued
+    // as soon as the sleep returns.
+    await ctx.boss.work(ctx.schema, { transactional: true }, async (jobs, tx) => {
+      await tx.executeSql('SELECT pg_sleep(2)')
+      await tx.executeSql(`INSERT INTO ${sideEffects} (job_id) VALUES ($1)`, [jobs[0].id]).then(resolve, resolve)
+    })
+
+    const lateResult = await lateWrite
+
+    await until(async () => {
+      const job = await ctx.boss!.getJobById(ctx.schema, jobId)
+      return job?.state === 'failed'
+    })
+
+    const { rows } = await db.executeSql(`SELECT job_id FROM ${sideEffects}`)
+    expect(rows).toHaveLength(0)
+    expect(lateResult).toMatchObject({ message: 'Transaction is already settled' })
   })
 
   it('should roll back when the claim is lost while the handler runs', async function () {
@@ -450,6 +502,39 @@ describeTransactional('transactional work', function () {
     // One row for two attempts: the stolen one rolled back, the one that kept its claim committed.
     expect(attempts).toBe(2)
     expect(rows.length).toBe(1)
+  })
+
+  it('should roll back a lost claim even when the handler completes the same id in another queue', async function () {
+    ctx.boss = await helper.start(ctx.bossConfig)
+    const boss = ctx.boss
+    const other = `${ctx.schema}_other`
+    const ledger = `${ctx.schema}.ledger`
+    const db = boss.getDb()
+
+    await db.executeSql(`CREATE TABLE ${ledger} (attempt int4)`)
+    await boss.createQueue(other)
+    const id = await boss.send(ctx.schema, {}, { retryLimit: 1, retryDelay: 0 })
+    helper.assertTruthy(id)
+    await boss.send(other, {}, { id })
+    await boss.fetch(other)
+
+    const affected: number[] = []
+    await boss.work(ctx.schema, { transactional: true, pollingIntervalSeconds: 0.5 }, async ([job], tx) => {
+      await tx.executeSql(`INSERT INTO ${ledger} VALUES ($1)`, [job.retryCount])
+      const result = await boss.complete(other, id, null, { db: tx })
+      affected.push(result.affected)
+
+      if (job.retryCount === 0) {
+        await boss.fail(ctx.schema, id)
+      }
+    })
+
+    await until(async () => (await boss.getJobById(ctx.schema, id))?.state === 'completed')
+
+    const { rows } = await db.executeSql(`SELECT attempt FROM ${ledger}`)
+    expect(rows).toEqual([{ attempt: 1 }])
+    expect(affected).toEqual([1, 1])
+    expect((await boss.getJobById(other, id))?.state).toBe('completed')
   })
 
   it('should roll back when the handler settles a claim it no longer holds', async function () {
@@ -603,7 +688,7 @@ describeTransactional('transactional work', function () {
 
     await ctx.boss.offWork(ctx.schema, { id: workerId })
 
-    expect(warnings.some(w => w.data?.type === 'transactional_pool_headroom')).toBe(true)
+    expect(warnings.some(w => w.type === 'transactional_pool_headroom')).toBe(true)
   })
 
   it('should keep the pool headroom warning out of the warning table', async function () {
@@ -616,7 +701,7 @@ describeTransactional('transactional work', function () {
 
     await ctx.boss.offWork(ctx.schema, { id: workerId })
 
-    expect(warnings.some(w => w.data?.type === 'transactional_pool_headroom')).toBe(true)
+    expect(warnings.some(w => w.type === 'transactional_pool_headroom')).toBe(true)
 
     const db = await helper.getDb()
 
@@ -797,7 +882,7 @@ describeTransactional('transactional work', function () {
       expect(bounds.length).toBe(2)
       expect(bounds[0] === null || bounds[0] === 0).toBe(true)
       expect(bounds[1]).toBe(35000)
-      expect(warnings.filter(w => w.data?.type === 'transaction_timeout_probe').length).toBe(1)
+      expect(warnings.filter(w => w.type === 'transaction_timeout_probe').length).toBe(1)
     } finally {
       await boss2.stop({ graceful: false })
     }
@@ -852,7 +937,7 @@ describeTransactional('transactional work', function () {
       expect(probes).toBe(1)
       expect(bounds.length).toBe(2)
       expect(bounds.every(bound => bound === null || bound === 0)).toBe(true)
-      expect(warnings.filter(w => w.data?.type === 'transaction_timeout_probe').length).toBe(1)
+      expect(warnings.filter(w => w.type === 'transaction_timeout_probe').length).toBe(1)
     } finally {
       await boss2.stop({ graceful: false })
     }
@@ -910,7 +995,7 @@ describeTransactional('transactional work', function () {
       expect(handled).toBe(true)
       expect(rehearsals).toBe(1)
       expect(bound === null || bound === 0).toBe(true)
-      expect(warnings.filter(w => w.data?.type === 'transaction_timeout_probe').length).toBe(1)
+      expect(warnings.filter(w => w.type === 'transaction_timeout_probe').length).toBe(1)
       expect(warnings[0].message).toContain('pg_settings unavailable')
     } finally {
       await boss2.stop({ graceful: false })
@@ -1012,9 +1097,92 @@ describeTransactional('transaction handle', function () {
     await expect(async () => await tx.db.executeSql('SELECT 1')).rejects.toThrow(/already settled/)
     await expect(async () => await tx.commit()).rejects.toThrow(/already settled/)
   })
+
+  it.each(['commit', 'rollback'] as const)('should refuse a statement issued while %s() is in flight', async function (settle) {
+    ctx.boss = await helper.start(ctx.bossConfig)
+
+    const sideEffects = `${ctx.schema}.side_effect`
+    const db = ctx.boss.getDb()
+
+    await db.executeSql(`CREATE TABLE ${sideEffects} (id int)`)
+
+    const tx = await db.beginTransaction!()
+    const settling = tx[settle]()
+    const late = await tx.db.executeSql(`INSERT INTO ${sideEffects} VALUES (1)`).catch((err: Error) => err)
+    await settling
+
+    const { rows } = await db.executeSql(`SELECT id FROM ${sideEffects}`)
+    expect(rows).toHaveLength(0)
+    expect(late).toMatchObject({ message: 'Transaction is already settled' })
+  })
 })
 
 helper.describeMultiConnectionOnly('transaction handle (connection loss)', function () {
+  it('should drop the connection when a ROLLBACK waits past its deadline', { timeout: 30000 }, async function () {
+    ctx.boss = await helper.start(ctx.bossConfig)
+
+    const tx = await ctx.boss.getDb().beginTransaction!()
+    const { rows } = await tx.db.executeSql('SELECT pg_backend_pid() AS pid')
+
+    // Statements queue per connection. The ROLLBACK waits behind this sleep until its deadline.
+    const sleeping = tx.db.executeSql('SELECT pg_sleep(7)').then(() => null, (err: Error) => err)
+
+    try {
+      const started = Date.now()
+      await tx.rollback()
+
+      expect(Date.now() - started).toBeGreaterThanOrEqual(TRANSACTION_ROLLBACK_TIMEOUT_MS - 50)
+      // Dropping the connection fails the statement still running on it.
+      expect(await sleeping).toBeInstanceOf(Error)
+    } finally {
+      // The server does not notice the closed socket while the sleep runs. Ending the backend here
+      // keeps its open snapshot from stalling other files' concurrent index builds.
+      const other = await helper.getDb()
+
+      try {
+        await other.executeSql('SELECT pg_terminate_backend($1::integer)', [rows[0].pid])
+      } finally {
+        await other.close()
+      }
+    }
+  })
+
+  // YugabyteDB does not support CREATE CONSTRAINT TRIGGER.
+  it.skipIf(helper.isYugabyteDb)('should drop the connection when rollback() gives up on a stuck COMMIT', { timeout: 30000 }, async function () {
+    ctx.boss = await helper.start(ctx.bossConfig)
+
+    const db = ctx.boss.getDb()
+    const slow = `${ctx.schema}.slow_commit`
+
+    // A deferred constraint trigger runs inside COMMIT, so its sleep holds the COMMIT itself.
+    await db.executeSql(`CREATE TABLE ${slow} (id int)`)
+    await db.executeSql(`CREATE FUNCTION ${slow}() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN PERFORM pg_sleep(7); RETURN NULL; END'`)
+    await db.executeSql(`CREATE CONSTRAINT TRIGGER slow AFTER INSERT ON ${slow} DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION ${slow}()`)
+
+    const tx = await db.beginTransaction!()
+    const { rows } = await tx.db.executeSql('SELECT pg_backend_pid() AS pid')
+    await tx.db.executeSql(`INSERT INTO ${slow} VALUES (1)`)
+
+    const committing = tx.commit().then(() => null, (err: Error) => err)
+
+    try {
+      const started = Date.now()
+      await tx.rollback()
+
+      expect(Date.now() - started).toBeGreaterThanOrEqual(TRANSACTION_ROLLBACK_TIMEOUT_MS - 50)
+      // Dropping the connection fails the COMMIT still running on it.
+      expect(await committing).toBeInstanceOf(Error)
+    } finally {
+      const other = await helper.getDb()
+
+      try {
+        await other.executeSql('SELECT pg_terminate_backend($1::integer)', [rows[0].pid])
+      } finally {
+        await other.close()
+      }
+    }
+  })
+
   it('should survive a connection dropped mid-transaction', async function () {
     ctx.boss = await helper.start(ctx.bossConfig)
 

@@ -15,6 +15,7 @@ import { isAttachable } from './clock.ts'
 import { trackActivity } from './activity.ts'
 import type * as types from './types.ts'
 import * as plans from './plans.ts'
+import { emitWarning, WARNING_TYPES } from './warning.ts'
 import DbDefault from './db.ts'
 import type { JobSpyInterface } from './spy.ts'
 import packageJson from '../package.json' with { type: 'json' }
@@ -26,6 +27,7 @@ export { SCHEDULE_MISSED_POLICIES as scheduleMissedPolicies } from './plans.ts'
 export { SCHEDULE_PRECISIONS as schedulePrecisions } from './plans.ts'
 export { PREVIEW_MAX_COUNT as previewScheduleMaxCount } from './timekeeper.ts'
 export { addBins, percentile } from './latency.ts'
+export { WARNING_TYPES as warningTypes } from './warning.ts'
 
 export const events: types.Events = Object.freeze({
   error: 'error',
@@ -34,7 +36,9 @@ export const events: types.Events = Object.freeze({
   stopped: 'stopped',
   bam: 'bam',
   flow: 'flow',
-  listening: 'listening'
+  listening: 'listening',
+  listenerDisconnected: 'listenerDisconnected',
+  listenerReconnected: 'listenerReconnected'
 })
 
 export function getConstructionPlans (schema?: string, options?: types.ConstructionPlanOptions) {
@@ -192,7 +196,7 @@ export class PgBoss extends EventEmitter<types.PgBossEventMap> {
 
     // Cleared to false before any subsystem is started (not just on success): if #doStart throws
     // partway through, subsystems already started (e.g. manager's queueCacheInterval/wipInterval)
-    // must still be reachable by stop() for cleanup, and stop() no-ops whenever #stopped is true.
+    // must still be reachable by stop() for cleanup even when no workers have registered.
     this.#stopped = false
 
     this.#startingPromise = this.#startAttempts(attempts)
@@ -226,10 +230,10 @@ export class PgBoss extends EventEmitter<types.PgBossEventMap> {
 
           // Once per start(), on the first failure: an outage would otherwise repeat it every try.
           if (attempt === 1) {
-            this.emit(events.warning, {
-              message: `start() failed and will try again, up to ${attempts - 1} more times: ${err?.message}`,
-              data: { type: 'start_retry', attempts, error: err?.message }
-            })
+            emitWarning(this, WARNING_TYPES.start_retry,
+              `start() failed and will try again, up to ${attempts - 1} more times: ${err?.message}`,
+              { type: WARNING_TYPES.start_retry, attempts, error: err?.message }
+            )
           }
 
           retry.wait = delay(delaySeconds * 1000)
@@ -308,10 +312,10 @@ export class PgBoss extends EventEmitter<types.PgBossEventMap> {
 
     this.#schemaNewerWarned = true
 
-    this.emit(events.warning, {
-      message: `The database has pg-boss schema version ${storedVersion}, newer than version ${releaseVersion} that this release of pg-boss uses. This instance runs on it without honoring what the newer versions added. Upgrade pg-boss on every instance to match.`,
-      data: { type: 'schema_newer', schemaVersion: storedVersion, releaseSchemaVersion: releaseVersion }
-    })
+    emitWarning(this, WARNING_TYPES.schema_newer,
+      `The database has pg-boss schema version ${storedVersion}, newer than version ${releaseVersion} that this release of pg-boss uses. This instance runs on it without honoring what the newer versions added. Upgrade pg-boss on every instance to match.`,
+      { type: WARNING_TYPES.schema_newer, schemaVersion: storedVersion, releaseSchemaVersion: releaseVersion }
+    )
   }
 
   // YugabyteDB needs the yugabytedb backend profile (no table partitioning + no advisory locks;
@@ -325,10 +329,10 @@ export class PgBoss extends EventEmitter<types.PgBossEventMap> {
 
       if (/yugabyte|-yb-/i.test(version)) {
         if (!this.#config.noTablePartitioning || !this.#config.noAdvisoryLocks) {
-          this.emit(events.warning, {
-            message: "YugabyteDB detected. YugabyteDB is not supported. Until the next major, backend: 'yugabytedb' avoids the table partitioning and advisory locks that fail there.",
-            data: { backend: 'yugabytedb' }
-          })
+          emitWarning(this, WARNING_TYPES.unsupported_backend,
+            "YugabyteDB detected. YugabyteDB is not supported. Until the next major, backend: 'yugabytedb' avoids the table partitioning and advisory locks that fail there.",
+            { backend: 'yugabytedb' }
+          )
         }
       }
     } catch {
@@ -355,11 +359,13 @@ export class PgBoss extends EventEmitter<types.PgBossEventMap> {
 
     let { close = true, graceful = true, timeout = 30000 } = options
 
+    const stopped = this.#stopped && !this.#manager.hasWorkers
+
     // stop({ close: false }) marks the instance stopped while leaving the pool open, so a later
     // stop() that asks to close has to be answered before the guard below. Everything else was
     // already shut down by the first stop(). The close is published as #stoppingPromise so a
     // concurrent stop() or start() waits for the pool to drain instead of falling through.
-    if (this.#stopped && close && this.#db._pgbdb && this.#db.opened) {
+    if (stopped && close && this.#db._pgbdb && this.#db.opened) {
       this.#stoppingPromise = this.#closeDb()
 
       try {
@@ -369,7 +375,9 @@ export class PgBoss extends EventEmitter<types.PgBossEventMap> {
       }
     }
 
-    if (this.#stopped) {
+    if (stopped) {
+      // Disable work() after an explicit stop() even when no workers were active to drain.
+      this.#manager.stopped = true
       return
     }
 
@@ -465,9 +473,6 @@ export class PgBoss extends EventEmitter<types.PgBossEventMap> {
     }
 
     await this.#db.close()
-
-    // Give event loop time to process socket closes
-    await delay(10)
   }
 
   send (request: types.Request): Promise<string | null>
@@ -839,6 +844,8 @@ export type {
   DrainResult,
   FetchOptions,
   FindJobsOptions,
+  FindJobsOrder,
+  FindJobsWhere,
   GetWarningsOptions,
   FlowJob,
   GroupConcurrencyConfig,
@@ -908,8 +915,10 @@ export type {
   UpdateRequest,
   UpdateResponse,
   UpsertResponse,
+  VacuumWarningTable,
   Warning,
   WarningType,
+  WarningDataMap,
   PersistedWarning,
   WipData,
   WorkConcurrencyOptions,
@@ -918,6 +927,8 @@ export type {
   WorkOptions,
   WorkWithMetadataHandler,
   WorkHandlerFor,
+  XminHorizonUnreadableWarningData,
+  XminHorizonWarningData,
   PerJobWorkHandler,
   PerJobWorkWithMetadataHandler,
 } from './types.ts'

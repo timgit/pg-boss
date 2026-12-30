@@ -17,6 +17,9 @@ const DEFAULT_LISTEN_KEEP_ALIVE_INITIAL_DELAY_MS = 10000
 // cannot get through at all, not the case where it is slow.
 export const TRANSACTION_ROLLBACK_TIMEOUT_MS = 5000
 
+// How long close() waits for the pool's sockets to close after pg-pool has ended every client.
+const POOL_CLOSE_TIMEOUT_MS = 2000
+
 class Db extends EventEmitter implements types.IDatabase, types.EventsMixin {
   private pool!: pg.Pool
   private config: types.DatabaseOptions
@@ -66,10 +69,29 @@ class Db extends EventEmitter implements types.IDatabase, types.EventsMixin {
     this.opened = true
   }
 
+  // pg-pool resolves end() once it has told each client to close, before their sockets finish
+  // closing. close() waits for one 'remove' per client, because pg-pool emits it after the client's
+  // socket closes. The wait is bounded, because a socket to an unreachable server can take as long
+  // to close as the operating system allows.
   async close () {
-    if (!this.pool.ending) {
-      this.opened = false
+    if (this.pool.ending) return
+
+    this.opened = false
+
+    let pending = this.pool.totalCount
+    const deadline = delay(POOL_CLOSE_TIMEOUT_MS)
+    const onRemove = () => {
+      if (--pending <= 0) deadline.abort()
+    }
+
+    this.pool.on('remove', onRemove)
+
+    try {
       await this.pool.end()
+      if (pending > 0) await deadline
+    } finally {
+      deadline.abort()
+      this.pool.removeListener('remove', onRemove)
     }
   }
 
@@ -188,11 +210,13 @@ class Db extends EventEmitter implements types.IDatabase, types.EventsMixin {
   // (not a pooled connection) is used so the listener never depletes the query pool and so
   // reconnection is self-contained. TCP keepalive plus a same-session heartbeat detect silent
   // drops and lost subscriptions. The client reconnects with capped backoff, re-runs LISTEN,
-  // then calls onReconnect so the caller can recover missed messages.
+  // then calls onReconnect so the caller can recover missed messages. onDisconnect is called when
+  // an established connection is lost, and can be called again while reconnect attempts fail.
   async listen (
     channel: string,
     onNotification: (payload: string) => void,
-    onReconnect: () => void
+    onReconnect: () => void,
+    onDisconnect?: () => void
   ): Promise<types.ListenHandle> {
     assert(this.opened, 'Database not opened. Call start() before using pg-boss, or again after stop().')
 
@@ -235,7 +259,9 @@ class Db extends EventEmitter implements types.IDatabase, types.EventsMixin {
       target.removeAllListeners()
       target.end().catch(() => {})
       this.emit('error', error)
-      if (established) scheduleReconnect()
+      if (!established) return
+      scheduleReconnect()
+      onDisconnect?.()
     }
 
     const scheduleHeartbeat = (target: pg.Client) => {
@@ -354,6 +380,9 @@ class Db extends EventEmitter implements types.IDatabase, types.EventsMixin {
     const client = await this.pool.connect()
 
     let released = false
+    // Set before COMMIT or ROLLBACK is sent. Statements queue per connection, and one issued while
+    // either is in flight would run after it, outside the transaction.
+    let settled = false
     // Why the connection died, when it died on its own rather than through commit() or rollback().
     // Later calls on the handle report it instead of the generic settled message, which on its own
     // would describe a dropped connection as a caller mistake.
@@ -371,6 +400,7 @@ class Db extends EventEmitter implements types.IDatabase, types.EventsMixin {
     const release = (err?: Error) => {
       if (released) return
       released = true
+      settled = true
       client.removeListener('error', onClientError)
       client.release(err)
     }
@@ -391,13 +421,15 @@ class Db extends EventEmitter implements types.IDatabase, types.EventsMixin {
         // Refuses to run once the transaction is settled. Without this, a statement issued late by
         // a handler that outlived its timeout would land on a client the pool has already handed
         // to someone else, running outside any transaction and inside a stranger's session.
-        executeSql: (text: string, values?: unknown[]) => released
+        executeSql: (text: string, values?: unknown[]) => settled
           ? Promise.reject(settledError())
           : client.query(text, values)
       },
       commit: async () => {
-        // A second settle would otherwise send COMMIT down a client the pool has already reused.
-        if (released) throw settledError()
+        // A second settle would otherwise send COMMIT down a client that is already settling, or one
+        // the pool has already reused.
+        if (settled) throw settledError()
+        settled = true
 
         try {
           await client.query('COMMIT')
@@ -415,9 +447,11 @@ class Db extends EventEmitter implements types.IDatabase, types.EventsMixin {
       // statement is still in flight (a handler abandoned at its expiration, say) waits exactly as
       // long as that statement does, which is unbounded. Past the deadline the client is released
       // with the error instead: that drops the connection, and the server aborts the transaction
-      // with it.
+      // with it. Checks released rather than settled, because a COMMIT that is stuck needs the same
+      // deadline. The server may still finish that COMMIT after the connection is dropped.
       rollback: async () => {
         if (released) return
+        settled = true
 
         const rollback = client.query('ROLLBACK')
         const deadline = delay(TRANSACTION_ROLLBACK_TIMEOUT_MS, 'ROLLBACK did not complete in time')

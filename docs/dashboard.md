@@ -1,6 +1,6 @@
 # Dashboard
 
-The [`@pg-boss/dashboard`](https://www.npmjs.com/package/@pg-boss/dashboard) package is a web dashboard for monitoring queues and jobs. Users can also [send a job](#send-job), [retry or cancel it](#job-actions), and manage [schedules](#schedules) and [subscriptions](#subscriptions). The [pg-boss Pro Console](./pro/index.md) adds batch job operations and queue creation and deletion for authenticated users with assigned [roles](./pro/roles.md). The Pro Console also adds alerts and an audit log.
+The [`@pg-boss/dashboard`](https://www.npmjs.com/package/@pg-boss/dashboard) package is a web dashboard for monitoring queues and jobs. Users can also [send a job](#send-job), [retry or cancel it](#job-actions), [pause or resume a queue](#queues), and manage [schedules](#schedules) and [subscriptions](#subscriptions). The [pg-boss Pro Console](./pro/index.md) adds batch job operations and queue creation and deletion for authenticated users with assigned [roles](./pro/roles.md). The Pro Console also adds alerts and an audit log.
 
 ![A queue's waiting jobs over the last 24 hours](./images/dashboard-queue-waiting.webp){.light-only}
 ![A queue's waiting jobs over the last 24 hours](./images/dashboard-queue-waiting-dark.webp){.dark-only}
@@ -8,7 +8,7 @@ The [`@pg-boss/dashboard`](https://www.npmjs.com/package/@pg-boss/dashboard) pac
 ## Features
 
 - **Overview**: Aggregate statistics, top queues, instances and recent warnings
-- **Queues**: View all queues with cached statistics
+- **Queues**: View all queues with cached statistics, and pause or resume a queue
 - **Queue Metrics**: Chart a queue's counts over time from its recorded history
 - **Schedules**: Each schedule with its queue, expression and next occurrence, and adding and removing a schedule
 - **Subscriptions**: Each event and the queues subscribed to it, subscribing and unsubscribing a queue, and publishing an event
@@ -63,7 +63,11 @@ A job copied into a dead letter queue shows the reason it's there (taken from th
 
 ### Queues
 
-Every queue in the schema with its policy and cached counts (queued, deferred, ready, active, failed, total), a trend sparkline and storage mode (shared or partitioned). pg-boss's own queues, such as `__pgboss__send-it` for cron, are left out. Sort by any column but the trend, search by name, or show only the queues needing attention or the partitioned queues. Clicking a queue opens its detail page. The detail page shows the queue's counts in one card, as the overview does. The ready count and a sparkline sit above the rest of what's queued. Next, the queue's newest 10 jobs in the chosen state sit beside the queue's settings. **View all** opens the [Jobs](#jobs) page filtered to the queue and that state. The page marks a queue that other queues send failed jobs to as a dead letter queue. **View metrics** and each of the page's counts open the queue's [metrics page](#queue-metrics).
+Every queue in the schema with its policy and cached counts (queued, deferred, ready, active, failed, total), a trend sparkline and storage mode (shared or partitioned). pg-boss's own queues, such as `__pgboss__send-it` for cron, are left out. Sort by any column but the trend, search by name, or show only the queues needing attention or the partitioned queues. Clicking a queue opens its detail page. The detail page shows the queue's counts in one card, as the overview does. The ready count and a sparkline sit above the rest of what's queued. Under the counts, a **Backlog** chart shows the last hour of the queue's [Waiting chart](#queue-metrics). Without [stats](#empty-queue-metrics) the card draws the chart in gray and says how to record them. Next, the queue's newest 10 jobs in the chosen state sit beside the queue's settings. **View all** opens the [Jobs](#jobs) page filtered to the queue and that state. The page marks a queue that other queues send failed jobs to as a dead letter queue. With stats, **View metrics** on the Backlog chart, the chart itself and each count open the queue's [metrics page](#queue-metrics).
+
+On a queue's page, **Pause queue** in the **Actions** menu asks for confirmation, then calls [`pauseQueue()`](./api/queues.md#pausequeue-name). Active jobs finish. Workers fetch no new jobs from the queue until it resumes. Instances on a pg-boss release before 12.40 keep fetching from a paused queue. A paused queue has a Paused badge in the queue list, on its page and on its metrics page. Its page also has a banner with the time the queue was paused, its ready jobs and **Resume queue**. Resume queue, in the banner or the Actions menu, asks for confirmation, then calls [`resumeQueue()`](./api/queues.md#resumequeue-name). The confirmation shows the number of ready jobs when the queue holds any.
+
+Pausing and resuming have the same version requirement as the [job actions](#job-actions). `PGBOSS_DASHBOARD_READ_ONLY=true` turns them off too.
 
 ![Queues page](./images/dashboard-queues.webp){.light-only}
 ![Queues page](./images/dashboard-queues-dark.webp){.dark-only}
@@ -78,7 +82,7 @@ One queue's counts over time. Two charts plot what pg-boss records in `queue_sta
 - **Waiting**: every job not started yet, stacked by why it waits (ready, blocked by a flow parent, or deferred). Together they are the queue's queued count. The dashboard works out Blocked as queued less ready and deferred, from the counts pg-boss records.
 - **Active and failed**: jobs being worked, and failures still stored. **Show total stored** adds every job the queue holds.
 
-Choose whether each point is the highest, lowest or average of the samples in its bucket. Pick a range from the last hour to the last 30 days (24 hours by default), or set your own start and end. The queue page's counts open this page at the chart that holds them.
+Choose whether each point is the highest, lowest or average of the samples in its bucket. Pick a range from the last hour to the last 30 days (24 hours by default), or set your own start and end. The queue page's counts open this page at the chart that holds them. Ready, Active and Failed fade that chart's other series until a click in the chart. Total Jobs turns on **Show total stored**. The queue page's Backlog chart is this page's Waiting chart over the last hour, with each point the highest of its minute.
 
 ![A queue's metrics page](./images/dashboard-queue-metrics.webp){.light-only}
 ![A queue's metrics page](./images/dashboard-queue-metrics-dark.webp){.dark-only}
@@ -241,7 +245,7 @@ Default: `/`
 
 #### `PGBOSS_DASHBOARD_READ_ONLY`
 
-`true` or `1` turns off sending jobs, retry, cancel, resume and delete on a job's page, adding and removing schedules, subscribing and unsubscribing queues, and publishing events. See [Job actions](#job-actions), [Send job](#send-job), [Schedules](#schedules) and [Subscriptions](#subscriptions).
+`true` or `1` turns off sending jobs, retry, cancel, resume and delete on a job's page, pausing and resuming queues, adding and removing schedules, subscribing and unsubscribing queues, and publishing events. See [Job actions](#job-actions), [Send job](#send-job), [Queues](#queues), [Schedules](#schedules) and [Subscriptions](#subscriptions).
 
 #### `PGBOSS_DASHBOARD_QUERY_TIMEOUT`
 
@@ -266,7 +270,7 @@ npx @pg-boss/dashboard
 
 Set both variables or neither. If only one is set, the dashboard throws an error on startup.
 
-Without a credential or `PGBOSS_DASHBOARD_READ_ONLY`, the server logs a warning when it starts, because anyone who can reach the dashboard can send and change jobs, change schedules and subscriptions, and publish events. A [mounted dashboard](#mounting-inside-an-existing-application) doesn't warn, because its host handles authentication.
+Without a credential or `PGBOSS_DASHBOARD_READ_ONLY`, the server logs a warning when it starts, because anyone who can reach the dashboard can send and change jobs, pause and resume queues, change schedules and subscriptions, and publish events. A [mounted dashboard](#mounting-inside-an-existing-application) doesn't warn, because its host handles authentication.
 
 ### Multiple schemas
 
@@ -536,7 +540,7 @@ pg-boss's monitor caches queue statistics in the `queue` table. They update ever
 
 ### Empty queue metrics
 
-- Ensure `persistQueueStats: true` is set on the pg-boss instances that run the monitor. Without it `queue_stats` stays empty. The queue and metrics pages then show a banner saying so.
+- Ensure `persistQueueStats: true` is set on the pg-boss instances that run the monitor. Without it `queue_stats` stays empty. The queue page then draws its Backlog chart in gray, and the metrics page draws a gray chart in place of its charts, each with a note on how to record stats.
 - History starts with the first monitor pass after the option is turned on. A range that reaches back before then is empty for that stretch.
 
 ## Contributing

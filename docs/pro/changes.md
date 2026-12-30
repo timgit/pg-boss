@@ -7,11 +7,12 @@ The dashboard sends, retries, cancels, resumes and deletes jobs, adds and remove
 
 | Change | Where | Needs |
 | - | - | - |
-| Send a job | **Send Job** on the overview, the jobs page and a queue's page | operator |
+| Send a job | **Send job** on the overview, the jobs page and a queue's page | operator |
 | Retry, cancel, resume a job | a job's page, and the job lists | operator |
 | Delete a job | a job's page, and the job lists | admin |
 | Create a queue | **Create Queue** on the queues page | admin |
-| Delete a queue | a queue's page | admin |
+| Pause or resume a queue | **Actions** on a queue's page, or **Resume queue** in the banner of a paused queue | admin |
+| Delete a queue | **Actions** on a queue's page | admin |
 | Add or remove a schedule | **Schedule Job** on the schedules page, a schedule's page | admin |
 | Subscribe or unsubscribe a queue | **New Subscription** on the subscriptions page, an event's page | admin |
 | Publish an event | **Publish** on an event's page | operator |

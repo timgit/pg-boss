@@ -28,6 +28,23 @@ jobs:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '24'
-      - run: npm publish --provenance
+      # A release that changes the schema publishes under `next`, which leaves `latest` on the
+      # previous release until Pro ships a build on the new schema. npm installs a `latest` that
+      # satisfies the requested range, which keeps `^12.x` installs on it meanwhile. A maintainer
+      # moves `latest` with `npm dist-tag add pg-boss@<version> latest`. A prerelease publishes
+      # under `next` too.
+      - name: Publish
+        run: |
+          version="$(node -p "require('./package.json').version")"
+          schema="$(node -p "require('./package.json').pgboss.schema")"
+          published="$(npm view pg-boss@latest pgboss.schema)"
+
+          case "$version" in
+            *-*) tag=next ;;
+            *) if [ "$schema" = "$published" ]; then tag=latest; else tag=next; fi ;;
+          esac
+
+          echo "publishing $version (schema $schema, latest has $published) under $tag"
+          npm publish --provenance --tag "$tag"
         env:
           POSTGRES_HOST: postgres

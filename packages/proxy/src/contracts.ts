@@ -1,5 +1,5 @@
 import type * as types from './types.js'
-import { scheduleKinds, scheduleMissedPolicies, schedulePrecisions } from 'pg-boss'
+import { scheduleKinds, scheduleMissedPolicies, schedulePrecisions, states } from 'pg-boss'
 import { z } from 'zod'
 
 // ============== Base Types ==============
@@ -116,14 +116,36 @@ export const fetchOptionsSchema = z.object({
 // document would keep it as text after the `$`, and that pattern matches nothing.
 export const UUID_INPUT = /^(?:\{[0-9a-fA-F]{4}(?:-?[0-9a-fA-F]{4}){7}\}|[0-9a-fA-F]{4}(?:-?[0-9a-fA-F]{4}){7})$/
 
-// The bounds core asserts on limit and after.
+export const findJobsStateSchema = z.enum(states)
+
+export const findJobsSortFieldSchema = z.enum(['createdOn', 'startedOn', 'completedOn'])
+export const findJobsSortDirectionSchema = z.enum(['asc', 'desc'])
+export const findJobsOrderSchema = z.union([
+  z.strictObject({ createdOn: findJobsSortDirectionSchema }),
+  z.strictObject({ startedOn: findJobsSortDirectionSchema }),
+  z.strictObject({ completedOn: findJobsSortDirectionSchema })
+])
+
+// Strict, because core throws on an unknown where key, and stripping one would widen the result.
+export const findJobsWhereSchema = z.strictObject({
+  id: z.string().optional(),
+  singletonKey: z.string().optional(),
+  data: jsonRecordSchema.optional(),
+  state: findJobsStateSchema.optional()
+})
+
+// These bounds and the where rule match the core checks.
 export const findJobsOptionsSchema = z.object({
   id: z.string().optional(),
   key: z.string().optional(),
   data: jsonRecordSchema.optional(),
   queued: z.boolean().optional(),
+  where: findJobsWhereSchema.optional(),
+  orderBy: findJobsOrderSchema.optional(),
   limit: z.number().int().min(1).max(100000).optional(),
   after: z.string().regex(UUID_INPUT, 'must be a uuid').optional(),
+}).refine((o) => o.where === undefined || [o.id, o.key, o.data, o.queued].every((v) => v === undefined), {
+  message: 'where cannot be combined with the top-level id, key, data or queued'
 }) satisfies z.ZodType<types.HttpFindJobsOptions>
 
 // Shared by redrive and previewRedrive, which take the same filter and a limit. createdBefore

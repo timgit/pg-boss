@@ -9,9 +9,9 @@ import type Manager from './manager.ts'
 import * as plans from './plans.ts'
 import { isRrule, latestOccurrenceBefore, occurrencesInWindow, rruleWalker, assertRrule, assertRruleSends } from './rrule.ts'
 import { assertTimezone } from './timezone.ts'
-import { delay } from './tools.ts'
+import { delay, toJsonText } from './tools.ts'
 import * as types from './types.ts'
-import { emitAndPersistWarning, type WarningContext } from './warning.ts'
+import { emitAndPersistWarning, WARNING_TYPES, type WarningContext } from './warning.ts'
 
 export const QUEUES = {
   SEND_IT: '__pgboss__send-it'
@@ -28,11 +28,6 @@ const WARNINGS = {
     message: 'Warning: Clock skew between this instance and the database server. This will not break scheduling, but is emitted any time the skew exceeds 60 seconds.'
   }
 }
-
-const WARNING_TYPES = {
-  CLOCK_SKEW: 'clock_skew',
-  INVALID_SCHEDULE: 'invalid_schedule'
-} as const
 
 // previewSchedule() defaults and ceilings. The count ceiling is not a database limit, since the walk
 // is pure cron-parser arithmetic, but an unbounded count on a per-second expression is a foot-gun.
@@ -573,7 +568,6 @@ class Timekeeper extends EventEmitter implements types.EventsMixin {
       db: this.db,
       schema: this.config.schema,
       persistWarnings: this.config.persistWarnings,
-      warningEvent: this.events.warning,
       errorEvent: this.events.error
     }
   }
@@ -581,8 +575,8 @@ class Timekeeper extends EventEmitter implements types.EventsMixin {
   async start () {
     // As bam and the navigator do. Without it a second start takes a second reading and arms a
     // second cron timer and a second skew chain over the fields holding the first, which stop()
-    // then cannot reach: the orphans keep polling until the process ends. The flag is set before
-    // the first await below, so two concurrent calls cannot both get through.
+    // then cannot reach. The flag is set before the first await below, which keeps two concurrent
+    // calls from both getting through. A start that fails resets it through stop().
     if (!this.stopped) return
 
     this.stopped = false
@@ -591,20 +585,24 @@ class Timekeeper extends EventEmitter implements types.EventsMixin {
     this.sendWarned.clear()
     this.cursorHint.clear()
 
-    await this.cacheClockSkew()
+    try {
+      await this.cacheClockSkew()
 
-    // Kept until v13 without a worker. Releases before 12.40 queue occurrences on it during a
-    // rolling upgrade, the cron statement files completed rows on it, and the pass drains it.
-    await this.manager.createQueue(QUEUES.SEND_IT)
+      // Releases before 12.40 queue occurrences here during a rolling upgrade.
+      // Keep the queue until v13. The cron pass drains it without a worker.
+      await this.manager.createQueue(QUEUES.SEND_IT)
 
-    setImmediate(() => this.onCron())
+      this.cronMonitorTimer = new ClaimTimer(this.config.clock, this.config.cronMonitorIntervalSeconds!, () => this.onCron())
+      this.cronMonitorTimer.start()
+      this.scheduleSkewMonitor()
 
-    this.cronMonitorTimer = new ClaimTimer(this.config.clock, this.config.cronMonitorIntervalSeconds!, () => this.onCron())
-    this.cronMonitorTimer.start()
-    this.scheduleSkewMonitor()
-
-    // The grid the per-second evaluation ticks on, armed by a won claim.
-    this.secondTickOrigin = this.config.clock.now()
+      // The grid the per-second evaluation ticks on, armed by a won claim.
+      this.secondTickOrigin = this.config.clock.now()
+      setImmediate(() => this.onCron())
+    } catch (error) {
+      await this.stop()
+      throw error
+    }
   }
 
   async stop () {
@@ -751,7 +749,7 @@ class Timekeeper extends EventEmitter implements types.EventsMixin {
       if (skewSeconds >= 60 || this.config.__test__force_clock_skew_warning) {
         await emitAndPersistWarning(
           this.warningContext,
-          WARNING_TYPES.CLOCK_SKEW,
+          WARNING_TYPES.clock_skew,
           WARNINGS.CLOCK_SKEW.message,
           { seconds: skewSeconds, direction: skew > 0 ? 'slower' : 'faster' }
         )
@@ -918,7 +916,7 @@ class Timekeeper extends EventEmitter implements types.EventsMixin {
         stillBroken.add(warned)
 
         if (!this.warnedSchedules.has(warned)) {
-          await emitAndPersistWarning(this.warningContext, WARNING_TYPES.INVALID_SCHEDULE, message, { queue: name, key, cron, timezone })
+          await emitAndPersistWarning(this.warningContext, WARNING_TYPES.invalid_schedule, message, { queue: name, key, cron, timezone })
         }
       }
 
@@ -1372,7 +1370,7 @@ class Timekeeper extends EventEmitter implements types.EventsMixin {
 
     this.sendWarned.add(id)
 
-    await emitAndPersistWarning(this.warningContext, WARNING_TYPES.INVALID_SCHEDULE, message, { queue: name, key, cron, timezone })
+    await emitAndPersistWarning(this.warningContext, WARNING_TYPES.invalid_schedule, message, { queue: name, key, cron, timezone })
   }
 
   shouldSendIt (expression: string, tz: string, kind: types.ScheduleKind = plans.SCHEDULE_KINDS.cron) {
@@ -1783,7 +1781,7 @@ class Timekeeper extends EventEmitter implements types.EventsMixin {
 
     try {
       const sql = plans.schedule(this.config.schema)
-      await (db || this.db).executeSql(sql, [name, key, kind, cron, tz, data, persisted])
+      await (db || this.db).executeSql(sql, [name, key, kind, cron, tz, toJsonText(data), persisted])
     } catch (err: any) {
       if (err.message.includes('foreign key')) {
         err.message = `Queue ${name} not found`

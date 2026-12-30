@@ -49,6 +49,13 @@ describe('?db= from dashboard 1.x', () => {
     expect((await app().request('/jobs?db=billing', { method: 'POST' })).status).toBe(200)
   })
 
+  it('keeps a path that starts with // on this host', async () => {
+    const res = await app().request('http://localhost//evil.example/jobs?db=billing')
+
+    expect(res.status).toBe(301)
+    expect(res.headers.get('location')).toBe('/evil.example/jobs?schema=billing')
+  })
+
   it('redirects under a base path', async () => {
     const res = await createHonoApp({ build, mode: 'production', basePath: '/admin', schemas, overlay: null }).request('/admin/jobs?db=billing')
 

@@ -2,6 +2,8 @@ import { expect } from 'vitest'
 import * as helper from './testHelper.ts'
 import { assertTruthy } from './testHelper.ts'
 import { ctx } from './hooks.ts'
+import { policies } from '../src/index.ts'
+import * as plans from '../src/plans.ts'
 import { delay } from '../src/tools.ts'
 
 const MISSING_UUID = '00000000-0000-0000-0000-000000000000'
@@ -45,6 +47,85 @@ describe('update', function () {
     const job = await ctx.boss.getJobById(ctx.schema, id)
     assertTruthy(job)
     expect(job.data).toEqual({ v: 2 })
+  })
+
+  it('should clear the tier when the new group has none', async function () {
+    ctx.boss = await helper.start(ctx.bossConfig)
+
+    const id = await ctx.boss.send(ctx.schema, null, { group: { id: 'tenant-1', tier: 'enterprise' } })
+    assertTruthy(id)
+
+    await ctx.boss.update(ctx.schema, undefined, { id, group: { id: 'tenant-1' } })
+
+    const job = await ctx.boss.getJobById(ctx.schema, id)
+    expect(job).toMatchObject({ groupId: 'tenant-1', groupTier: null })
+  })
+
+  it('should keep the group and its tier when no group is supplied', async function () {
+    ctx.boss = await helper.start(ctx.bossConfig)
+
+    const id = await ctx.boss.send(ctx.schema, null, { group: { id: 'tenant-1', tier: 'enterprise' } })
+    assertTruthy(id)
+
+    await ctx.boss.update(ctx.schema, undefined, { id, priority: 5 })
+
+    const job = await ctx.boss.getJobById(ctx.schema, id)
+    expect(job).toMatchObject({ priority: 5, groupId: 'tenant-1', groupTier: 'enterprise' })
+  })
+
+  it.each(Object.values(policies))('should leave a job with the same id in another queue unchanged (%s)', async function (policy) {
+    ctx.boss = await helper.start({ ...ctx.bossConfig, noDefault: true })
+    const other = ctx.schema + '-other'
+    await ctx.boss.createQueue(ctx.schema, { policy })
+    await ctx.boss.createQueue(other, { policy })
+
+    const id = await ctx.boss.send(ctx.schema, { v: 1 }, { singletonKey: 'k' })
+    assertTruthy(id)
+    // IDs are unique within a queue. Reusing this ID exposes an UPDATE
+    // that matches the other queue even though only the first job has key 'k'.
+    expect(await ctx.boss.send(other, { v: 1 }, { id, singletonKey: 'other' })).toBe(id)
+
+    const result = await ctx.boss.update(ctx.schema, { v: 2 }, { singletonKey: 'k' })
+    expect(result).toEqual({ jobs: [id], updated: 1 })
+    expect((await ctx.boss.getJobById(other, id))?.data).toEqual({ v: 1 })
+  })
+
+  // The plan is the planner's choice, so the check runs only on stock Postgres.
+  const itPlan = it.skipIf(helper.isCockroachDb || helper.isYugabyteDb || helper.isCitus || helper.isPglite || helper.isDistributed)
+
+  itPlan('should update a job by key through the (name, id) primary key on the shared table', async function () {
+    ctx.boss = await helper.start({ ...ctx.bossConfig, noDefault: true })
+    const other = ctx.schema + '-other'
+    await ctx.boss.createQueue(ctx.schema, { policy: 'singleton' })
+    await ctx.boss.createQueue(other)
+    await ctx.boss.send(ctx.schema, { v: 1 }, { singletonKey: 'k' })
+
+    const db = await helper.getDb()
+    try {
+      // Enough completed jobs that the planner prefers an index over reading the table.
+      await db.executeSql(`
+        INSERT INTO ${ctx.schema}.job_common (name, singleton_key, state)
+        SELECT CASE WHEN i % 2 = 0 THEN $1 ELSE $2 END, 'key-' || i, 'completed'
+        FROM generate_series(1, 2000) i
+      `, [ctx.schema, other])
+      await db.executeSql(`ANALYZE ${ctx.schema}.job_common`)
+
+      const sql = plans.updateJob(ctx.schema, 'job_common', ctx.schema, 'singletonKey', 'newest')
+      const { rows } = await db.executeSql(`EXPLAIN (FORMAT JSON) ${sql}`, [JSON.stringify({ singletonKey: 'k', data: { v: 2 } })])
+
+      const conditions: string[] = []
+      const walk = (node: any) => {
+        if (node['Index Name'] === 'job_common_pkey') conditions.push(node['Index Cond'])
+        for (const child of node.Plans ?? []) walk(child)
+      }
+      walk(rows[0]['QUERY PLAN'][0].Plan)
+
+      expect(conditions).toHaveLength(1)
+      expect(conditions[0]).toMatch(/\bname\s*=/)
+      expect(conditions[0]).toMatch(/\bid\s*=/)
+    } finally {
+      await db.close()
+    }
   })
 
   it('should update scheduling options by id', async function () {

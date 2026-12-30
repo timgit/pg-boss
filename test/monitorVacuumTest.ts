@@ -36,14 +36,25 @@ async function holdHorizon (applicationName?: string) {
 // autovacuum_disabled branch needs: garbage growing with no vacuum behind it.
 async function churn (boss: PgBoss, queue: string, { vacuum = true } = {}) {
   const count = 100
-  await boss.insert(queue, Array.from({ length: count }, () => ({ data: {} })))
 
-  const jobs = await boss.fetch(queue, { batchSize: count })
-  await boss.complete(queue, jobs.map(j => j.id))
-
-  const db = await helper.getDb()
+  // The writes all run on one connection. The flush below then reaches every counter they left. A
+  // backend that reported its table counters within the last second holds the next ones until it has been
+  // idle for 10s. That late report would land on top of the dead-tuple count ANALYZE sets, and read
+  // as garbage growing or falling between two passes. Postgres 15 added pg_stat_force_next_flush(),
+  // and the report happens before the statement returns. Older servers skip it.
+  const db = await helper.getDb({ max: 1 })
 
   try {
+    await boss.insert(queue, Array.from({ length: count }, () => ({ data: {} })), { db })
+
+    const jobs = await boss.fetch(queue, { batchSize: count, db })
+    await boss.complete(queue, jobs.map(j => j.id), null, { db })
+
+    await db.executeSql(`
+      DO $$ BEGIN
+        IF current_setting('server_version_num')::int >= 150000 THEN PERFORM pg_stat_force_next_flush(); END IF;
+      END $$
+    `)
     await db.executeSql(`${vacuum ? 'VACUUM (ANALYZE)' : 'ANALYZE'} ${ctx.schema}.${plans.COMMON_JOB_TABLE}`)
   } finally {
     await db.close()
@@ -219,6 +230,7 @@ helper.describeMultiConnectionOnly('vacuum monitoring', function () {
       // needs the signal.
       const emitted = warnings.filter(w => w.message.includes('transaction horizon is pinned'))
       expect(emitted).toHaveLength(1)
+      expect(emitted[0].type).toBe('xmin_horizon')
       expect((emitted[0].data as { source: string }).source).toBe('backends')
     } finally {
       await release()
@@ -445,6 +457,8 @@ helper.describeMultiConnectionOnly('vacuum monitoring', function () {
 
   it('warns that autovacuum is off rather than blaming the horizon', async function () {
     const boss = await startBoss()
+    const emitted: string[] = []
+    boss.on('warning', warning => emitted.push(warning.type))
 
     // Nothing is vacuuming this table, so surviving dead tuples say nothing about the horizon.
     // Reported as its own diagnosis because the fix is the opposite one.
@@ -458,6 +472,7 @@ helper.describeMultiConnectionOnly('vacuum monitoring', function () {
 
     const [stored] = await storedWarnings(ctx.schema, 'autovacuum_disabled')
 
+    expect(emitted).toContain('autovacuum_disabled')
     expect(stored.data.table).toBe(plans.COMMON_JOB_TABLE)
     expect(stored.data.deadTuples).toBeGreaterThan(stored.data.budget)
     expect(stored.message).toContain('autovacuum_enabled = false')
@@ -587,6 +602,7 @@ helper.describeMultiConnectionOnly('vacuum monitoring', function () {
       const disabled = warnings.filter(w => w.message.includes('xmin_horizon check is disabled'))
 
       expect(disabled).toHaveLength(1)
+      expect(disabled[0].type).toBe('xmin_horizon')
       expect((disabled[0].data as { type: string }).type).toBe('xmin_horizon')
       expect((disabled[0].data as { error: string }).error).toContain('permission denied')
 

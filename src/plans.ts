@@ -1,5 +1,5 @@
 import assert from 'node:assert'
-import type { IndexBloatOptions, JobMatchStrategy, ManagedIndex, ManagedFunction } from './types.ts'
+import type { FindJobsSortDirection, FindJobsSortField, IndexBloatOptions, JobMatchStrategy, ManagedIndex, ManagedFunction } from './types.ts'
 import {
   indexKeysRaw,
   indexIncludeRaw,
@@ -22,7 +22,8 @@ export const PG_ERROR = {
   lockNotAvailable: '55P03',
   foreignKeyViolation: '23503',
   undefinedTable: '42P01',
-  checkViolation: '23514'
+  checkViolation: '23514',
+  deadlockDetected: '40P01'
 }
 
 export const DEFAULT_SCHEMA = 'pgboss'
@@ -1071,6 +1072,7 @@ function createTableJobCommon (schema: string) {
     SELECT ${schema}.job_table_run($cmd$${createIndexJobCreated(schema)}$cmd$, '${COMMON_JOB_TABLE}');
     SELECT ${schema}.job_table_run($cmd$${createIndexJobCompleted(schema)}$cmd$, '${COMMON_JOB_TABLE}');
     SELECT ${schema}.job_table_run($cmd$${createIndexJobQueuedKey(schema)}$cmd$, '${COMMON_JOB_TABLE}');
+    SELECT ${schema}.job_table_run($cmd$${createIndexJobGroupFetch(schema)}$cmd$, '${COMMON_JOB_TABLE}');
 
     ALTER TABLE ${schema}.job ATTACH PARTITION ${schema}.${COMMON_JOB_TABLE} DEFAULT;
   `
@@ -1098,6 +1100,7 @@ function createTableJobIndexes (schema: string, noDeferrableConstraints = false,
     ${createIndexJobCreated(schema)};
     ${createIndexJobCompleted(schema)};
     ${createIndexJobQueuedKey(schema)};
+    ${createIndexJobGroupFetch(schema)};
   `
 }
 
@@ -1228,6 +1231,7 @@ function createQueueFunction (schema: string, noPartitioning = false) {
       EXECUTE ${schema}.job_table_format($cmd$${createIndexJobCreated(schema)}$cmd$, tablename);
       EXECUTE ${schema}.job_table_format($cmd$${createIndexJobCompleted(schema)}$cmd$, tablename);
       EXECUTE ${schema}.job_table_format($cmd$${createIndexJobQueuedKey(schema)}$cmd$, tablename);
+      EXECUTE ${schema}.job_table_format($cmd$${createIndexJobGroupFetch(schema)}$cmd$, tablename);
 
       IF options->>'policy' = 'short' THEN
         EXECUTE ${schema}.job_table_format($cmd$${createIndexJobPolicyShort(schema)}$cmd$, tablename);
@@ -1317,6 +1321,48 @@ export function notifyQueue (schema: string, name: string): string {
   return `SELECT pg_notify(${notifyChannelSql(schema)}, '${name}')`
 }
 
+// Earliest future start_after among unblocked queued jobs on a notify-enabled queue, as ms from
+// job_now(). With `claimed`, $1 holds the ids of the batch the worker just handled. Jobs that came
+// due since that batch was claimed count too, such as a retry with no delay. After an empty fetch
+// only future jobs count, because a worker would otherwise loop on a due job it can't claim.
+//
+// Two single-state LIMIT 1 probes keep exact prefix equality on job_i14
+// (name, state, blocked, start_after). Each probe reads the first matching index entry, which keeps
+// the lookup cheap on a large deferred backlog. Computing the delta in SQL avoids clock skew between
+// Postgres and the worker.
+export function nextDeferredStartAfter (schema: string, table: string, name: string, claimed = false): string {
+  const due = claimed
+    ? `>= COALESCE((SELECT MIN(started_on) FROM ${schema}.${table} WHERE name = '${name}' AND id = ANY($1::uuid[])), ${schema}.job_now())`
+    : `> ${schema}.job_now()`
+
+  return `
+    SELECT CAST(CEIL(EXTRACT(EPOCH FROM (MIN(start_after) - ${schema}.job_now())) * 1000) AS bigint) AS "delayMs"
+    FROM (
+      (
+        SELECT start_after
+        FROM ${schema}.${table}
+        WHERE name = '${name}'
+          AND state = '${JOB_STATES.created}'
+          AND NOT blocked
+          AND start_after ${due}
+        ORDER BY start_after ASC
+        LIMIT 1
+      )
+      UNION ALL
+      (
+        SELECT start_after
+        FROM ${schema}.${table}
+        WHERE name = '${name}'
+          AND state = '${JOB_STATES.retry}'
+          AND NOT blocked
+          AND start_after ${due}
+        ORDER BY start_after ASC
+        LIMIT 1
+      )
+    ) next_due
+  `
+}
+
 // Another queue, or a job of another queue, that still names $1 as its dead letter queue. Either
 // fails delete_queue() on a foreign key, which a queue in the shared table only reaches after its jobs
 // were deleted in batches, so deleteQueue() asks first. Nothing indexes job.dead_letter, so the job
@@ -1333,10 +1379,12 @@ export function getDeadLetterReferrer (schema: string) {
 // Dropping a queue's own table (partition: true) needs ACCESS EXCLUSIVE on it, on job and on job_common,
 // and an insert into job_common or a query through job takes those in other orders. So the locks are
 // taken first, all with NOWAIT: the transaction never waits holding one, so it can never be part of a
-// deadlock, and the caller tries again when one is busy. The table is read in the same transaction, so
-// a stale cache cannot name the wrong one, and a queue already gone is left alone. The table's BAM
-// commands that have not completed go with it: run against a dropped table they would fail on every
-// poll, and hold the commands queued after them on that table.
+// deadlock, and the caller tries again when one is busy. The lock on job names ONLY: without it the
+// lock reaches every other queue's table, and a worker on any of them would keep the delete from
+// running. The table is read in the same transaction, so a stale cache cannot name the wrong one, and
+// a queue already gone is left alone. The table's BAM commands that have not completed go with it: run
+// against a dropped table they would fail on every poll, and hold the commands queued after them on
+// that table.
 export function deleteQueue (schema: string, name: string, noAdvisoryLocks?: boolean, partitioned = false) {
   const sql = partitioned
     ? `
@@ -1351,7 +1399,7 @@ export function deleteQueue (schema: string, name: string, noAdvisoryLocks?: boo
         END IF;
 
         IF v_partition AND to_regclass(format('${schema}.%I', v_table)) IS NOT NULL THEN
-          EXECUTE format('LOCK TABLE ${schema}.${COMMON_JOB_TABLE}, ${schema}.%I, ${schema}.${BASE_JOB_TABLE} IN ACCESS EXCLUSIVE MODE NOWAIT', v_table);
+          EXECUTE format('LOCK TABLE ${schema}.${COMMON_JOB_TABLE}, ${schema}.%I, ONLY ${schema}.${BASE_JOB_TABLE} IN ACCESS EXCLUSIVE MODE NOWAIT', v_table);
         END IF;
 
         PERFORM ${schema}.delete_queue('${name}');
@@ -1506,6 +1554,13 @@ function createIndexJobCompleted (schema: string) {
 // upsert_by_key, so job_i13 does not hold it, and a standard queue has no other index on the key.
 function createIndexJobQueuedKey (schema: string) {
   return `CREATE INDEX job_i17 ON ${schema}.job (name, singleton_key, created_on) WHERE state < '${JOB_STATES.active}' AND singleton_key IS NOT NULL`
+}
+
+// The waiting grouped jobs, by group and then in fetch order, for the group hop (fetchGroupHop). The
+// hop seeks from one group to the next, which passes over a group's whole backlog in one step.
+// Ungrouped jobs stay out. A queue that never sets group_id writes nothing to it.
+function createIndexJobGroupFetch (schema: string) {
+  return `CREATE INDEX job_i18 ON ${schema}.job (name, group_id, priority DESC, created_on, start_after) WHERE state < '${JOB_STATES.active}' AND NOT blocked AND group_id IS NOT NULL`
 }
 
 // The interval claim for a monitor pass. It stamps monitor_claim_on, never monitor_on, which only
@@ -1856,13 +1911,13 @@ export function getQueues (schema: string, names?: string[], limit?: number, aft
 // "retained" is how many of the deleted jobs the queue's retained_count holds, the completed and
 // cancelled ones that finished by its retained_on, which the caller takes off it with
 // reduceRetainedCount (see createTableQueue).
-export function deleteJobsById (schema: string, table: string, fenced?: boolean) {
+export function deleteJobsById (schema: string, table: string, attempts?: Attempts) {
   return `
     WITH results as (
       DELETE FROM ${schema}.${table}
       WHERE name = $1
         AND id = ANY($2::uuid[])
-        ${fenced ? attemptFence(3) : ''}
+        ${attempts ? attemptFence(3, attempts) : ''}
       RETURNING id, state, completed_on
     )
     SELECT COUNT(*), COALESCE(array_agg(id), '{}'::uuid[]) AS ids,
@@ -2007,7 +2062,7 @@ export function setScheduleKinds (schema: string) {
 export function schedule (schema: string) {
   return `
     INSERT INTO ${schema}.schedule (name, key, kind, cron, timezone, data, options, created_on, updated_on, sent_on)
-    VALUES ($1, $2, $3, $4, $5, $6, $7, ${schema}.job_now(), ${schema}.job_now(), ${schema}.job_now())
+    VALUES ($1, $2, $3, $4, $5, $6::text::jsonb, $7, ${schema}.job_now(), ${schema}.job_now(), ${schema}.job_now())
     ON CONFLICT (name, key) DO UPDATE SET
       kind = EXCLUDED.kind,
       cron = EXCLUDED.cron,
@@ -2602,7 +2657,7 @@ interface GroupConcurrencyConfig {
   tiers?: Record<string, number>
 }
 
-interface FetchJobOptions {
+export interface FetchJobOptions {
   schema: string
   table: string
   name: string
@@ -2616,6 +2671,7 @@ interface FetchJobOptions {
   ignoreStartAfter?: boolean
   ignoreGroups?: string[] | null
   groupConcurrency?: number | GroupConcurrencyConfig
+  localGroupTiers?: GroupConcurrencyConfig & { active: Record<string, number> }
   minPriority?: number
   maxPriority?: number
 }
@@ -2698,7 +2754,342 @@ function buildFetchParams (options: FetchJobOptions): FetchQueryParams {
  * exceeds fetch time.
  */
 export function fetchNextJob (options: FetchJobOptions, noSkipLocked = false): SqlQuery {
-  const { schema, table, name, policy, limit, includeMetadata, includeTraceContext = false, ignoreStartAfter = false, groupConcurrency, minPriority, maxPriority } = options
+  const { schema, table, limit } = options
+  const parts = fetchParts(options, noSkipLocked)
+
+  // Unconditional, and with no `id` tiebreak.
+  //
+  // The two conditionals this replaces existed only to serve the `priority` and `orderByCreatedOn`
+  // fetch options, which were requested as performance escapes from this sort. job_i11 now satisfies
+  // the ordering directly, and the escapes have nothing left to escape. See the deprecation in
+  // manager.fetch(). Dropping them also deletes two branches from the hottest SQL builder here.
+  //
+  // `id` goes too. A random uuid never provided creation order. A batch insert shares one
+  // ${schema}.job_now() and therefore ties on created_on, and those ties resolve today in random uuid
+  // order, not insertion order. Without it the index satisfies the ordering outright rather than through
+  // an Incremental Sort (0.097 -> 0.031 ms and 50 -> 5 buffers at limit=1) and ties fall back to
+  // index order, which tracks insertion order better than a uuid does.
+  //
+  // key_strict_fifo keeps its own id tiebreak in strict_fifo_heads, where DISTINCT ON does need a
+  // total order to pick a deterministic head per key.
+  const nextCte = `
+      next AS (
+        SELECT ${parts.selectCols}
+        FROM ${schema}.${table} j
+        WHERE ${parts.whereConditions}
+        ORDER BY j.priority desc, j.created_on
+        LIMIT ${limit}
+        ${parts.lockClause}
+      )`
+
+  return {
+    text: `
+      WITH
+      ${parts.strictFifoHeadsCte}
+      ${parts.activeGroupCountMapCte}
+      ${nextCte}
+      ${parts.claimCtes}
+      ${parts.claimUpdate}
+    `,
+    values: parts.values
+  }
+}
+
+/**
+ * Step one of a fetch with a group option (`groupConcurrency`, `ignoreGroups` or `localGroupTiers`), on any
+ * policy but key_strict_fifo. It claims like fetchNextJob, from at most `windowSize` waiting jobs in fetch
+ * order, which bounds what a skipped group's backlog costs the read. The filters run on the window's
+ * rows before the lock step looks any of them up.
+ *
+ * Every row carries `__locked`, the rows the lock step took. When that falls short of the batch, it
+ * also carries `__read` (the waiting jobs in the window), `__filtered` (those the group filters
+ * removed) and `__index_ready` (job_i18 is valid on this table). Manager reads them to pick the next
+ * step. With no job claimed, it returns one row with only these columns set.
+ */
+export function fetchGroupWindow (options: FetchJobOptions, noSkipLocked: boolean, windowSize: number): SqlQuery {
+  const { schema, table, limit } = options
+  const parts = fetchParts(options, noSkipLocked)
+
+  const scan = `
+          SELECT j.id, j.name, j.priority, j.created_on, j.group_id, j.group_tier, j.singleton_key
+          FROM ${schema}.${table} j
+          WHERE ${parts.baseConditions}
+          ORDER BY j.priority desc, j.created_on
+          LIMIT ${windowSize}`
+
+  const candidateFilters = [parts.singletonProbe, parts.groupFilters].filter(Boolean).join('\n          AND ')
+
+  // window_status is read only inside the CASE. A fetch that fills its batch never scans it. A short
+  // fetch has already read the whole window by then, and the reads find its pages cached. The
+  // filtered count is the read count less the rows that pass, because Postgres plans a filter in a
+  // WHERE as one hashed subplan and the same filter in an aggregate's FILTER as a probe per row.
+  return {
+    text: `
+      WITH
+      ${parts.activeGroupCountMapCte}
+      candidates AS (
+        SELECT j.id, j.priority, j.created_on
+        FROM (${scan}
+        ) j
+        ${candidateFilters ? `WHERE ${candidateFilters}` : ''}
+      ),
+      window_status AS MATERIALIZED (
+        SELECT w.read_cnt, w.read_cnt - p.passed_cnt as filtered_cnt
+        FROM (SELECT count(*)::int as read_cnt FROM (${scan}
+        ) j) w
+        CROSS JOIN (SELECT count(*)::int as passed_cnt FROM (${scan}
+        ) j WHERE ${parts.groupFilters}) p
+      ),
+      ${lockCandidates(parts, options)}
+      ${parts.claimCtes},
+      claimed AS (
+      ${parts.claimUpdate}
+      )
+      SELECT s.*, c.*
+      FROM (
+        SELECT l.locked as "__locked"
+          , CASE WHEN l.locked < ${limit} THEN (SELECT read_cnt FROM window_status) END as "__read"
+          , CASE WHEN l.locked < ${limit} THEN (SELECT filtered_cnt FROM window_status) END as "__filtered"
+          , CASE WHEN l.locked < ${limit} THEN COALESCE((
+              SELECT i.indisvalid FROM pg_catalog.pg_index i WHERE i.indexrelid = to_regclass('${schema}.${table}_i18')
+            ), false) END as "__index_ready"
+        FROM (SELECT count(*)::int as locked FROM next) l
+      ) s
+      LEFT JOIN claimed c ON true
+    `,
+    values: parts.values
+  }
+}
+
+export interface GroupHopOptions {
+  // The last group the previous hop on this queue visited. The hop starts after it and wraps around.
+  cursor: string | null
+  // The hop stops once this many visited groups can take a job.
+  maxGroups: number
+  // The most waiting groups the hop visits, skipped ones included.
+  maxVisits: number
+  // Set with localGroupConcurrency. They carry the highest local limit and the jobs this process holds
+  // per group, step one's claims included. The database cannot count these. `localGroupTiers`
+  // replaces both when it is set.
+  localMaxLimit?: number
+  localActive?: Record<string, number>
+}
+
+/**
+ * Step two of a fetch with a group option, after step one's window came up short because the group
+ * filters removed jobs. It visits waiting groups through job_i18, starting after `cursor`. It stops
+ * once `maxGroups` of them can take a job, or after `maxVisits` groups. A skipped group costs one
+ * index seek, however deep its backlog. A group can take a job when the group filters pass it, it
+ * holds a job the fetch can claim now, and it has capacity left. It gives its first jobs up to that
+ * capacity, which comes from the tier of its first such job.
+ *
+ * Every row carries `__cursor`, the last group visited. With no job claimed, it returns one row with
+ * only `__cursor` set.
+ */
+export function fetchGroupHop (options: FetchJobOptions, noSkipLocked: boolean, hop: GroupHopOptions): SqlQuery {
+  const { schema, table, name, limit } = options
+  const parts = fetchParts(options, noSkipLocked)
+  const { values, params } = parts
+
+  const cursorParam = hop.cursor != null ? addParam(values, hop.cursor, 'text') : ''
+  const activeCount = 'COALESCE(((SELECT counts FROM active_group_count_map) ->> v.group_id)::int, 0)'
+
+  // The group-level form of fetchParts' group filters, for the visited group `v`.
+  const groupSkip = [
+    params.ignoreGroupsParam ? `v.group_id <> ALL(${params.ignoreGroupsParam})` : '',
+    parts.hasSingleGroupConcurrency
+      ? `NOT EXISTS (
+              SELECT 1
+              FROM ${schema}.${table} active_group_probe
+              WHERE active_group_probe.name = '${name}'
+                AND active_group_probe.state = '${JOB_STATES.active}'
+                AND active_group_probe.group_id IS NOT NULL
+                AND active_group_probe.group_id = v.group_id
+            )`
+      : '',
+    parts.hasActiveGroupCounts ? `${activeCount} < ${addParam(values, parts.maxGroupLimit, 'int')}` : ''
+  ].filter(Boolean).join('\n            AND ')
+
+  // How many jobs the visited group can take, given the first job `f` the fetch can claim from it.
+  // That job's tier sets the group's limit.
+  const capacity = [`${limit}`]
+
+  if (parts.hasSingleGroupConcurrency) {
+    capacity.push('1')
+  } else if (parts.hasActiveGroupCounts) {
+    const groupLimit = params.tiersParam
+      ? `COALESCE((${params.tiersParam} ->> f.group_tier)::int, ${params.defaultGroupLimitParam})`
+      : params.defaultGroupLimitParam
+    capacity.push(`GREATEST(${groupLimit} - ${activeCount}, 0)`)
+  }
+
+  if (parts.localGroupCapacity) {
+    capacity.push(`GREATEST(${parts.localGroupCapacity('f', 'v')}, 0)`)
+  } else if (hop.localMaxLimit != null) {
+    const localMaxParam = addParam(values, hop.localMaxLimit, 'int')
+    const localActiveParam = addParam(values, JSON.stringify(hop.localActive ?? {}), 'text::jsonb')
+    capacity.push(`GREATEST(${localMaxParam} - COALESCE((${localActiveParam} ->> v.group_id)::int, 0), 0)`)
+  }
+
+  const firstJobCap = `(
+            SELECT LEAST(${capacity.join(', ')})
+            FROM ${schema}.${table} f
+            WHERE ${parts.baseConditionsFor('f')}
+              AND f.group_id = v.group_id
+              ${parts.singletonProbe ? `AND ${parts.singletonProbeFor('f')}` : ''}
+            ORDER BY f.priority desc, f.created_on
+            LIMIT 1
+          )`
+
+  // Visits the first waiting group after `after`, and returns no row past the last group. `cap` is
+  // how many jobs the group can take. It is null for a skipped group, and for a group with no job the
+  // fetch can claim now. The group filters run first. A skipped group then costs the seek that found
+  // it and the filters. A group below its limit costs a read of its jobs up to the first one the fetch
+  // can claim. OFFSET 0 keeps the planner from copying the `cap` subquery into each place that reads
+  // it, which would run it again there.
+  const visit = (after: string) => `
+          SELECT v.group_id, ${groupSkip ? `CASE WHEN ${groupSkip}\n            THEN ${firstJobCap} END` : firstJobCap} as cap
+          FROM (
+            SELECT g.group_id
+            FROM ${schema}.${table} g
+            WHERE g.name = '${name}'
+              AND g.state < '${JOB_STATES.active}'
+              AND NOT g.blocked
+              AND g.group_id IS NOT NULL
+              ${after ? `AND g.group_id > ${after}` : ''}
+            ORDER BY g.group_id
+            LIMIT 1
+          ) v
+          OFFSET 0`
+
+  // `passed` counts the visited groups that can take a job, this one included.
+  const passes = '(COALESCE(s.cap, 0) > 0)::int'
+  const keepWalking = `h.ord < ${hop.maxVisits} AND h.passed < ${hop.maxGroups}`
+
+  // hop_before wraps around to the groups up to the cursor once hop_after reaches the last group. It
+  // starts only when hop_after ran out of groups before either limit. Its first row continues
+  // hop_after's counts. That keeps `ord` and `passed` one sequence across both.
+  const wrapCtes = cursorParam
+    ? `
+      hop_before AS (
+        SELECT s.group_id, a.ord, s.cap, a.passed + ${passes} as passed
+        FROM (SELECT count(*)::int + 1 as ord, COALESCE(max(passed), 0) as passed FROM hop_after) a
+        CROSS JOIN LATERAL (${visit('')}
+        ) s
+        WHERE a.ord <= ${hop.maxVisits} AND a.passed < ${hop.maxGroups}
+        UNION ALL
+        SELECT s.group_id, h.ord + 1, s.cap, h.passed + ${passes}
+        FROM hop_before h
+        CROSS JOIN LATERAL (${visit('h.group_id')}
+        ) s
+        WHERE ${keepWalking} AND h.group_id < ${cursorParam}
+      ),`
+    : ''
+
+  const wrapGroups = cursorParam
+    ? `
+        UNION ALL
+        SELECT group_id, ord, cap FROM hop_before
+        WHERE group_id <= ${cursorParam}`
+    : ''
+
+  // The singleton probe runs inside the per-group read. A head job whose key is busy then leaves its
+  // group's capacity to the jobs behind it. The merged list is cut to 4 batches before the lock step
+  // looks any row up.
+  return {
+    text: `
+      WITH RECURSIVE
+      ${parts.activeGroupCountMapCte}
+      hop_after AS (
+        SELECT s.group_id, 1 as ord, s.cap, ${passes} as passed
+        FROM (${visit(cursorParam)}
+        ) s
+        UNION ALL
+        SELECT s.group_id, h.ord + 1, s.cap, h.passed + ${passes}
+        FROM hop_after h
+        CROSS JOIN LATERAL (${visit('h.group_id')}
+        ) s
+        WHERE ${keepWalking}
+      ),${wrapCtes}
+      hop_groups AS MATERIALIZED (
+        SELECT group_id, ord, cap FROM hop_after${wrapGroups}
+      ),
+      candidates AS (
+        SELECT c.id, c.priority, c.created_on
+        FROM hop_groups h
+        CROSS JOIN LATERAL (
+          SELECT j.id, j.priority, j.created_on
+          FROM ${schema}.${table} j
+          WHERE ${parts.baseConditionsFor('j')}
+            AND j.group_id = h.group_id
+            ${parts.singletonProbe ? `AND ${parts.singletonProbe}` : ''}
+          ORDER BY j.priority desc, j.created_on
+          LIMIT COALESCE(h.cap, 0)
+        ) c
+        WHERE h.cap > 0
+        ORDER BY c.priority desc, c.created_on
+        LIMIT ${4 * limit}
+      ),
+      ${lockCandidates(parts, options)}
+      ${parts.claimCtes},
+      claimed AS (
+      ${parts.claimUpdate}
+      )
+      SELECT s.*, c.*
+      FROM (SELECT (SELECT group_id FROM hop_groups ORDER BY ord DESC LIMIT 1) as "__cursor") s
+      LEFT JOIN claimed c ON true
+    `,
+    values
+  }
+}
+
+// The lock step of fetchGroupWindow and fetchGroupHop. The candidates were read and filtered without
+// a lock. A peer can claim one in between. FOR UPDATE rechecks only this step's own WHERE against the
+// newest row version. That is why it repeats the state, blocked, pause and start_after conditions.
+function lockCandidates (parts: FetchParts, options: FetchJobOptions) {
+  const { schema, table, name, limit } = options
+
+  return `next AS (
+        SELECT ${parts.selectCols}
+        FROM candidates c
+        JOIN ${schema}.${table} j ON j.name = '${name}' AND j.id = c.id
+        WHERE ${parts.baseConditions}
+        ORDER BY c.priority desc, c.created_on
+        LIMIT ${limit}
+        ${parts.lockClause}
+      )`
+}
+
+function addParam (values: unknown[], value: unknown, cast: string) {
+  values.push(value)
+  return `$${values.length}::${cast}`
+}
+
+interface FetchParts {
+  values: unknown[]
+  params: FetchQueryParams
+  hasSingleGroupConcurrency: boolean
+  hasActiveGroupCounts: boolean
+  maxGroupLimit: number
+  selectCols: string
+  activeGroupCountMapCte: string
+  strictFifoHeadsCte: string
+  baseConditions: string
+  baseConditionsFor: (alias: string) => string
+  singletonProbe: string
+  singletonProbeFor: (alias: string) => string
+  groupFilters: string
+  localGroupCapacity?: (job: string, group: string) => string
+  whereConditions: string
+  lockClause: string
+  claimCtes: string
+  claimUpdate: string
+}
+
+// The pieces fetchNextJob, fetchGroupWindow and fetchGroupHop share: the conditions a waiting job
+// must meet, and the ranking and UPDATE that claim the locked rows in `next`.
+function fetchParts (options: FetchJobOptions, noSkipLocked: boolean): FetchParts {
+  const { schema, table, name, policy, limit, includeMetadata, includeTraceContext = false, ignoreStartAfter = false, groupConcurrency, localGroupTiers, minPriority, maxPriority } = options
 
   const keyStrictFifo = policy === QUEUE_POLICIES.key_strict_fifo
   const singletonPolicy = policy === QUEUE_POLICIES.singleton || policy === QUEUE_POLICIES.stately
@@ -2769,6 +3160,8 @@ export function fetchNextJob (options: FetchJobOptions, noSkipLocked = false): S
             OR ${activeGroupCountExpression} < ${groupLimit})`
     : ''
 
+  const ignoreGroupsFilter = hasIgnoreGroups ? `(j.group_id IS NULL OR j.group_id <> ALL(${params.ignoreGroupsParam}))` : ''
+
   // state DESC (retry > created in the enum) makes a retry job its key's head. job_i8
   // guarantees at most one job per key in active/retry/failed, and the NOT EXISTS blocker
   // below rejects every sibling of a retry job, so if created_on picked the head, an older
@@ -2789,17 +3182,66 @@ export function fetchNextJob (options: FetchJobOptions, noSkipLocked = false): S
 
   // The pause gate reads the queue row live (see createTableQueue). Postgres plans the uncorrelated
   // subquery as a one-time filter. A paused queue's fetch doesn't scan the job table.
+  const pauseGate = `NOT EXISTS (SELECT 1 FROM ${schema}.queue pq WHERE pq.name = '${name}' AND pq.paused_on IS NOT NULL)`
+
+  // `<=` (not `<`) so a job inserted with start_after = ${schema}.job_now() is immediately
+  // fetchable in the next statement. `${schema}.job_now()` is transaction-scoped; on backends with coarse
+  // clock resolution (notably PGlite) consecutive autocommit statements often share the same
+  // timestamp. With `<`, freshly inserted jobs would stay invisible until the clock ticks.
+  // NOTIFY gating already uses `start_after <= ${schema}.job_now()` for the same reason.
+  const startAfterCondition = !ignoreStartAfter ? `j.start_after <= ${schema}.job_now()` : ''
+  const minPriorityCondition = hasMinPriority ? `j.priority >= ${params.minPriorityParam}` : ''
+  const maxPriorityCondition = hasMaxPriority ? `j.priority <= ${params.maxPriorityParam}` : ''
+
+  // The conditions every waiting job meets, for the table alias `a`. The group steps read the same
+  // table under more than one alias.
+  const baseConditionsFor = (a: string) => [
+    `${a}.name = '${name}'`,
+    `${a}.state < '${JOB_STATES.active}'`,
+    `NOT ${a}.blocked`,
+    pauseGate,
+    !ignoreStartAfter ? `${a}.start_after <= ${schema}.job_now()` : '',
+    hasMinPriority ? `${a}.priority >= ${params.minPriorityParam}` : '',
+    hasMaxPriority ? `${a}.priority <= ${params.maxPriorityParam}` : ''
+  ].filter(Boolean).join('\n          AND ')
+  const baseConditions = baseConditionsFor('j')
+
+  // Skips a key whose active slot is taken, so its pending job does not lose the fetch to a
+  // job_i2/job_i3 conflict and block the keys behind it. Read live: queue stats can be one
+  // monitor interval old or more, and a stale active key would block the key with nothing active.
+  const singletonProbeFor = (a: string) => singletonPolicy
+    ? `NOT EXISTS (
+            SELECT 1
+            FROM ${schema}.${table} singleton_probe
+            WHERE singleton_probe.name = ${a}.name
+              AND singleton_probe.state = '${JOB_STATES.active}'
+              AND singleton_probe.policy = '${policy}'
+              AND COALESCE(singleton_probe.singleton_key, '') = COALESCE(${a}.singleton_key, '')
+          )`
+    : ''
+  const singletonProbe = singletonProbeFor('j')
+
+  let localGroupCapacity: FetchParts['localGroupCapacity']
+
+  if (localGroupTiers) {
+    const tiers = addParam(params.values, JSON.stringify(localGroupTiers.tiers), 'text::jsonb')
+    const defaultLimit = addParam(params.values, localGroupTiers.default, 'int')
+    const active = addParam(params.values, JSON.stringify(localGroupTiers.active), 'text::jsonb')
+
+    localGroupCapacity = (job, group) =>
+      `COALESCE((${tiers} ->> ${job}.group_tier)::int, ${defaultLimit}) - COALESCE((${active} ->> ${group}.group_id)::int, 0)`
+  }
+
+  const localTierFilter = localGroupCapacity ? `(j.group_id IS NULL OR ${localGroupCapacity('j', 'j')} > 0)` : ''
+
+  const groupFilters = [ignoreGroupsFilter, groupConcurrencyFilter, localTierFilter].filter(Boolean).join('\n          AND ')
+
   const whereConditions = [
     `j.name = '${name}'`,
     `j.state < '${JOB_STATES.active}'`,
     'NOT j.blocked',
-    `NOT EXISTS (SELECT 1 FROM ${schema}.queue pq WHERE pq.name = '${name}' AND pq.paused_on IS NOT NULL)`,
-    // `<=` (not `<`) so a job inserted with start_after = ${schema}.job_now() is immediately
-    // fetchable in the next statement. `${schema}.job_now()` is transaction-scoped; on backends with coarse
-    // clock resolution (notably PGlite) consecutive autocommit statements often share the same
-    // timestamp, so `<` would leave freshly-inserted jobs invisible until the clock ticks.
-    // NOTIFY gating already uses `start_after <= ${schema}.job_now()` for the same reason.
-    !ignoreStartAfter ? `j.start_after <= ${schema}.job_now()` : '',
+    pauseGate,
+    startAfterCondition,
     keyStrictFifo ? 'j.id IN (SELECT id FROM strict_fifo_heads)' : '',
     keyStrictFifo
       ? `NOT EXISTS (
@@ -2812,49 +3254,13 @@ export function fetchNextJob (options: FetchJobOptions, noSkipLocked = false): S
               AND b.id <> j.id
           )`
       : '',
-    // Skips a key whose active slot is taken, so its pending job does not lose the fetch to a
-    // job_i2/job_i3 conflict and block the keys behind it. Read live: queue stats can be one
-    // monitor interval old or more, and a stale active key would block the key with nothing active.
-    singletonPolicy
-      ? `NOT EXISTS (
-            SELECT 1
-            FROM ${schema}.${table} singleton_probe
-            WHERE singleton_probe.name = j.name
-              AND singleton_probe.state = '${JOB_STATES.active}'
-              AND singleton_probe.policy = '${policy}'
-              AND COALESCE(singleton_probe.singleton_key, '') = COALESCE(j.singleton_key, '')
-          )`
-      : '',
-    hasIgnoreGroups ? `(j.group_id IS NULL OR j.group_id <> ALL(${params.ignoreGroupsParam}))` : '',
-    hasMinPriority ? `j.priority >= ${params.minPriorityParam}` : '',
-    hasMaxPriority ? `j.priority <= ${params.maxPriorityParam}` : '',
-    groupConcurrencyFilter
+    singletonProbe,
+    ignoreGroupsFilter,
+    minPriorityCondition,
+    maxPriorityCondition,
+    groupConcurrencyFilter,
+    localTierFilter
   ].filter(Boolean).join('\n          AND ')
-
-  // Unconditional, and with no `id` tiebreak.
-  //
-  // The two conditionals this replaces existed only to serve the `priority` and `orderByCreatedOn`
-  // fetch options, which were requested as performance escapes from this sort. job_i11 now satisfies
-  // the ordering directly, so the escapes have nothing to escape. See the deprecation in
-  // manager.fetch(). Dropping them also deletes two branches from the hottest SQL builder here.
-  //
-  // `id` goes too. It is a random uuid, so it never provided creation order: a batch insert shares
-  // one ${schema}.job_now() and therefore ties on created_on, and those ties resolve today in random uuid order,
-  // not insertion order. Without it the index satisfies the ordering outright rather than through
-  // an Incremental Sort (0.097 -> 0.031 ms and 50 -> 5 buffers at limit=1) and ties fall back to
-  // index order, which tracks insertion order better than a uuid does.
-  //
-  // key_strict_fifo keeps its own id tiebreak in strict_fifo_heads, where DISTINCT ON does need a
-  // total order to pick a deterministic head per key.
-  const nextCte = `
-      next AS (
-        SELECT ${selectCols}
-        FROM ${schema}.${table} j
-        WHERE ${whereConditions}
-        ORDER BY j.priority desc, j.created_on
-        LIMIT ${limit}
-        ${lockClause}
-      )`
 
   const singletonCte = singletonFetch
     ? `, singleton_ranking AS (
@@ -2901,15 +3307,7 @@ export function fetchNextJob (options: FetchJobOptions, noSkipLocked = false): S
   // when multiple workers try to claim the same jobs concurrently
   const distributedStateCheck = noSkipLocked ? `AND j.state < '${JOB_STATES.active}'` : ''
 
-  return {
-    text: `
-      WITH
-      ${strictFifoHeadsCte}
-      ${activeGroupCountMapCte}
-      ${nextCte}
-      ${singletonCte}
-      ${groupConcurrencyCtes}
-      UPDATE ${schema}.${table} j SET
+  const claimUpdate = `UPDATE ${schema}.${table} j SET
         state = '${JOB_STATES.active}',
         started_on = ${schema}.job_now(),
         heartbeat_on = ${schema}.job_now(),
@@ -2918,20 +3316,46 @@ export function fetchNextJob (options: FetchJobOptions, noSkipLocked = false): S
       WHERE name = '${name}' AND ${updateMatch}
       ${singletonFetch && !hasGroupConcurrency ? 'AND singleton_rn = 1' : ''}
       ${distributedStateCheck}
-      RETURNING j.${includeMetadata ? JOB_COLUMNS_ALL : JOB_COLUMNS_MIN}${includeTraceContext ? ', j.trace_context as "__traceContext"' : ''}
-    `,
-    values: params.values
+      RETURNING j.${includeMetadata ? JOB_COLUMNS_ALL : JOB_COLUMNS_MIN}${includeTraceContext ? ', j.trace_context as "__traceContext"' : ''}`
+
+  return {
+    values: params.values,
+    params,
+    hasSingleGroupConcurrency,
+    hasActiveGroupCounts,
+    maxGroupLimit: groupConcurrencyConfig ? Math.max(groupConcurrencyConfig.default, ...Object.values(groupConcurrencyConfig.tiers ?? {})) : 0,
+    selectCols,
+    activeGroupCountMapCte,
+    strictFifoHeadsCte,
+    baseConditions,
+    baseConditionsFor,
+    singletonProbe,
+    singletonProbeFor,
+    groupFilters,
+    localGroupCapacity,
+    whereConditions,
+    lockClause,
+    claimCtes: `${singletonCte}
+      ${groupConcurrencyCtes}`,
+    claimUpdate
   }
 }
+
+export type Attempts = (number | undefined)[]
 
 // The attempt fence (#925). A worker whose claim lapsed (a heartbeat the database stopped seeing, an
 // expiry) keeps running its handler, and by the time it settles, the job can be `active` again under
 // another worker's claim. Matching on id and state alone lets the stale settle land on that newer
 // attempt: its complete() overwrites the newer attempt's outcome, and its fail() deletes the live
-// attempt and re-queues it. Every claim increments retry_count (fetchNextJob), so the value a worker
-// fetched names its attempt. `param` is a text[] of 'id:retry_count' pairs (attemptPairs), and a
-// job whose retry_count has moved on is left alone. Always paired with state = 'active': a job failed
-// back to `retry` still carries the stale attempt's retry_count until it is claimed again.
+// attempt and re-queues it. fetchNextJob increments retry_count on each retry claim. The value a
+// worker fetched names its attempt. `param` is a text[] of 'id:retry_count' pairs (attemptPairs),
+// and a job whose retry_count has moved on is left alone. Always paired with state = 'active': a
+// job failed back to `retry` still carries the stale attempt's retry_count until it is claimed
+// again.
+//
+// A handler can settle its own jobs and others in the same call. When `attempts` has undefined
+// entries, attemptPairs puts bare ids alongside 'id:retry_count' pairs in the same text[]
+// parameter. Only a bare id can match without the attempt check.
 //
 // The pair is matched with = ANY because Postgres hashes that lookup against a parameter array, so a
 // settle costs the same fenced as unfenced. Measured at 5000 jobs: 58ms against 54ms unfenced. Looking
@@ -2942,14 +3366,22 @@ export function fetchNextJob (options: FetchJobOptions, noSkipLocked = false): S
 // restored job's next claim from the one before it. pg-boss itself never restores a job whose handler
 // is still running (the localGroupConcurrency excess is restored before its handler starts), but a
 // caller of the public restore() can.
-function attemptFence (param: number): string {
-  return `AND state = '${JOB_STATES.active}'
+function attemptFence (param: number, attempts: Attempts): string {
+  const claimed = `state = '${JOB_STATES.active}'
         AND (id::text || ':' || retry_count::text) = ANY($${param}::text[])`
+
+  return attempts.includes(undefined)
+    ? `AND (id::text = ANY($${param}::text[]) OR (${claimed}))`
+    : `AND ${claimed}`
 }
 
 // The attemptFence parameter for jobs `ids` fetched at `attempts` (parallel arrays).
-export function attemptPairs (ids: string[], attempts: number[]): string[] {
-  return ids.map((id, i) => `${canonicalUuid(id)}:${attempts[i]}`)
+// An undefined attempt leaves the command's usual state rules in place for that id.
+export function attemptPairs (ids: string[], attempts: Attempts): string[] {
+  return ids.map((id, i) => {
+    const uuid = canonicalUuid(id)
+    return attempts[i] === undefined ? uuid : `${uuid}:${attempts[i]}`
+  })
 }
 
 const CANONICAL_UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
@@ -2959,12 +3391,13 @@ const CANONICAL_UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f
 // (upper case, braces, missing hyphens). A caller building { id, retryCount } from an id stored in
 // another spelling would pass the lookup and silently miss the fence, so the pair is built from the
 // canonical form. Done here rather than in SQL, so the fence stays a hashed = ANY over a parameter.
-// Ids from fetch() and work() are already canonical and take the regex test alone. Anything that is
-// not 32 hex digits is left as it is: it is not a uuid, and the lookup rejects it.
-function canonicalUuid (id: string): string {
+// Ids from fetch() and work() are already canonical and take the regex test alone. CockroachDB also
+// accepts a urn:uuid: prefix. Anything that is not 32 hex digits after stripping is left as it is: it
+// is not a uuid, and the lookup rejects it.
+export function canonicalUuid (id: string): string {
   if (CANONICAL_UUID.test(id)) return id
 
-  const hex = id.replace(/[{}-]/g, '').toLowerCase()
+  const hex = id.replace(/^urn:uuid:/i, '').replace(/[{}-]/g, '').toLowerCase()
 
   if (!/^[0-9a-f]{32}$/.test(hex)) return id
 
@@ -2979,7 +3412,7 @@ function recordsetAttemptFence (alias: string, input: string): string {
 
 // Shared SET/WHERE body for marking jobs completed (no RETURNING). Used by the
 // single-statement completeJobs() and the distributed completeJobsDistributed().
-function completeJobsUpdate (schema: string, table: string, includeQueued?: boolean, fenced?: boolean): string {
+function completeJobsUpdate (schema: string, table: string, includeQueued?: boolean, attempts?: Attempts): string {
   return `UPDATE ${schema}.${table}
       SET completed_on = ${schema}.job_now(),
         state = '${JOB_STATES.completed}',
@@ -2992,47 +3425,69 @@ function completeJobsUpdate (schema: string, table: string, includeQueued?: bool
           ? `state < '${JOB_STATES.completed}'`
           : `state = '${JOB_STATES.active}'`
         }
-        ${fenced ? attemptFence(4) : ''}`
+        ${attempts ? attemptFence(4, attempts) : ''}`
 }
 
 // Shared dependency-unblocking fragments. Both consume a `decremented` CTE
 // (child_name, child_id, n) that the caller defines, and are reused by the standard
-// completeJobs() and the distributed decrementDependents().
-function lockedChildrenCte (schema: string): string {
+// resolveFlowJobs() and the distributed decrementDependents(). `childNames` is the parameter
+// holding the child queue names: a child can be in any queue, and without the names the
+// references to job are planned across every partition.
+function lockedChildrenCte (schema: string, childNames: string): string {
   return `locked_children AS (
       SELECT j.name, j.id, d.n
       FROM ${schema}.job j
       JOIN decremented d ON d.child_name = j.name
         AND d.child_id = j.id
       WHERE j.blocked
+        AND j.name = ANY(${childNames}::text[])
       ORDER BY j.name, j.id
       FOR UPDATE OF j
     )`
 }
 
+// Keeps a parent out of the batch when it has a child outside the given child queue names. A parent
+// that completed after the names were read waits for the next pass, rather than being cleared
+// while its child in an unlisted queue stays blocked. A flow's dependency rows are inserted with
+// its jobs, and a parent's children can't change once the names are read.
+function childrenListed (schema: string, parent: string, childNames: string): string {
+  return `NOT EXISTS (
+        SELECT 1 FROM ${schema}.job_dependency d
+        WHERE d.parent_name = ${parent}.name
+          AND d.parent_id = ${parent}.id
+          AND d.child_name <> ALL(${childNames}::text[])
+      )`
+}
+
 // A child released by its last parent has its start_after moved up to the release, so its wait (in
 // the monitor's histograms and ready_oldest_seconds) counts from when it could first run rather than
-// from when the flow was sent. A start_after still in the future is kept.
-function unblockChildrenUpdate (schema: string): string {
+// from when the flow was sent. A start_after still in the future is kept. keep_until moves by the same
+// amount, as in failJobsBody. The deletion sweep would otherwise remove a released child whose
+// retention window ran down while its parents ran.
+function unblockChildrenUpdate (schema: string, childNames: string): string {
   return `UPDATE ${schema}.job j
       SET pending_dependencies = GREATEST(j.pending_dependencies - lc.n, 0),
           blocked = GREATEST(j.pending_dependencies - lc.n, 0) > 0,
           start_after = CASE WHEN GREATEST(j.pending_dependencies - lc.n, 0) = 0
             THEN GREATEST(j.start_after, ${schema}.job_now())
-            ELSE j.start_after END
+            ELSE j.start_after END,
+          keep_until = CASE WHEN GREATEST(j.pending_dependencies - lc.n, 0) = 0
+            THEN GREATEST(j.start_after, ${schema}.job_now()) + ${retentionWindow('j.keep_until', 'j.start_after')}
+            ELSE j.keep_until END
       FROM locked_children lc
       WHERE j.name = lc.name
-        AND j.id = lc.id`
+        AND j.id = lc.id
+        AND j.name = ANY(${childNames}::text[])`
 }
 
 // Dependency unblocking is intentionally NOT done here. Completion is the hot path; chasing
 // dependents inline (joining job_dependency and the partitioned job table) made completion
 // scale with partition count (see issue #824). The background resolver (Navigator) handles
 // unblocking out of band, driven by the job_i9 partial index.
-export function completeJobs (schema: string, table: string, includeQueued?: boolean, fenced?: boolean) {
+export function completeJobs (schema: string, table: string, includeQueued?: boolean, attempts?: Attempts) {
   return `
     WITH results AS (
-      ${completeJobsUpdate(schema, table, includeQueued, fenced)}
+      ${completeJobsUpdate(schema, table, includeQueued, attempts)}
       RETURNING id
     )
     ${settledCountAndIds()}
@@ -3082,7 +3537,7 @@ export function completeJobsWithOutputsDistributed (schema: string, table: strin
   `
 }
 
-export function cancelJobs (schema: string, table: string, fenced?: boolean) {
+export function cancelJobs (schema: string, table: string, attempts?: Attempts) {
   return `
     WITH results as (
       UPDATE ${schema}.${table}
@@ -3091,7 +3546,7 @@ export function cancelJobs (schema: string, table: string, fenced?: boolean) {
       WHERE name = $1
         AND id = ANY($2::uuid[])
         AND state < '${JOB_STATES.completed}'
-        ${fenced ? attemptFence(3) : ''}
+        ${attempts ? attemptFence(3, attempts) : ''}
       RETURNING id
     )
     ${settledCountAndIds()}
@@ -3209,13 +3664,26 @@ const JOB_INSERT_COLUMNS = `
       pending_dependencies,
       trace_context`
 
+// job_now() is the transaction start, and every job one transaction inserts shares it. A
+// key_strict_fifo queue orders a key by created_on, which has to follow the inserts. Its jobs add
+// the time from the start of the transaction to the start of the statement, then a microsecond per
+// position in the statement (jobPosition). Adding them to job_now() keeps a test clock in effect.
+/* eslint-disable no-restricted-syntax -- statement_timestamp() only measures the offset from the transaction start; the time itself comes from job_now() */
+function jobCreatedOn (schema: string) {
+  return `CASE
+        WHEN q.policy = '${QUEUE_POLICIES.key_strict_fifo}' THEN ${schema}.job_now() + (statement_timestamp() - pg_catalog.now()) + j.position * interval '1 microsecond'
+        ELSE ${schema}.job_now()
+        END`
+}
+/* eslint-enable no-restricted-syntax */
+
 function jobInsertValues (schema: string, name: string, slotClause = '') {
   return `COALESCE(id, gen_random_uuid()) as id,
       ${name} as name,
       data,
       COALESCE(priority, 0) as priority,
       j.start_after,
-      ${schema}.job_now() as created_on,
+      ${jobCreatedOn(schema)} as created_on,
       "singletonKey",
       CASE
         ${slotClause}
@@ -3238,6 +3706,12 @@ function jobInsertValues (schema: string, name: string, slotClause = '') {
       COALESCE(blocking, false) as blocking,
       COALESCE("pendingDependencies", 0) as pending_dependencies,
       "__traceContext" as trace_context`
+}
+
+// The order of a statement's jobs, for jobCreatedOn(). It has to be read from the recordset, before
+// a join or a sort can move the rows.
+function jobPosition (orderBy = '') {
+  return `row_number() OVER (${orderBy}) as position`
 }
 
 function jobStartAfter (schema: string) {
@@ -3295,6 +3769,27 @@ interface InsertJobsOptions {
 // a job for a queue deleted after the caller cached it still reaches q_fkey and fails there (23503),
 // rather than producing no row, which would read the same as a singleton or throttle refusal. The
 // fallbacks never apply to a queue that exists, since its own columns are NOT NULL.
+
+// A job wakes workers through NOTIFY when it can run now or is due within this cutoff. A worker drops
+// a hint past its backstop poll, which is 30 seconds by default, and finds a later job through its
+// lookup before it sleeps. Postgres commits a transaction that sent a NOTIFY on its own, without
+// group commit, which makes a NOTIFY for a job no worker acts on pure cost.
+const NOTIFY_DEFERRED_CUTOFF = "interval '30 seconds'"
+
+// The NOTIFY payload for a set of rows: the bare queue name when one can run now, or
+// `name|<delayMs>` for the earliest start_after.
+function notifyPayload (schema: string, name: string, startAfter: string): string {
+  return `CASE
+          WHEN bool_or(${startAfter} <= ${schema}.job_now()) THEN ${name}
+          ELSE ${name} || '|' || CAST(CEIL(EXTRACT(EPOCH FROM (MIN(${startAfter}) - ${schema}.job_now())) * 1000) AS bigint)
+        END`
+}
+
+// True for a set of rows when one of them can run now or is due within the cutoff. Over no rows
+// bool_or() is null, which sends nothing.
+function notifyDue (schema: string, startAfter: string): string {
+  return `bool_or(${startAfter} <= ${schema}.job_now() + ${NOTIFY_DEFERRED_CUTOFF})`
+}
 export function insertJobs (schema: string, { table, name, returnId = true, notify = false, slots = false, upsertByKey = false }: InsertJobsOptions) {
   // When notify is enabled we always RETURN start_after so the wrapper below can gate
   // the NOTIFY on immediate availability, regardless of whether the caller wants ids.
@@ -3316,7 +3811,7 @@ export function insertJobs (schema: string, { table, name, returnId = true, noti
     SELECT
       ${jobInsertValues(schema, `'${name}'`, slotClause)}${upsertByKey ? ', true as upsert_by_key' : ''}
     FROM (
-      SELECT *, ${jobStartAfter(schema)}
+      SELECT *, ${jobPosition()}, ${jobStartAfter(schema)}
       FROM json_to_recordset($1::text::json) as x (
         ${jobRecordsetColumns(slots ? '"__singletonSlot" text,' : '')}
       )
@@ -3331,11 +3826,10 @@ export function insertJobs (schema: string, { table, name, returnId = true, noti
     return insert
   }
 
-  // Fire a single transactional NOTIFY (committed atomically with the insert) only when
-  // at least one inserted row is immediately runnable. Future-dated/throttled jobs are
-  // left to the polling floor. The `notified` CTE is referenced from the final WHERE so
-  // Postgres actually evaluates it; pg_notify runs at most once thanks to LIMIT 1. The
-  // comparator shapes the output rows to honor returnId without changing notify behavior.
+  // Sends one NOTIFY, committed with the insert, when an inserted row can run now or is due within
+  // NOTIFY_DEFERRED_CUTOFF. Nothing is sent when ON CONFLICT skipped every row. The final WHERE
+  // references the `notified` CTE, which makes Postgres evaluate it. The aggregate emits at most one
+  // row. The comparator shapes the output rows to honor returnId without changing the NOTIFY.
   const comparator = returnId ? '>= 0' : '< 0'
 
   return `
@@ -3343,8 +3837,9 @@ export function insertJobs (schema: string, { table, name, returnId = true, noti
       ${insert}
     ),
     notified AS (
-      SELECT pg_notify(${notifyChannelSql(schema)}, '${name}')
-      FROM ins WHERE start_after <= ${schema}.job_now() LIMIT 1
+      SELECT pg_notify(${notifyChannelSql(schema)}, ${notifyPayload(schema, `'${name}'`, 'start_after')})
+      FROM ins
+      HAVING ${notifyDue(schema, 'start_after')}
     )
     SELECT id FROM ins WHERE (SELECT count(*) FROM notified) ${comparator}
   `
@@ -3382,7 +3877,7 @@ export function sendScheduledJobs (schema: string, notify: string[] = [], { next
   const sendIt = '__pgboss__send-it'
 
   const eligible = `
-      SELECT x.*, ${jobStartAfter(schema)}
+      SELECT x.*, ${jobPosition('ORDER BY x.occurrence')}, ${jobStartAfter(schema)}
       FROM json_to_recordset($2::text::json) as x (
         ${jobRecordsetColumns('name text, "scheduleName" text, "scheduleKey" text, occurrence timestamptz, slot text, "bridgeKey" text, "bridgeSlot" text, state text, "nextSlot" boolean,')}
       )
@@ -3416,8 +3911,11 @@ export function sendScheduledJobs (schema: string, notify: string[] = [], { next
 
   const notified = notify.length > 0
     ? `, notified AS (
-      SELECT pg_notify(${notifyChannelSql(schema)}, n.name)
-      FROM (SELECT DISTINCT name FROM ins WHERE start_after <= ${schema}.job_now() AND name = ANY(${serializeArrayParam(notify)})) n
+      SELECT pg_notify(${notifyChannelSql(schema)}, ${notifyPayload(schema, 'name', 'start_after')})
+      FROM ins
+      WHERE name = ANY(${serializeArrayParam(notify)})
+      GROUP BY name
+      HAVING ${notifyDue(schema, 'start_after')}
     )`
     : ''
 
@@ -3476,8 +3974,24 @@ export function insertFlowJobs (schema: string, { table, name }: { table: string
   `
 }
 
-export function failJobsById (schema: string, table: string, fenced?: boolean) {
-  const where = `name = $1 AND id = ANY($2::uuid[]) AND state < '${JOB_STATES.completed}' ${fenced ? attemptFence(4) : ''}`
+// A queued key_strict_fifo job whose key another job holds stays queued behind it, as redriveWhere
+// leaves it. job_i8 allows one active, retry or failed job per key, and its re-insert as retry or
+// failed would collide. Of the created jobs in $2 that share a key, only the oldest is failed. It
+// then holds the key and the rest wait behind it. A retry job holds its own key and is always failed.
+function keyStrictFifoFailable (schema: string, table: string): string {
+  return `NOT (${table}.state = '${JOB_STATES.created}' AND ${table}.policy = '${QUEUE_POLICIES.key_strict_fifo}' AND EXISTS (
+          SELECT 1 FROM ${schema}.${table} k
+          WHERE k.name = ${table}.name
+            AND k.singleton_key = ${table}.singleton_key
+            AND k.id <> ${table}.id
+            AND k.policy = '${QUEUE_POLICIES.key_strict_fifo}'
+            AND (k.state IN ('${JOB_STATES.active}', '${JOB_STATES.retry}', '${JOB_STATES.failed}')
+              OR (k.state = '${JOB_STATES.created}' AND k.id = ANY($2::uuid[]) AND (k.created_on, k.id) < (${table}.created_on, ${table}.id)))
+        ))`
+}
+
+export function failJobsById (schema: string, table: string, attempts?: Attempts) {
+  const where = `name = $1 AND id = ANY($2::uuid[]) AND state < '${JOB_STATES.completed}' AND ${keyStrictFifoFailable(schema, table)} ${attempts ? attemptFence(4, attempts) : ''}`
   const output = '$3::jsonb'
 
   return failJobs(schema, table, where, output)
@@ -3528,7 +4042,7 @@ function expireJobs (schema: string, table: string, predicate: string, output: s
   `
 }
 
-export function touchJobs (schema: string, table: string, fenced?: boolean) {
+export function touchJobs (schema: string, table: string, attempts?: Attempts) {
   return `
     WITH results AS (
       UPDATE ${schema}.${table}
@@ -3536,7 +4050,7 @@ export function touchJobs (schema: string, table: string, fenced?: boolean) {
       WHERE name = $1
         AND id = ANY($2::uuid[])
         AND state = '${JOB_STATES.active}'
-        ${fenced ? attemptFence(3) : ''}
+        ${attempts ? attemptFence(3, attempts) : ''}
       RETURNING id
     )
     ${settledCountAndIds()}
@@ -3583,6 +4097,10 @@ function retentionWindow (keepUntil: string, startAfter: string): string {
 // A retry moves keep_until by the same amount as start_after, as updateJob does, so the deletion
 // sweep never removes a job that is waiting for its retry. The new start_after is computed once in
 // the lateral join because the backoff calls random().
+//
+// The dead letter copy takes the dead letter queue's policy (see deadLetterPolicy). Under a policy
+// that limits queued jobs, a copy that collides with one already there is not inserted, as send()
+// into that queue would not insert it.
 function failJobsBody (schema: string, table: string, where: string, output: string, forceTerminal = false) {
   const state = forceTerminal
     ? `'${JOB_STATES.failed}'::${schema}.job_state`
@@ -3676,7 +4194,7 @@ function failJobsBody (schema: string, table: string, where: string, output: str
         source_root_id,
         trace_context
       FROM deleted_jobs, LATERAL (
-        SELECT CASE WHEN retry_count = retry_limit THEN start_after
+        SELECT CASE WHEN ${forceTerminal ? 'true' : 'retry_count >= retry_limit'} THEN start_after
              WHEN NOT retry_backoff THEN ${schema}.job_now() + retry_delay * interval '1'
              ELSE ${schema}.job_now() + LEAST(
                retry_delay_max,
@@ -3777,7 +4295,7 @@ function failJobsBody (schema: string, table: string, where: string, output: str
     ),
     dlq_jobs as (
       INSERT INTO ${schema}.job (name, priority, data, retry_limit, retry_backoff, retry_delay, start_after, created_on, keep_until, deletion_seconds,
-        expire_seconds, singleton_key, group_id, group_tier, heartbeat_seconds,
+        expire_seconds, singleton_key, group_id, group_tier, heartbeat_seconds, policy, dead_letter, retry_delay_max,
         source_name, source_id, source_created_on, source_retry_count, source_output, source_root_id, trace_context)
       SELECT
         r.dead_letter,
@@ -3795,6 +4313,9 @@ function failJobsBody (schema: string, table: string, where: string, output: str
         r.group_id,
         r.group_tier,
         q.heartbeat_seconds,
+        ${deadLetterPolicy('r.singleton_key')},
+        q.dead_letter,
+        q.retry_delay_max,
         r.name,
         r.id,
         r.created_on,
@@ -3805,6 +4326,7 @@ function failJobsBody (schema: string, table: string, where: string, output: str
       FROM results r
         JOIN ${schema}.queue q ON q.name = r.dead_letter
       WHERE state = '${JOB_STATES.failed}'
+      ON CONFLICT DO NOTHING
     )`
 }
 
@@ -3854,10 +4376,10 @@ const REBOUND_TIMESTAMPS_AS_TEXT = `started_on::text as started_on_text,
       start_after::text as start_after_text,
       source_created_on::text as source_created_on_text`
 
-export function selectJobsToFailById (schema: string, table: string, fenced?: boolean): SqlQuery {
+export function selectJobsToFailById (schema: string, table: string, attempts?: Attempts): SqlQuery {
   return {
     text: `SELECT *, ${REBOUND_TIMESTAMPS_AS_TEXT}
-      FROM ${schema}.${table} WHERE name = $1 AND id = ANY($2::uuid[]) AND state < '${JOB_STATES.completed}' ${fenced ? attemptFence(3) : ''}`,
+      FROM ${schema}.${table} WHERE name = $1 AND id = ANY($2::uuid[]) AND state < '${JOB_STATES.completed}' AND ${keyStrictFifoFailable(schema, table)} ${attempts ? attemptFence(3, attempts) : ''}`,
     values: []
   }
 }
@@ -3906,9 +4428,9 @@ export function deleteJobsByIds (schema: string, table: string): SqlQuery {
 
 // Distributed mode: complete jobs as a single-table mutation. Dependency unblocking is handled
 // out of band by the background resolver (Navigator), so completion does no dependency work.
-export function completeJobsDistributed (schema: string, table: string, includeQueued?: boolean, fenced?: boolean): string {
+export function completeJobsDistributed (schema: string, table: string, includeQueued?: boolean, attempts?: Attempts): string {
   return `
-    ${completeJobsUpdate(schema, table, includeQueued, fenced)}
+    ${completeJobsUpdate(schema, table, includeQueued, attempts)}
     RETURNING id
   `
 }
@@ -3916,7 +4438,7 @@ export function completeJobsDistributed (schema: string, table: string, includeQ
 // Decrement pending_dependencies for children of the given completed parent jobs, unblocking
 // any that reach zero. Only the final UPDATE mutates job, so this is a single mutation acceptable
 // to CockroachDB. Used by the distributed flow resolver path. $1 is the parent queue name, $2 the
-// list of resolved parent ids for that queue.
+// list of resolved parent ids for that queue, $3 the child queue names (see lockedChildrenCte).
 export function decrementDependents (schema: string): string {
   return `
     WITH decremented AS (
@@ -3926,8 +4448,8 @@ export function decrementDependents (schema: string): string {
         AND d.parent_id = ANY($2::uuid[])
       GROUP BY d.child_name, d.child_id
     ),
-    ${lockedChildrenCte(schema)}
-    ${unblockChildrenUpdate(schema)}
+    ${lockedChildrenCte(schema, '$3')}
+    ${unblockChildrenUpdate(schema, '$3')}
   `
 }
 
@@ -3936,13 +4458,78 @@ export function decrementDependents (schema: string): string {
 // lock footprint and per-statement cost.
 export const FLOW_BATCH_SIZE = 1000
 
+// The queues with jobs that are flow parents. It reads queue and job_dependency and no job table. A
+// pass with no flows opens no partition. A dependency row stays until retention deletes a job on
+// either side, and a queue stays on this list after its parents are resolved.
+export function getFlowParentQueues (schema: string): string {
+  return `
+    SELECT q.name
+    FROM ${schema}.queue q
+    WHERE EXISTS (SELECT 1 FROM ${schema}.job_dependency d WHERE d.parent_name = q.name)
+  `
+}
+
+// Which of the given queues have a completed parent the flow resolver still has to release, with
+// the queues of that parent's children. Each branch reads one table's job_i9 partial index and the
+// parents' dependency rows. The statement opens only the tables it names and never every partition
+// through job. $n holds the queue names in the nth table. A parent with no dependency rows left is
+// released by maintenance (clearEdgelessBlocking).
+export function getQueuesToResolve (schema: string, groups: Array<{ table: string, names: string[] }>): SqlQuery {
+  return {
+    text: groups.map((group, i) => `(
+      SELECT DISTINCT p.name, d.child_name AS "childName"
+      FROM ${schema}.${group.table} p
+      JOIN ${schema}.job_dependency d ON d.parent_name = p.name
+        AND d.parent_id = p.id
+      WHERE p.blocking
+        AND p.state = '${JOB_STATES.completed}'
+        AND p.name = ANY($${i + 1}::text[])
+    )`).join(' UNION ALL '),
+    values: groups.map(group => group.names)
+  }
+}
+
+export const CLEAR_EDGELESS_BATCH_SIZE = 1000
+
+// A completed parent still marked blocking after the dependency cleanup deleted its rows, because
+// every child was deleted. The resolver reads only queues with dependency rows, and retention keeps
+// a blocking parent. Maintenance clears the flag here. A flow inserts its dependency rows with its
+// jobs, and a blocking parent with none has lost them. One batch; returns how many it cleared.
+export function clearEdgelessBlocking (schema: string, table: string): string {
+  return `
+    WITH cleared AS (
+      UPDATE ${schema}.${table} j
+      SET blocking = false
+      WHERE j.name = $1
+        AND j.id IN (
+          SELECT p.id
+          FROM ${schema}.${table} p
+          WHERE p.name = $1
+            AND p.blocking
+            AND p.state = '${JOB_STATES.completed}'
+            AND NOT EXISTS (
+              SELECT 1 FROM ${schema}.job_dependency d
+              WHERE d.parent_name = p.name
+                AND d.parent_id = p.id
+            )
+          LIMIT ${CLEAR_EDGELESS_BATCH_SIZE}
+        )
+        AND j.blocking
+        AND j.state = '${JOB_STATES.completed}'
+      RETURNING 1
+    )
+    SELECT COUNT(*)::int AS cleared FROM cleared
+  `
+}
+
 // Standard (multi-mutation CTE) flow audit. Locks a batch of completed blocking parents in the
 // given partition table, decrements their children's pending_dependencies (reusing the shared
 // unblock fragments, which reach across partitions via the parent job table), unblocks children
 // that reach zero, and clears `blocking` on the resolved parents so they leave the job_i9 index
-// and are never reprocessed. $1 is the chunk of queue names (for partition pruning). Returns the
-// number of parents resolved so the caller can loop until a batch drains.
-export function resolveFlowJobs (schema: string, table: string, names: string[]): SqlQuery {
+// and are never reprocessed. $1 is the chunk of queue names (for partition pruning), $2 the queue
+// names of their children (see lockedChildrenCte and childrenListed). Returns the number of parents
+// resolved so the caller can loop until a batch drains.
+export function resolveFlowJobs (schema: string, table: string, names: string[], childNames: string[]): SqlQuery {
   return {
     text: `
     WITH locked_parents AS (
@@ -3951,6 +4538,7 @@ export function resolveFlowJobs (schema: string, table: string, names: string[])
       WHERE j.blocking
         AND j.state = '${JOB_STATES.completed}'
         AND j.name = ANY($1::text[])
+        AND ${childrenListed(schema, 'j', '$2')}
       ORDER BY j.name, j.id
       FOR UPDATE OF j SKIP LOCKED
       LIMIT ${FLOW_BATCH_SIZE}
@@ -3962,9 +4550,9 @@ export function resolveFlowJobs (schema: string, table: string, names: string[])
         AND d.parent_id = p.id
       GROUP BY d.child_name, d.child_id
     ),
-    ${lockedChildrenCte(schema)},
+    ${lockedChildrenCte(schema, '$2')},
     unblocked AS (
-      ${unblockChildrenUpdate(schema)}
+      ${unblockChildrenUpdate(schema, '$2')}
       RETURNING 1
     ),
     cleared AS (
@@ -3977,27 +4565,28 @@ export function resolveFlowJobs (schema: string, table: string, names: string[])
     )
     SELECT COUNT(*)::int AS resolved FROM cleared
   `,
-    values: [names]
+    values: [names, childNames]
   }
 }
 
 // Distributed flow audit (CockroachDB / noMultiMutationCte). Locks a batch of completed blocking
 // parents without mutating, so the caller can run the single-mutation decrementDependents() and
-// clearBlocking() separately within one transaction. $1 is the chunk of queue names; SKIP LOCKED
-// is omitted under noSkipLocked.
-export function selectBlockingParents (schema: string, table: string, names: string[], noSkipLocked?: boolean): SqlQuery {
+// clearBlocking() separately within one transaction. $1 is the chunk of queue names, $2 the queue
+// names of their children (see childrenListed); SKIP LOCKED is omitted under noSkipLocked.
+export function selectBlockingParents (schema: string, table: string, names: string[], childNames: string[], noSkipLocked?: boolean): SqlQuery {
   return {
     text: `
-      SELECT name, id
-      FROM ${schema}.${table}
-      WHERE blocking
-        AND state = '${JOB_STATES.completed}'
-        AND name = ANY($1::text[])
-      ORDER BY name, id
+      SELECT j.name, j.id
+      FROM ${schema}.${table} j
+      WHERE j.blocking
+        AND j.state = '${JOB_STATES.completed}'
+        AND j.name = ANY($1::text[])
+        AND ${childrenListed(schema, 'j', '$2')}
+      ORDER BY j.name, j.id
       FOR UPDATE${noSkipLocked ? '' : ' SKIP LOCKED'}
       LIMIT ${FLOW_BATCH_SIZE}
     `,
-    values: [names]
+    values: [names, childNames]
   }
 }
 
@@ -4032,15 +4621,31 @@ export function insertRetryJob (schema: string, table: string): string {
   `
 }
 
+// The policy a dead letter copy takes. A copy is never refused. It takes the dead letter queue's
+// policy when that policy limits only fetching (singleton, key_strict_fifo). short, stately and
+// exclusive limit inserts, and their unique indexes would drop a copy that collides with another
+// job of the same key, from any source queue. Their copies keep a null policy and run as standard
+// jobs. A key_strict_fifo job needs a singleton key (job_key_strict_fifo_singleton_key_check), and a
+// job sent to another policy often has none. A keyless copy keeps a null policy too, which a
+// key_strict_fifo fetch doesn't return. `singletonKey` is the copy's singleton key expression.
+function deadLetterPolicy (singletonKey: string): string {
+  return `CASE
+        WHEN q.policy IN ('${QUEUE_POLICIES.short}', '${QUEUE_POLICIES.stately}', '${QUEUE_POLICIES.exclusive}') THEN NULL
+        WHEN q.policy = '${QUEUE_POLICIES.key_strict_fifo}' AND ${singletonKey} IS NULL THEN NULL
+        ELSE q.policy
+      END`
+}
+
 export function insertDeadLetterJob (schema: string): string {
   return `
     INSERT INTO ${schema}.job (name, data, priority, retry_limit, retry_backoff, retry_delay, start_after, created_on, keep_until, deletion_seconds,
-      expire_seconds, singleton_key, group_id, group_tier, heartbeat_seconds,
+      expire_seconds, singleton_key, group_id, group_tier, heartbeat_seconds, policy, dead_letter, retry_delay_max,
       source_name, source_id, source_created_on, source_retry_count, source_output, source_root_id, trace_context)
     SELECT $1, $2::text::jsonb, $9, q.retry_limit, q.retry_backoff, q.retry_delay, ${schema}.job_now(), ${schema}.job_now(), ${schema}.job_now() + q.retention_seconds * interval '1s', q.deletion_seconds,
-      q.expire_seconds, $8, $10, $11, q.heartbeat_seconds,
+      q.expire_seconds, $8, $10, $11, q.heartbeat_seconds, ${deadLetterPolicy('$8::text')}, q.dead_letter, q.retry_delay_max,
       $4, $5, $6, $7, $3::text::jsonb, COALESCE($12::uuid, $5::uuid), $13::text::jsonb
     FROM ${schema}.queue q WHERE q.name = $1
+    ON CONFLICT DO NOTHING
   `
 }
 
@@ -4296,9 +4901,13 @@ const MAX_UUID = 'ffffffff-ffff-ffff-ffff-ffffffffffff'
 // One batch of the retention sweep for one queue, under the table's deletion lock. See
 // deleteJobsBatch for the walk. `retainedBefore` is the epoch milliseconds the sweep counts the
 // completed and cancelled jobs it keeps up to (see createTableQueue).
+//
+// A completed job still marked `blocking` is kept until the flow resolver releases its dependents
+// and clears the flag (see resolveFlowJobs). Deleted before that, it leaves them blocked for good.
 export function deletion (schema: string, table: string, name: string, options: WalkBatchOptions & { noAdvisoryLocks?: boolean, retainedBefore?: number } = {}): string {
   const expired = `(
-          (deletion_seconds > 0 AND completed_on + deletion_seconds * interval '1s' < ${schema}.job_now())
+          (deletion_seconds > 0 AND completed_on + deletion_seconds * interval '1s' < ${schema}.job_now()
+            AND NOT (blocking AND state = '${JOB_STATES.completed}'))
           OR
           (state < '${JOB_STATES.active}' AND keep_until < ${schema}.job_now())
         )`
@@ -4457,9 +5066,9 @@ export function retryJobs (schema: string, table: string) {
 // function does not exist on CockroachDB), so an update that carries just
 // `data` never clobbers an existing start_after/priority/etc. Targeting is by id or
 // singleton_key; when by key, `match` picks which of several pre-active matches to edit
-// (newest/oldest = one row via ORDER BY + LIMIT; all = every match). When `notify` is set the
-// edit emits a single pg_notify iff a touched row ends up runnable (start_after <= ${schema}.job_now()),
-// closing the wake-up gap for jobs pulled forward. Callers needing insert-on-miss compose this
+// (newest/oldest = one row via ORDER BY + LIMIT; all = every match). When `notify` is set, the edit
+// sends one NOTIFY when a touched row can run now, or when the update set startAfter and the row is
+// due within NOTIFY_DEFERRED_CUTOFF. Callers needing insert-on-miss compose this
 // with insertJobs (see Manager.upsert).
 //
 // Two guards inside are easy to read as incidental. When only startAfter moves, keep_until slides by
@@ -4488,8 +5097,10 @@ export function updateJob (schema: string, table: string, name: string, by: 'id'
 
   const tail = notify
     ? `, notified AS (
-      SELECT pg_notify(${notifyChannelSql(schema)}, '${name}')
-      FROM upd WHERE start_after <= ${schema}.job_now() LIMIT 1
+      SELECT pg_notify(${notifyChannelSql(schema)}, ${notifyPayload(schema, `'${name}'`, 'upd.start_after')})
+      FROM upd, o
+      WHERE upd.start_after <= ${schema}.job_now() OR (o.data -> 'startAfter') IS NOT NULL
+      HAVING ${notifyDue(schema, 'upd.start_after')}
     )
     SELECT id FROM upd WHERE (SELECT count(*) FROM notified) >= 0`
     : `
@@ -4527,7 +5138,8 @@ export function updateJob (schema: string, table: string, name: string, by: 'id'
           group_id = CASE WHEN (o.data -> 'groupId') IS NOT NULL THEN o.data->>'groupId' ELSE job.group_id END,
           group_tier = CASE WHEN (o.data -> 'groupTier') IS NOT NULL THEN o.data->>'groupTier' ELSE job.group_tier END
       FROM o
-      WHERE job.id IN (SELECT id FROM target)
+      WHERE job.name = '${name}'
+        AND job.id IN (SELECT id FROM target)
         AND job.state < '${JOB_STATES.active}'
       RETURNING job.id, job.start_after
     )${tail}
@@ -5286,17 +5898,32 @@ export function assertMigration (schema: string, version: number) {
   return `SELECT version::int/(version::int-${version}) from ${schema}.version`
 }
 
-// Ordered by created_on, then id: jobs written in one transaction share a created_on, and id keeps
-// their order the same on every page. job_i15 supplies created_on, or job_i17 for queued jobs by key,
-// so only the jobs that share one are sorted. Queued jobs without a key have no index in created_on
-// order (job_i14's state list does not match state < 'active'), so that read sorts the queue's
-// queued jobs on every page. With `after`, a page continues past that job: the caller reads its
-// created_on first with findJobsAnchor and passes it with the id. A literal rather than a subquery,
-// because CockroachDB cannot start a scan at a subquery's value and would read the queue from the
-// start on every page. The created_on bound beside the row comparison is what lets the index scan
-// start there.
-export function findJobs (schema: string, table: string, options: { queued: boolean, byKey: boolean, byData: boolean, byId: boolean, after?: boolean }) {
-  const { queued, byKey, byData, byId, after } = options
+const FIND_JOBS_ORDER_COLUMNS = { createdOn: 'created_on', startedOn: 'started_on', completedOn: 'completed_on' } as const
+
+function findJobsOrderColumn (field?: FindJobsSortField) {
+  return FIND_JOBS_ORDER_COLUMNS[field ?? 'createdOn']
+}
+
+// The id makes timestamp ties stable across pages. Creation-time order can use job_i15, or job_i17
+// for queued jobs by key. Completion-time order returns finished jobs only, which job_i16 holds.
+// The extra bound on the order column lets CockroachDB start the scan at the cursor. Start-time
+// order has no index, and sorts jobs with no start time last.
+export function findJobs (schema: string, table: string, options: {
+  queued: boolean
+  byKey: boolean
+  byData: boolean
+  byId: boolean
+  byState: boolean
+  orderField?: FindJobsSortField
+  orderDirection?: FindJobsSortDirection
+  cursor?: 'timed' | 'unstarted'
+}) {
+  const { queued, byKey, byData, byId, byState, orderField, orderDirection, cursor } = options
+  const column = findJobsOrderColumn(orderField)
+  const started = column === 'started_on'
+  const desc = orderDirection === 'desc'
+  const direction = desc ? 'DESC' : 'ASC'
+  const comparison = desc ? '<' : '>'
 
   let paramIndex = 1
   const whereConditions = []
@@ -5320,11 +5947,25 @@ export function findJobs (schema: string, table: string, options: { queued: bool
     whereConditions.push(`AND state < '${JOB_STATES.active}'`)
   }
 
-  if (after) {
-    const createdOn = `$${++paramIndex}::timestamptz`
+  if (byState) {
+    whereConditions.push(`AND state = $${++paramIndex}::${schema}.job_state`)
+  }
+
+  if (column === 'completed_on') {
+    whereConditions.push('AND completed_on IS NOT NULL')
+  }
+
+  if (cursor === 'timed') {
+    const timestamp = `$${++paramIndex}::timestamptz`
     const id = `$${++paramIndex}::uuid`
-    whereConditions.push(`AND created_on >= ${createdOn}`)
-    whereConditions.push(`AND (created_on, id) > (${createdOn}, ${id})`)
+    if (started) {
+      whereConditions.push(`AND ((started_on, id) ${comparison} (${timestamp}, ${id}) OR started_on IS NULL)`)
+    } else {
+      whereConditions.push(`AND ${column} ${comparison}= ${timestamp}`)
+      whereConditions.push(`AND (${column}, id) ${comparison} (${timestamp}, ${id})`)
+    }
+  } else if (cursor === 'unstarted') {
+    whereConditions.push(`AND started_on IS NULL AND id ${comparison} $${++paramIndex}::uuid`)
   }
 
   return `
@@ -5332,7 +5973,7 @@ export function findJobs (schema: string, table: string, options: { queued: bool
     FROM ${schema}.${table}
     WHERE name = $1
       ${whereConditions.join('\n      ')}
-    ORDER BY created_on, id
+    ORDER BY ${column} ${direction}${started ? ' NULLS LAST' : ''}, id ${direction}
     LIMIT $${++paramIndex}
     `
 }
@@ -5433,10 +6074,10 @@ export function cleanupDependencies (schema: string, table: string, name: string
   return locked(schema, sql, table + 'cleanupDependencies', noAdvisoryLocks)
 }
 
-// The created_on of the job findJobs' `after` names, as UTC ISO text with the microseconds a JS Date
-// drops. No row when that job was deleted. $1 and $2 are the queue and job id.
-export function findJobsAnchor (schema: string, table: string) {
-  return `SELECT ${utcIsoText('created_on')} AS "createdOn" FROM ${schema}.${table} WHERE name = $1 AND id = $2::uuid`
+// Keep the cursor timestamp's microseconds in UTC ISO text. A JS Date would drop them.
+// The query returns no row when the anchor was deleted.
+export function findJobsAnchor (schema: string, table: string, field?: FindJobsSortField) {
+  return `SELECT ${utcIsoText(findJobsOrderColumn(field))} AS "orderedAt" FROM ${schema}.${table} WHERE name = $1 AND id = $2::uuid`
 }
 
 // With `after`, $2 is the last key of the previous page and the limit moves to $3.
@@ -5834,9 +6475,9 @@ const POLICY_JOB_INDEXES: Record<number, string> = {
 }
 // job_iN indexes with no policy gate, created on every job table regardless of policy
 // (throttle i4, fetch i11, group-concurrency i7, blocking i9, source root i12, upsert i13, live i14,
-// created i15, completed i16, queued key i17). 5 is absent, not missing: the fetch index was replaced
-// in v40 and the retired number is not reused. Keep in sync with createQueueFunction.
-const BASE_JOB_INDEXES = [4, 7, 9, 11, 12, 13, 14, 15, 16, 17]
+// created i15, completed i16, queued key i17, group fetch i18). 5 is absent, not missing: the fetch
+// index was replaced in v40 and the retired number is not reused. Keep in sync with createQueueFunction.
+const BASE_JOB_INDEXES = [4, 7, 9, 11, 12, 13, 14, 15, 16, 17, 18]
 
 // The fixed (non-job) managed tables; job/job_common/partitions are handled separately.
 const FIXED_MANAGED_TABLES = ['version', 'queue', 'schedule', 'subscription', 'bam', 'warning', 'queue_stats', 'job_dependency', 'instance']

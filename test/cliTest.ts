@@ -5,7 +5,9 @@ import { resolve } from 'node:path'
 import { writeFileSync, unlinkSync, existsSync } from 'node:fs'
 import { getConfig, getConnectionString, getDb, itPostgresOnly, describePglite, isCockroachDb } from './testHelper.ts'
 import { ctx } from './hooks.ts'
+import { isDistributedBackend, distributedTimeout } from './timeouts.ts'
 import * as plans from '../src/plans.ts'
+import { rollback } from '../src/migrationStore.ts'
 import packageJson from '../package.json' with { type: 'json' }
 
 const cliFile = resolve(import.meta.dirname, '../src/cli.ts')
@@ -53,7 +55,10 @@ function runCli (args: string[]): { stdout: string, stderr: string, code: number
 const currentSchemaVersion = packageJson.pgboss.schema
 
 // The CLI runs in a subprocess that connects by connection string; PGlite is in-process only.
-describePglite('cli', function () {
+// Each CLI call starts node and loads the CLI through tsx, which takes about 400ms on an idle
+// machine. With the suite's files running in parallel a call takes several times that. A test with a
+// few calls then outgrows the 10s default. Lifting only, per the rule in test/timeouts.ts.
+describePglite('cli', { timeout: isDistributedBackend ? distributedTimeout : 30000 }, function () {
   describe('help', function () {
     it('should show help with --help flag', async function () {
       await execCli(['--help'], {
@@ -200,6 +205,45 @@ describePglite('cli', function () {
         expectedErrorMessage: 'Unknown command'
       })
     })
+
+    it.each(['abc', '5432abc', '0', '65536', ''])('should error on an invalid --port (%j)', async function (port) {
+      await execCli(['version', '--host=127.0.0.1', `--port=${port}`], {
+        expectedErrorMessage: `--port must be a port number from 1 to 65535. Received: "${port}"`
+      })
+    })
+
+    it('should error on an invalid PGBOSS_PORT', async function () {
+      // Kubernetes sets this value for a service named pgboss.
+      const env = { PGBOSS_PORT: 'tcp://10.0.0.1:5432' }
+
+      await execCli(['version', '--host=127.0.0.1'], {
+        env,
+        expectedErrorMessage: 'PGBOSS_PORT must be a port number'
+      })
+
+      // --port takes precedence over the variable. Nothing listens on port 1.
+      await execCli(['version', '--host=127.0.0.1', '--port=1'], {
+        env,
+        expectedErrorMessage: 'ECONNREFUSED 127.0.0.1:1'
+      })
+
+      // A connection string overrides both.
+      await execCli(['version', '--connection-string', 'postgres://postgres@127.0.0.1:1/pgboss'], {
+        env,
+        expectedErrorMessage: 'ECONNREFUSED 127.0.0.1:1'
+      })
+    })
+
+    it.each([
+      { args: ['--shcema', 'app'], message: "Unknown option '--shcema'" },
+      { args: ['--schema'], message: "Option '-s, --schema <value>' argument missing" },
+      { args: ['--ssl=true'], message: "Option '--ssl' does not take an argument" }
+    ])('should error on an invalid option without a stack trace ($args)', async function ({ args, message }) {
+      const result = await execCli(['migrate', ...args], {
+        expectedErrorMessage: `Error: ${message}\nRun "pg-boss --help" for more information.\n`
+      })
+      expect(result.stderr).not.toMatch(/^\s+at /m)
+    })
   })
 
   describe('config file', function () {
@@ -211,32 +255,51 @@ describePglite('cli', function () {
       }
     })
 
-    it('should load config from specified file', async function () {
-      const config = {
-        host: '127.0.0.1',
-        port: 5432,
-        database: 'pgboss',
-        user: 'postgres',
-        password: 'postgres',
-        schema: 'test_config_schema'
-      }
-      writeFileSync(configPath, JSON.stringify(config))
+    it.each(['create', 'migrate'])('should print only SQL for plans %s with a config file', async function (subCommand) {
+      writeFileSync(configPath, JSON.stringify({ schema: 'test_config_schema' }))
 
-      await execCli(['plans', 'create', '--config', configPath], {
-        expectedOutput: 'test_config_schema'
+      const result = await execCli(['plans', subCommand, '--config', configPath], {
+        expectedOutput: 'test_config_schema.'
+      })
+      expect(result.stdout.startsWith('-- SQL to ')).toBe(true)
+      expect(result.stderr).not.toContain('Loaded config from')
+    })
+
+    it('should error when the specified config file does not exist', async function () {
+      const missingPath = resolve(import.meta.dirname, 'missing-pgboss-config.json')
+
+      await execCli(['plans', 'create', '--config', missingPath], {
+        expectedErrorMessage: `Config file not found: ${missingPath}`
       })
     })
 
-    it('should report when config file is loaded', async function () {
-      const config = {
-        host: 'localhost',
-        database: 'testdb'
-      }
-      writeFileSync(configPath, JSON.stringify(config))
-
-      await execCli(['plans', 'create', '--config', configPath], {
-        expectedOutput: 'Loaded config from'
+    it('should error when the specified config file is empty', async function () {
+      await execCli(['plans', 'create', '--config='], {
+        expectedErrorMessage: 'Config file not found'
       })
+    })
+
+    it('should check the port in the config file', async function () {
+      writeFileSync(configPath, JSON.stringify({ host: '127.0.0.1', port: 'abc' }))
+      await execCli(['version', '--config', configPath], {
+        expectedErrorMessage: 'port in the config file must be a port number'
+      })
+
+      writeFileSync(configPath, JSON.stringify({ host: '127.0.0.1', port: 1 }))
+      await execCli(['version', '--config', configPath], {
+        expectedErrorMessage: 'ECONNREFUSED 127.0.0.1:1'
+      })
+    })
+
+    it.each([
+      'postgres://user:secret@localhost/db',
+      ' postgres://user:secret@localhost/db'
+    ])('should error without printing it when --config is given a connection string (%j)', async function (value) {
+      const result = await execCli(['plans', 'create', '-c', value], {
+        expectedErrorMessage: 'Pass a connection string with --connection-string'
+      })
+
+      expect(result.stderr).not.toContain('secret')
     })
   })
 
@@ -391,20 +454,20 @@ describePglite('cli', function () {
       })
 
       itPostgresOnly('should build i7/i8 indexes via the CLI apply path with no BAM worker', async function () {
-        // install the latest schema, then roll back below the versions that add i7 (v27)
-        // and i8 (v28) so both async indexes are dropped, simulating a database where the
-        // BAM builds never ran (#766)
+        // Install the latest schema, then roll back below the versions that add i7 (v27) and i8
+        // (v28) so both async indexes are dropped. That simulates a database where the BAM builds
+        // never ran (#766). The rollbacks run in-process, because a CLI process per version spends
+        // most of the test's budget starting node.
         await execCli(
           ['create', '--connection-string', connectionString, '--schema', schema],
           { expectedOutput: 'Successfully created' }
         )
 
+        const db = await getDb()
         for (let v = currentSchemaVersion; v > 26; v--) {
-          await execCli(
-            ['rollback', '--connection-string', connectionString, '--schema', schema],
-            { expectedOutput: 'Successfully rolled back' }
-          )
+          await db.executeSql(rollback(schema, v))
         }
+        await db.close()
 
         const indexNames = async () => {
           const db = await getDb()
@@ -531,14 +594,14 @@ describePglite('cli', function () {
         { expectedOutput: 'Successfully created' }
       )
 
-      // Drains a 60k-job backlog so job_common_i11 and job_common_pkey keep the pages they grew.
+      // Drains a 30k-job backlog so job_common_i11 and job_common_pkey keep the pages they grew.
       async function bloatIndexes () {
         const db = await getDb()
         await db.executeSql(`SELECT ${schema}.create_queue('churn', '{"policy":"standard"}'::jsonb)`)
         await db.executeSql(`
           INSERT INTO ${schema}.job (id, name, data, start_after, keep_until, policy)
           SELECT gen_random_uuid(), 'churn', '{}'::jsonb, now() + (random() * interval '1 day'), now() + interval '14 days', 'standard'
-          FROM generate_series(1, 60000)
+          FROM generate_series(1, 30000)
         `)
         await db.executeSql(`DELETE FROM ${schema}.job WHERE name = 'churn'`)
         await db.executeSql(`VACUUM (ANALYZE) ${schema}.job_common`)

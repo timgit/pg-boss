@@ -1,9 +1,10 @@
 import { delay } from '../src/tools.ts'
-import { expect } from 'vitest'
+import { expect, vi } from 'vitest'
+import Manager from '../src/manager.ts'
 import { DateTime } from 'luxon'
 import * as helper from './testHelper.ts'
 import { PgBoss, TestClock } from '../src/index.ts'
-import Timekeeper from '../src/timekeeper.ts'
+import Timekeeper, { QUEUES } from '../src/timekeeper.ts'
 import { systemClock } from '../src/clock.ts'
 import { ctx } from './hooks.ts'
 import { cursorManager } from './cursorManager.ts'
@@ -41,6 +42,27 @@ describe('schedule', function () {
     expect(job).toBeTruthy()
   })
 
+  it('runs scheduled jobs after retrying a failed scheduler start', async function () {
+    const config = cronConfig()
+    ctx.boss = new PgBoss(config)
+    const spy = vi.spyOn(Manager.prototype, 'createQueue').mockRejectedValueOnce(new Error('queue creation failed'))
+
+    try {
+      await ctx.boss.start({ attempts: 2 })
+      expect(spy).toHaveBeenNthCalledWith(1, QUEUES.SEND_IT)
+      expect(spy).toHaveBeenNthCalledWith(2, QUEUES.SEND_IT)
+    } finally {
+      spy.mockRestore()
+    }
+
+    await ctx.boss.createQueue(ctx.schema)
+    await ctx.boss.schedule(ctx.schema, '* * * * *')
+    await runCronCycle(config.clock)
+
+    const [job] = await ctx.boss.fetch(ctx.schema)
+    expect(job).toBeTruthy()
+  })
+
   it('should set job metadata correctly', async function () {
     const config = cronConfig()
 
@@ -55,6 +77,26 @@ describe('schedule', function () {
     expect(job).toBeTruthy()
     expect(job.retryLimit).toBe(42)
     expect(job.singletonOn).toBeTruthy()
+  })
+
+  it.each([
+    { data: ['a', 'b'] },
+    { data: [{ id: 1 }] },
+    { data: [] }
+  ])('should send the array $data as the job data', async function ({ data }) {
+    const config = cronConfig()
+
+    ctx.boss = await helper.start(config)
+
+    await ctx.boss.schedule(ctx.schema, '* * * * *', data)
+
+    const [schedule] = await ctx.boss.getSchedules(ctx.schema)
+    expect(schedule.data).toEqual(data)
+
+    await runCronCycle(config.clock)
+
+    const [job] = await ctx.boss.fetch(ctx.schema)
+    expect(job.data).toEqual(data)
   })
 
   it('should send a job whose throttle slot is taken to the next slot under singletonNextSlot', async function () {
@@ -194,6 +236,7 @@ describe('schedule', function () {
     let warningCount = 0
 
     ctx.boss.once('warning', (warning) => {
+      expect(warning.type).toBe('clock_skew')
       expect(warning.message).toContain('Clock skew')
       warningCount++
     })

@@ -44,8 +44,8 @@ one. A key changed without the previous one set means entering every secret agai
 
 The first time Pro starts with a key, it stores a check value encrypted with that key. Each start
 decrypts the check value. When that fails, Pro tries to decrypt every stored secret and reports only
-the secrets that fail. Pro logs them, and every global admin sees a banner on each page that lists
-them and where to enter them again:
+the secrets that fail. Pro logs them, and every global admin sees a banner on each page that names
+where to enter them again:
 
 - each schema's connection, in Settings › Schemas
 - each destination's configuration or secrets, in Settings › Destinations

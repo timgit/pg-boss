@@ -13,11 +13,14 @@ const isComplete = (sql: string) => sql.includes('SET completed_on')
 const isFail = (sql: string) => sql.includes('$2::uuid[]') &&
   (sql.includes('deleted_jobs AS') || (/^\s*SELECT \*,/.test(sql) && sql.includes("state < 'completed'")))
 
-// Makes the next `times` statements that match fail as a connection the server closed would,
-// before they reach the database. Counts every matching statement, failed or run. Covers the
+const connectionClosed = () => Object.assign(new Error('terminating connection due to administrator command'), { code: '57P01' })
+const deadlock = () => Object.assign(new Error('deadlock detected'), { code: '40P01' })
+
+// Makes the next `times` statements that match fail before they reach the database, by default as a
+// connection the server closed would. Counts every matching statement, failed or run. Covers the
 // statements of a transaction pg-boss opens itself too, which a backend without multi-mutation
 // CTEs runs fail() in.
-function dropConnection (db: IDatabase, match: (sql: string) => boolean, times: number) {
+function dropConnection (db: IDatabase, match: (sql: string) => boolean, times: number, error = connectionClosed) {
   const state = { remaining: times, calls: 0 }
 
   const intercept = (target: IDatabase) => {
@@ -29,7 +32,7 @@ function dropConnection (db: IDatabase, match: (sql: string) => boolean, times: 
 
         if (state.remaining > 0) {
           state.remaining--
-          throw Object.assign(new Error('terminating connection due to administrator command'), { code: '57P01' })
+          throw error()
         }
       }
 
@@ -185,6 +188,33 @@ describe('settle retry', function () {
     const job = await ctx.boss.getJobById(ctx.schema, id)
     expect(job?.state).toBe('retry')
     expect((job?.output as { message?: string })?.message).toBe('handler failed')
+  })
+
+  it('should complete a perJobResults batch once its completion loses a deadlock', async function () {
+    ctx.boss = await helper.start(ctx.bossConfig)
+
+    const dropped = dropConnection(ctx.boss.getDb(), isComplete, 1, deadlock)
+
+    let handled = 0
+    await ctx.boss.updateQueue(ctx.schema, { retryLimit: 1, retryDelay: 60 })
+    await ctx.boss.work(ctx.schema, { pollingIntervalSeconds, batchSize: 2, perJobResults: true }, async (jobs) => {
+      handled += jobs.length
+      return jobs.map(job => ({ id: job.id, status: 'completed' as const }))
+    })
+
+    const ids = await Promise.all([ctx.boss.send(ctx.schema), ctx.boss.send(ctx.schema)])
+
+    const result = await ctx.boss.drain()
+
+    expect(result).toEqual({ processed: 2, failed: 0, timedOut: false })
+    expect(handled).toBe(2)
+    expect(dropped.calls).toBe(2)
+
+    for (const id of ids) {
+      assertTruthy(id)
+      const job = await ctx.boss.getJobById(ctx.schema, id)
+      expect(job?.state).toBe('completed')
+    }
   })
 
   it('should complete a perJobResults job once its completion loses the connection', async function () {

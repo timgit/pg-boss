@@ -111,7 +111,7 @@ export function SchemaSwitcher () {
               role="menuitemradio"
               aria-checked={schema.id === current.id}
               onClick={() => select(schema.id)}
-              className="cursor-pointer gap-2.5 py-2"
+              className="gap-2.5 py-2"
             >
               <Dot schema={schema} index={k} />
               <span className="flex min-w-0 flex-col">
@@ -133,7 +133,7 @@ export function SchemaSwitcher () {
                   role="menuitemradio"
                   aria-checked={schema.id === current.id}
                   onClick={() => select(schema.id)}
-                  className="cursor-pointer gap-2.5 py-2"
+                  className="gap-2.5 py-2"
                 >
                   <InternalMark />
                   <span className="flex min-w-0 flex-col">

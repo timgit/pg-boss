@@ -1,6 +1,8 @@
 import { it } from 'vitest'
-import { expect } from './hooks.ts'
+import { ctx, expect } from './hooks.ts'
 import * as helper from './testHelper.ts'
+import HalfOpenProxy from './halfOpenProxy.ts'
+import { PgBoss } from '../src/index.ts'
 import Registrar from '../src/registrar.ts'
 import { TestClock } from '../src/clock.ts'
 import type Manager from '../src/manager.ts'
@@ -118,6 +120,160 @@ describe('registrar', function () {
     expect(count('countCrashRestarts')).toBe(1)
   })
 
+  it.each([['on the first failure', 1], ['across repeated failures', 2]] as const)('cancels a pending recount %s', async function (_, attempts) {
+    const { registrar, clock, count } = setup(clock => ({
+      crashRecountAt: async () => ({ rows: [{ recountAt: new Date(clock.now() + 5000) }] }),
+      prune: async () => { throw new Error('prune boom') }
+    }))
+    registrar.removeAllListeners('error')
+
+    for (let attempt = 1; attempt <= attempts; attempt++) {
+      await expect(registrar.start(attempt)).rejects.toThrow('prune boom')
+      await clock.tick(6_000)
+      expect(count('countCrashRestarts')).toBe(attempt)
+    }
+
+    await registrar.stop()
+    await clock.tick(60_000)
+    expect(count('countCrashRestarts')).toBe(attempts)
+    expect(count('stop')).toBe(1)
+  })
+
+  it.each([['without stopping first', false], ['after stop()', true]] as const)('registers again after a failed start %s', async function (_, stopFirst) {
+    let attempts = 0
+    const { registrar, clock, count } = setup(clock => ({
+      crashRecountAt: async () => ({ rows: [{ recountAt: new Date(clock.now() + 5000) }] }),
+      prune: async () => {
+        if (++attempts === 1) throw new Error('prune boom')
+        return { rows: [] }
+      }
+    }))
+    registrar.removeAllListeners('error')
+
+    await expect(registrar.start()).rejects.toThrow('prune boom')
+    if (stopFirst) await registrar.stop()
+    await registrar.start(stopFirst ? 1 : 2)
+    await clock.tick(6_000)
+    expect(count('countCrashRestarts')).toBe(3)
+    await registrar.stop()
+    await registrar.stop()
+    expect(count('stop')).toBe(stopFirst ? 2 : 1)
+  })
+
+  it('waits for a running recount before rejecting start', async function () {
+    const pruning = Promise.withResolvers<void>()
+    const recount = Promise.withResolvers<void>()
+    let counts = 0
+    const { registrar, clock, count } = setup(clock => ({
+      countCrashRestarts: async () => {
+        if (++counts === 2) await recount.promise
+        return { rows: [] }
+      },
+      crashRecountAt: async () => ({ rows: [{ recountAt: new Date(clock.now() + 5000) }] }),
+      prune: async () => {
+        await clock.tick(6_000)
+        pruning.resolve()
+        throw new Error('prune boom')
+      }
+    }))
+    registrar.removeAllListeners('error')
+
+    let rejected = false
+    const starting = registrar.start().catch(err => {
+      rejected = true
+      return err
+    })
+    await pruning.promise
+    await clock.tick(0)
+    expect(rejected).toBe(false)
+    recount.resolve()
+    expect(await starting).toMatchObject({ message: 'prune boom' })
+    expect(count('crashRecountAt')).toBe(2)
+    await clock.tick(6_000)
+    expect(count('countCrashRestarts')).toBe(2)
+    await registrar.stop()
+  })
+
+  it('waits for a crash recount already running when it stops', async function () {
+    let recounts = 0
+    let release!: () => void
+    const { registrar, clock, errors, count } = setup(clock => ({
+      countCrashRestarts: async () => {
+        if (recounts++ > 0) await new Promise<void>(resolve => { release = resolve })
+        return { rows: [] }
+      },
+      crashRecountAt: async () => ({ rows: [{ recountAt: new Date(clock.now() + 5000) }] })
+    }))
+
+    await registrar.start()
+    await clock.tick(6_000)
+    expect(count('countCrashRestarts')).toBe(2)
+    expect(count('crashRecountAt')).toBe(1)
+
+    const stopping = registrar.stop()
+    await clock.tick(0)
+    expect(count('stop')).toBe(0)
+
+    // The recount sends its second query before stop() returns. It does not schedule another.
+    release()
+    await stopping
+    expect(count('crashRecountAt')).toBe(2)
+    expect(count('stop')).toBe(1)
+    await clock.tick(60_000)
+    expect(count('countCrashRestarts')).toBe(2)
+    expect(errors).toEqual([])
+  })
+
+  it('stops when a running crash recount fails and nothing listens for errors', async function () {
+    let recounts = 0
+    let fail!: (err: Error) => void
+    const { registrar, clock, count } = setup(clock => ({
+      countCrashRestarts: async () => {
+        if (recounts++ > 0) await new Promise<void>((resolve, reject) => { fail = reject })
+        return { rows: [] }
+      },
+      crashRecountAt: async () => ({ rows: [{ recountAt: new Date(clock.now() + 5000) }] })
+    }))
+    registrar.removeAllListeners('error')
+
+    await registrar.start()
+    await clock.tick(6_000)
+    expect(count('countCrashRestarts')).toBe(2)
+
+    const stopping = registrar.stop()
+    fail(new Error('recount boom'))
+    await stopping
+    expect(count('stop')).toBe(1)
+  })
+
+  it('stops when a running heartbeat fails and nothing listens for errors', async function () {
+    let fail!: (err: Error) => void
+    const { registrar, clock, count } = setup(() => ({
+      heartbeat: () => new Promise((resolve, reject) => { fail = reject })
+    }))
+    registrar.removeAllListeners('error')
+
+    await registrar.start()
+    await clock.tick(HEARTBEAT_SECONDS * 1000)
+    await helper.until(() => count('heartbeat') === 1)
+
+    const stopping = registrar.stop()
+    fail(new Error('heartbeat boom'))
+    await stopping
+    expect(count('stop')).toBe(1)
+  })
+
+  it('stops when an adapter never settles the stop update', async function () {
+    const { registrar, errors, count } = setup(() => ({
+      stop: () => new Promise(() => {})
+    }))
+
+    await registrar.start()
+    await registrar.stop()
+    expect(count('stop')).toBe(1)
+    expect(errors).toEqual([])
+  })
+
   it('emits a crash recount that fails', async function () {
     let recounts = 0
     const { registrar, clock, errors } = setup(clock => ({
@@ -164,5 +320,28 @@ describe('registrar', function () {
     expect(row.metrics).toEqual({ cpu: 0.5 })
     expect(row.config).toEqual({ adapter: 'custom' })
     expect(row.crashRestarts).toBe(2)
+  })
+})
+
+helper.describeMultiConnectionOnly('registrar on a connection that goes silent', function () {
+  it('closes the pool when the stop update gets no answer', async function () {
+    const config = helper.getConfig()
+    if (!config.host || !config.port) throw new Error('Postgres host and port are required')
+
+    const proxy = new HalfOpenProxy(config.host, config.port)
+    const port = await proxy.start()
+
+    try {
+      ctx.boss = new PgBoss({ ...ctx.bossConfig, host: '127.0.0.1', port, supervise: false, schedule: false })
+      await ctx.boss.start()
+
+      proxy.blackholeAll()
+
+      // A stop that never settles would run into the test timeout.
+      await ctx.boss.stop()
+      await expect(ctx.boss.getQueues()).rejects.toThrow('Database not opened')
+    } finally {
+      await proxy.close()
+    }
   })
 })

@@ -68,7 +68,7 @@ By default, a worker fetches 1 job every 2 seconds.
 
   Everything written through `tx` and the job's completion commit together or not at all. On a throw, the writes and the completion roll back together. Because pg-boss then fails the job on a pooled connection, retries and dead lettering work as they do for any other worker. Nothing else about the job changes. `expireInSeconds` bounds the job and heartbeats refresh the job while the handler runs, because pg-boss claims the job before the transaction opens.
 
-  A commit needs the claim the handler started with. If anything takes the job away meanwhile, the transaction rolls back, because the job is about to run again. The job can be taken away by its expiration, a heartbeat the database stopped seeing, an operator's `cancel()` or `fail()`, another instance's supervisor, or a shutdown that abandons the handler. Settling the job yourself is fine, as long as the call goes through `complete()`, `fail()`, `cancel()` or `deleteJob()` with `{ db: tx }`. The transaction rolls back after a raw `UPDATE` of the job table, because a raw `UPDATE` looks the same as a lost claim.
+  A commit needs the claim the handler started with. If anything takes the job away meanwhile, the transaction rolls back, because the job is about to run again. Once pg-boss starts that rollback, every statement the handler sends through `tx` rejects with `Transaction is already settled`. The job can be taken away by its expiration, a heartbeat the database stopped seeing, an operator's `cancel()` or `fail()`, another instance's supervisor, or a shutdown that abandons the handler. Settling the job yourself is fine, as long as the call goes through `complete()`, `fail()`, `cancel()` or `deleteJob()` with `{ db: tx }`. The transaction rolls back after a raw `UPDATE` of the job table, because a raw `UPDATE` looks the same as a lost claim.
 
   **Requirements and limits**
 
@@ -129,7 +129,7 @@ By default, a worker fetches 1 job every 2 seconds.
 
 * **burstWhenBatchFull**, bool, *(default=false)*
 
-  While each fetch returns a full `batchSize` batch, the worker keeps fetching with no delay, because more work is waiting. The first short fetch ends burst mode. Unlike `burstWhenReadyExceeds`, this reacts at once and needs no cached stats. Ignored when `batchSize` is 1, since every successful fetch would count as full.
+  While each fetch returns a full `batchSize` batch, the worker keeps fetching with no delay, because more work is waiting. The first short fetch ends burst mode. At a `batchSize` of 1, the worker fetches again right after each job until a fetch comes back empty. Unlike `burstWhenReadyExceeds`, this reacts at once and needs no cached stats.
 
 * **localConcurrency**, int, *(default=1)*
 
@@ -157,8 +157,10 @@ By default, a worker fetches 1 job every 2 seconds.
   > [!NOTE]
   > `localGroupConcurrency` is a per-node limit. In a distributed deployment, each node enforces its own limit independently. Use `groupConcurrency` instead if you need global coordination across nodes.
 
+  Fetch order behind a skipped group works as described in [Fetching past a busy group](#fetching-past-a-busy-group).
+
   ```js
-  // Limit each tenant to 2 concurrent jobs on this node (no DB overhead)
+  // Limit each group to 2 concurrent jobs on this node (no DB overhead)
   await boss.work('process-data', {
     localConcurrency: 10,
     localGroupConcurrency: 2
@@ -203,10 +205,12 @@ By default, a worker fetches 1 job every 2 seconds.
 
   The `group` option on `send()` puts a job in a group. `groupConcurrency` doesn't limit jobs without a group.
 
-  Concurrent fetches can briefly claim past the limit. Each fetch counts its groups again after claiming and gives the extra jobs back before any handler runs. The exception is `fetch()` with `db` inside your own transaction: other fetches cannot see its claim until that transaction commits, so the group can exceed the limit.
+  Concurrent fetches can briefly claim past the limit. Each fetch counts its groups again after claiming and gives the extra jobs back before any handler runs. The exception is `fetch()` with `db` inside your own transaction: other fetches can't see its claim until that transaction commits, which lets the group exceed the limit.
+
+  Fetch order behind a skipped group works as described in [Fetching past a busy group](#fetching-past-a-busy-group).
 
   ```js
-  // Limit each tenant to 2 concurrent jobs globally across all nodes
+  // Limit each group to 2 concurrent jobs globally across all nodes
   await boss.work('process-data', {
     localConcurrency: 10,
     groupConcurrency: 2
@@ -221,7 +225,7 @@ The three concurrency options work together to control job processing at differe
 
 | Option | Scope | Tracking | Use case |
 | - | - | - | - |
-| `localConcurrency` | Per-node | N/A (worker count) | Control total parallel processing capacity per node |
+| `localConcurrency` | Per-node | Worker count | Control total parallel processing capacity per node |
 | `localGroupConcurrency` | Per-node, per-group | In-memory | Limit group concurrency without DB overhead |
 | `groupConcurrency` | Global, per-group | Database | Coordinate group limits across distributed nodes |
 
@@ -235,22 +239,60 @@ The three concurrency options work together to control job processing at differe
 
 ```js
 // 3 nodes, each running:
-await boss.work('process-tenant-data', {
+await boss.work('process-data', {
   localConcurrency: 5,      // Each node has 5 workers (15 total across cluster)
-  groupConcurrency: 10      // Max 10 jobs from same tenant globally
+  groupConcurrency: 10      // Max 10 jobs from the same group globally
 }, handler)
 ```
 
 In this setup:
 - Each node processes up to 5 jobs at once (`localConcurrency`)
-- Across all 3 nodes, at most 10 jobs from the same group or tenant are active at once (`groupConcurrency`, enforced in the database)
-- So each tenant puts a predictable load on the APIs and databases its jobs call
+- Across all 3 nodes, at most 10 jobs from the same group are active at once (`groupConcurrency`, enforced in the database)
+- Each group puts a predictable load on the APIs and databases its jobs call
 
 **Choosing between `localGroupConcurrency` and `groupConcurrency`:**
 
 - Use `localGroupConcurrency` when fairness on each node is enough and you want no database queries for it
 - Use `groupConcurrency` when you need a strict limit across all your nodes
 - A single worker can't use both options
+
+#### Fetching past a busy group
+
+Group limits are mostly about sharing a queue fairly between groups. Without a limit, workers take jobs in priority and creation order, and a group that sends a large batch fills every worker until its batch is done. Other groups' jobs wait behind it.
+
+With a group limit, a busy group can only run so many jobs at once, and the rest of the workers go to the other groups. A group's backlog doesn't slow the other groups down, however deep it gets.
+
+For example, a reporting queue where one group sends thousands of reports and two others send a few:
+
+```js
+await boss.work('reports', { localConcurrency: 10, groupConcurrency: 2 }, handler)
+
+// group a sends 5,000 reports
+await boss.send('reports', data, { group: { id: 'a' } })
+
+// groups b and c send a handful each
+await boss.send('reports', data, { group: { id: 'b' } })
+await boss.send('reports', data, { group: { id: 'c' } })
+```
+
+Group a runs 2 reports at a time. Jobs from groups b and c start as soon as a worker is free, without waiting behind group a's backlog. When b and c have nothing waiting, group a still runs 2 at a time and the other workers sit idle. The limit holds even when there is spare capacity. `localGroupConcurrency` behaves the same way, counted in each process.
+
+**What to expect about order**
+
+- While no group is backed up at its limit, jobs run in priority and creation order, as they would without groups.
+- Within each group, jobs run in priority and creation order.
+- Across groups, a backed-up queue trades strict order for fairness. Groups with waiting jobs take turns, and every one of them gets a turn. A job from one group can start before an older or higher-priority job from a group whose turn hasn't come yet.
+
+**Jobs without a group**
+
+A job sent without a [`group`](./jobs.md#send-name-data-options) shares the queue with the grouped jobs, but no limit applies to it. When it sits behind a busy group's backlog, a periodic pass that reads the queue in strict order picks it up, and it can wait longer than grouped jobs do. When that wait matters, give every job a group, or send ungrouped work to a queue of its own.
+
+**Other cases**
+
+- A `fetch()` given its own `db` always claims in strict priority and creation order.
+- When many groups are at their limit at the same time, a group that can take a job may wait several polling intervals for its turn.
+- A group whose waiting jobs are all scheduled for later still costs a fetch a read of those jobs. Many such groups make each fetch slower.
+- When part of a fetch fails after it claimed jobs, the fetch returns those jobs and emits the error as an `error` event.
 
 **Handler function**
 
@@ -312,9 +354,12 @@ await boss.send('email-welcome', { to: 'new@user.com' })
 
 **Notes and limitations:**
 
-- Only **immediately-available** jobs emit a notification. Future-dated jobs (`startAfter`, `sendAfter()`, throttling/debouncing) and jobs blocked by [flow](./jobs.md) dependencies are picked up by polling once they become eligible.
+- A job that can run now sends a notification that wakes the queue's workers. A future-dated job (`startAfter`, `sendAfter()`, debouncing) due within 30 seconds sends a notification that carries its delay. Each worker then sets a timer for the time the job comes due.
+- A future-dated job due later than 30 seconds sends no notification. Polling finds it.
+- Before it sleeps, a worker also looks up the queue's next future-dated job. The lookup finds jobs sent before the worker started, retries waiting out `retryDelay` and jobs whose notification was lost while the listener reconnected. It also finds a job that came due while the worker was busy, such as a retry with a `retryDelay` of 0, and the worker fetches again at once. A retry that another process writes while the worker sleeps waits for the next poll, as does a job due after the next backstop poll.
+- Jobs blocked by [flow](./jobs.md) dependencies are picked up by polling once they become eligible.
 - A NOTIFY is emitted transactionally with the insert and fires on commit. When you create jobs inside your own transaction via the `db` option, the notification commits atomically with your transaction.
-- The listener needs a **session-pinned** connection. The listener works with the built-in pool and with a `db` adapter that implements `listen`, but **not** through PgBouncer in transaction or statement pooling mode, which disables `LISTEN/NOTIFY`. When a listener cannot be established, pg-boss emits a [`warning`](./events.md#warning) of type `listen_notify_unavailable` and polls while it retries the listener with backoff. It emits [`listening`](./events.md#listening) once the listener is established.
+- The listener needs a **session-pinned** connection. The listener works with the built-in pool and with a `db` adapter that implements `listen`, but **not** through PgBouncer in transaction or statement pooling mode, which disables `LISTEN/NOTIFY`. When a listener cannot be established, pg-boss emits a [`warning`](./events.md#warning) of type `listen_notify_unavailable` and polls while it retries the listener with backoff. It emits [`listening`](./events.md#listening) once the listener is established. A listener that drops after that emits [`listenerDisconnected`](./events.md#listenerdisconnected), and [`listenerReconnected`](./events.md#listenerreconnected) once it is back.
 - Multiple pg-boss instances (and other services) on the same database do not collide, because the notification channel is namespaced per `schema`.
 
 ### `work(name, handler)`
@@ -365,7 +410,7 @@ Use this for continuous monitoring of worker utilization, for example driving me
 
 * **includeInternal**, bool, *(default=false)*
 
-  If true, includes workers for pg-boss internal queues (e.g., scheduling).
+  If true, includes workers for pg-boss internal queues, such as scheduling.
 
 **Returns**: `WipData[]`
 
@@ -381,13 +426,13 @@ setInterval(() => {
 
 ### `notifyWorker(id)`
 
-Notifies a worker by id to bypass the job polling interval (see `pollingIntervalSeconds`) for this iteration in the loop.
+Wakes a worker by id to fetch now instead of waiting out the rest of its `pollingIntervalSeconds`.
 
 ```js
 const workerId = await boss.work('email-welcome', { pollingIntervalSeconds: 60 }, handler)
 
-// a job was just created, so tell the worker to fetch now instead of
-// waiting out the remainder of its polling interval
+// a job was just created. Tell the worker to fetch now instead of
+// waiting out the rest of its polling interval.
 await boss.send('email-welcome', { to: 'new@user.com' })
 boss.notifyWorker(workerId)
 ```
@@ -396,11 +441,11 @@ boss.notifyWorker(workerId)
 
 Runs the workers registered with `work()` until none of them finds a ready job, then resolves. With `name`, only the workers on that queue. This is for a process that should work the queues and exit, such as a cron job, a serverless function, an app that scales to zero, or a test.
 
-The workers fetch, retry and settle jobs the same way they do while polling. `drain()` skips their polling interval and resolves once every worker it covers has fetched nothing since the last batch any of them handled, since a handler may have sent jobs to another worker's queue. Jobs that are not ready yet are not waited for, including jobs sent with `startAfter` and retries waiting out `retryDelay`. A handler that throws fails its jobs as usual, and they are counted in `failed` rather than thrown. Jobs on queues with no registered worker, or outside a worker's `minPriority`/`maxPriority` range, are not counted. `drain()` resolves without a [paused](./queues.md#pausequeue-name) queue's backlog, because the queue has nothing to fetch. When a handler completes a parent in a [flow](./jobs.md#flows), `drain()` releases its children and goes on to them. A child whose parent failed or was cancelled stays blocked, and `drain()` doesn't wait for it.
+The workers fetch, retry and settle jobs the same way they do while polling. `drain()` skips their polling interval and resolves once every worker it covers has fetched nothing since the last batch any of them handled, since a handler may have sent jobs to another worker's queue. Jobs that are not ready yet are not waited for, including jobs sent with `startAfter` and retries waiting out `retryDelay`. A handler that throws fails its jobs as usual. They are counted in `failed`, and `drain()` doesn't throw. Jobs on queues with no registered worker, or outside a worker's `minPriority`/`maxPriority` range, are not counted. `drain()` resolves without a [paused](./queues.md#pausequeue-name) queue's backlog, because the queue has nothing to fetch. When a handler completes a parent in a [flow](./jobs.md#flows), `drain()` releases its children and goes on to them. A child whose parent failed or was cancelled stays blocked, and `drain()` doesn't wait for it.
 
 Without a name, `drain()` covers every queue with a registered worker, including the jobs a handler sends to another of those queues. With a name, it wakes, waits on and counts only that queue's workers. A job a handler sends to another queue waits for that queue's own worker. A process that also runs long-lived workers on other queues should name the queue. Otherwise every batch wakes those workers too.
 
-Workers keep polling after `drain()` resolves, so call [`stop()`](./ops.md#stop-options) or [`offWork()`](#offwork-name-options) afterwards when the process should exit. With no workers registered, or none on the named queue, it resolves at once. Overlapping calls each resolve once their own workers are idle, and each counts the jobs its workers handled while it was running. A fetch that fails is retried on the worker's polling interval, so set `timeoutSeconds` if the drain must end on its own.
+Workers keep polling after `drain()` resolves. Call [`stop()`](./ops.md#stop-options) or [`offWork()`](#offwork-name-options) afterwards when the process should exit. With no workers registered, or none on the named queue, it resolves at once. Overlapping calls each resolve once their own workers are idle, and each counts the jobs its workers handled while it was running. A fetch that fails is retried on the worker's polling interval. Set `timeoutSeconds` if the drain must end on its own.
 
 A deployment that scales to zero has no long-lived instance to run maintenance or cron schedules between runs. Call [`supervise()`](./ops.md#supervise-name-options) at the start of each run to expire the jobs a stopped run left active and to apply retention. Cron schedules need a trigger of their own.
 

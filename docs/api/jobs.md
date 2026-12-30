@@ -66,7 +66,7 @@ Creates a new job and returns the job id.
 
 * **retentionSeconds**, number
 
-  Default: 14 days. How many seconds a job can stay in created or retry state before it's deleted, counted from when it may start (`startAfter`). A retry, `retry()`, `resume()` and an `update()` that changes `startAfter` each start the count again from the job's new start time. A job sent 30 days ahead with the default retention is kept until 14 days after its start time. Must be >=1.
+  Default: 14 days. How many seconds a job can stay in created or retry state before it's deleted, counted from when it may start (`startAfter`). A retry, `retry()`, `resume()`, an `update()` that changes `startAfter` and a [flow](#flow-jobs-options) releasing the job each start the count again from the job's new start time. A job sent 30 days ahead with the default retention is kept until 14 days after its start time. Must be >=1.
 
 * **deleteAfterSeconds**, int
 
@@ -277,9 +277,11 @@ You can update these fields:
 * `heartbeatSeconds`
 * `group`
 
+`group` is replaced as a whole. A group without a `tier` clears the job's tier.
+
 The job always keeps its `singletonKey` and `singletonOn` (throttle slot). To change only options and keep the payload, pass `undefined` for `data`. Passing `null` clears the payload.
 
-If the updated job can now run (its `startAfter` is in the past) and its queue has `LISTEN`/`NOTIFY` enabled, pg-boss sends a wake-up notification so idle workers fetch it promptly.
+If the updated job can now run (its `startAfter` is in the past) and its queue has `LISTEN`/`NOTIFY` enabled, pg-boss sends a wake-up notification so idle workers fetch it promptly. If the update moves `startAfter` to a time within 30 seconds, the notification carries the delay. Idle workers then fetch the job when it comes due.
 
 Returns a `Promise<UpdateResponse>`: `{ jobs, updated }`, where `jobs` are the affected ids and `updated` is the number of jobs updated (equal to `jobs.length`).
 
@@ -792,7 +794,7 @@ A plain id applies to whatever attempt currently holds the job, which is what an
 
 ### `complete(name, id, data, options)`
 
-Completes an active job. You'd usually call it only after `fetch()`. Accepts an optional `data` argument for job output and an optional `options` object.
+Completes an active job. You'd usually call it only after `fetch()`. Accepts an optional `data` argument for job output and an optional `options` object. `data` is stored by the same rules as for [`fail()`](#fail-name-id-data-options).
 
 ```js
 const [job] = await boss.fetch('report-generation')
@@ -831,7 +833,9 @@ Marks a job as failed. The job can be active or still queued (`created` or `retr
 
 Resolves with `{ jobs, requested, affected }`, as [`complete()`](#complete-name-id-data-options) does. A job that is already completed, cancelled or failed, an id with no job in this queue, or a fetched job whose claim lapsed does not reject the promise. `affected` is then lower than `requested`.
 
-`data` is stored as the job's output and accepts a value of any type, such as the error a `catch` block receives. An `Error` is stored with its name, message and stack. A plain object is stored as it is. An array, a string or a number is stored as `{ value }`. `null`, `undefined` or a function leaves the output empty.
+On a `key_strict_fifo` queue, a queued job stays queued while another job with its `singletonKey` is active, in retry or failed, and isn't counted in `affected`.
+
+`data` is stored as the job's output and accepts a value of any type, such as the error a `catch` block receives. An `Error` is stored with its name, message and stack. A plain object is stored as it is, with any `Date` inside it as an ISO string. An array, a string, a number, or an object whose `toJSON()` returns a string or a number (such as a `Date` or a `URL`) is stored as `{ value }`. A `Map` or a `Set` loses its entries and is stored as `{}`. `null`, `undefined` or a function leaves the output empty.
 
 ```js
 const [job] = await boss.fetch('email-send')
@@ -855,7 +859,7 @@ const jobs = await boss.fetch('email-send', { batchSize: 10 })
 await boss.fail('email-send', jobs, { message: 'smtp outage' })
 ```
 
-Like `cancel([ids])`, this is a best-effort batch. Jobs that cannot be marked as failed are skipped, and `affected` counts the jobs that were. The promise resolves as it does for a single job.
+Like `cancel([ids])`, this is a best-effort batch. Jobs that cannot be marked as failed are skipped, and `affected` counts the jobs that were. The promise resolves as it does for a single job. On a `key_strict_fifo` queue, of the queued jobs in the batch that share a `singletonKey`, only the oldest is failed.
 
 
 ### `touch(name, id, options)`
@@ -904,7 +908,7 @@ Retrieves a job with all metadata by name and id.
 
 ### `findJobs(name, options)`
 
-Finds jobs in a queue by id, singleton key, data, or any combination of these. Returns an array of jobs with all metadata, oldest first.
+Finds jobs in a queue. Returns jobs with all metadata in creation order, oldest first, by default.
 
 **Arguments**
 - `name`: string, *required*
@@ -912,21 +916,26 @@ Finds jobs in a queue by id, singleton key, data, or any combination of these. R
 
 **options**
 
-* **id**, string
+* **where**, object
 
-  Finds a job by its id.
+  Conditions on the job's own properties. Every condition must match.
+  - `id`: The job id.
+  - `singletonKey`: The singleton key.
+  - `data`: An object the job's payload must contain.
+  - `state`: One of `created`, `retry`, `active`, `completed`, `cancelled` or `failed`.
 
-* **key**, string
+  An unknown key throws, and so does passing `where` together with the top-level `id`, `key`, `data` or `queued` options.
 
-  Finds jobs by their singletonKey.
+* **id**, **key**, **data**, **queued**
 
-* **data**, object
+  Top-level filters, used without `where`. `key` matches the singleton key. Set `queued` to `true` to include only `created` and `retry` jobs. `queued` defaults to `false`.
 
-  Finds jobs whose data contains these key-value pairs (top-level matching only).
+* **orderBy**, object
 
-* **queued**, bool, *default: false*
-
-  If `true`, returns only queued jobs (created or retry). If `false`, returns jobs in any state.
+  Set one field, `createdOn`, `startedOn` or `completedOn`, to `asc` or `desc`.
+  Defaults to `{ createdOn: 'asc' }`. Ties use the job id in the same direction.
+  When ordering by start time, jobs without one come last in either direction.
+  Ordering by completion time returns only finished jobs, which are those in the `completed`, `failed` or `cancelled` state.
 
 * **limit**, int, *default: 1000*
 
@@ -934,28 +943,58 @@ Finds jobs in a queue by id, singleton key, data, or any combination of these. R
 
 * **after**, string
 
-  The id of the last job of the previous page, to read the next page. Rejects if that job no
-  longer exists.
+  The id of the last job of the previous page. Keep `where` and `orderBy` the same on each page.
+  Rejects if the job no longer exists. With `completedOn`, it also rejects if the job has no completion time, which happens when the job was retried or resumed after the previous page.
+
+  A job's start time is set each time a worker fetches it, retries included. Paging by `startedOn` through a queue that workers are fetching from can return a job twice or skip it.
 
 * **db**, object, see notes in `send()`
+
+**Cost**
+
+Each call reads jobs from the queue's table. A [partitioned queue](./queues.md#createqueue-name-queue) has a table of its own. Every other queue's jobs share one table. A read of that whole table reads the jobs of every queue in it.
+
+| Filter or order | Rows read |
+|---|---|
+| No filter, in either creation order | Only the jobs returned, through an index on creation time. |
+| `id` | Only that job, through the primary key. |
+| `state` or `data` | Jobs in creation order through the same index, until `limit` of them match. A filter few jobs match can read the whole table. |
+| Top-level `key` with `queued: true` | Only the queued jobs with that key, through an index. |
+| `singletonKey` in `where` | The whole table. |
+| `orderBy: { completedOn }` | Finished jobs in completion order, through an index on completion time, until `limit` of them match the filters. |
+| `orderBy: { startedOn }` | The whole table, sorted on every page. |
 
 **Examples**
 
 ```js
 // Find by id
-const jobs = await boss.findJobs('my-queue', { id: 'abc-123' })
+const jobs = await boss.findJobs('my-queue', { where: { id: 'abc-123' } })
 
 // Find by singletonKey
-const jobs = await boss.findJobs('my-queue', { key: 'user-123' })
+const jobs = await boss.findJobs('my-queue', { where: { singletonKey: 'user-123' } })
 
 // Find by data
-const jobs = await boss.findJobs('my-queue', { data: { type: 'email' } })
+const jobs = await boss.findJobs('my-queue', { where: { data: { type: 'email' } } })
 
 // Find queued jobs only
 const jobs = await boss.findJobs('my-queue', { key: 'user-123', queued: true })
 
 // At most 100 jobs from a large queue
-const jobs = await boss.findJobs('my-queue', { data: { type: 'email' }, limit: 100 })
+const jobs = await boss.findJobs('my-queue', { where: { data: { type: 'email' } }, limit: 100 })
+
+// Most recently started successful job for one recurring sync
+const [lastRun] = await boss.findJobs('sync', {
+  where: { state: 'completed', data: { schedule: 'hourly' } },
+  orderBy: { startedOn: 'desc' },
+  limit: 1
+})
+
+// The 20 most recent failures
+const failures = await boss.findJobs('my-queue', {
+  where: { state: 'failed' },
+  orderBy: { completedOn: 'desc' },
+  limit: 20
+})
 
 // Every job, 500 at a time
 let after
@@ -967,9 +1006,7 @@ for (;;) {
 
 // Combine filters
 const jobs = await boss.findJobs('my-queue', {
-  key: 'user-123',
-  data: { type: 'email' },
-  queued: true
+  where: { singletonKey: 'user-123', data: { type: 'email' }, state: 'failed' }
 })
 ```
 

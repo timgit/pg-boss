@@ -23,7 +23,10 @@ import {
   fetchResponseSchema,
   flowRequestSchema,
   flowResponseSchema,
+  findJobsSortDirectionSchema,
+  findJobsSortFieldSchema,
   findJobsResponseSchema,
+  findJobsStateSchema,
   getBamStatusResponseSchema,
   getReindexCommandsResponseSchema,
   getBlockedKeysResponseSchema,
@@ -126,13 +129,13 @@ const post = <Schema extends z.ZodTypeAny>(
   response: z.ZodTypeAny,
   args: (body: z.infer<Schema>) => unknown[]
 ): RouteEntry => ({
-    method,
-    httpMethod: 'post',
-    tag,
-    request,
-    response,
-    args: (body: unknown) => args(body as z.infer<Schema>)
-  })
+  method,
+  httpMethod: 'post',
+  tag,
+  request,
+  response,
+  args: (body: unknown) => args(body as z.infer<Schema>)
+})
 
 const get = (
   tag: string,
@@ -240,10 +243,17 @@ const findJobsQuerySchema = z.object({
   queued: z.enum(['true', 'false']).transform((v) => v === 'true').optional(),
   dataKey: z.string().optional(),
   dataValue: z.string().optional(),
+  state: findJobsStateSchema.optional(),
+  orderByField: findJobsSortFieldSchema.optional(),
+  orderByDirection: findJobsSortDirectionSchema.optional(),
   limit: limitQuery,
   after: afterIdQuery
 }).refine((q) => !q.dataValue || q.dataKey, {
   message: 'dataKey is required when dataValue is provided'
+}).refine((q) => (q.orderByField === undefined) === (q.orderByDirection === undefined), {
+  message: 'orderByField and orderByDirection go together'
+}).refine((q) => q.state === undefined || q.queued === undefined, {
+  message: 'state and queued cannot be combined'
 })
 
 const blockedKeysQuerySchema = z.object({
@@ -390,10 +400,20 @@ export const getMethods: RouteEntry[] = [
   get('jobs', 'findJobs', findJobsResponseSchema, findJobsQuerySchema, (q) => {
     const args: unknown[] = [q.name]
     const options: Record<string, unknown> = {}
-    if (q.id) options.id = q.id
-    if (q.key) options.key = q.key
-    if (q.queued !== undefined) options.queued = q.queued
-    if (q.dataKey) options.data = { [q.dataKey as string]: q.dataValue ?? null }
+    // Core rejects where combined with the top-level filters. With a state filter, the other filters go into where.
+    const filters: Record<string, unknown> = {}
+    if (q.id) filters.id = q.id
+    if (q.key) filters[q.state === undefined ? 'key' : 'singletonKey'] = q.key
+    if (q.dataKey) filters.data = { [q.dataKey as string]: q.dataValue ?? null }
+    if (q.state === undefined) {
+      Object.assign(options, filters)
+      if (q.queued !== undefined) options.queued = q.queued
+    } else {
+      options.where = { ...filters, state: q.state }
+    }
+    if (q.orderByField === 'createdOn' || q.orderByField === 'startedOn' || q.orderByField === 'completedOn') {
+      options.orderBy = { [q.orderByField]: q.orderByDirection }
+    }
     if (q.limit !== undefined) options.limit = q.limit
     if (q.after !== undefined) options.after = q.after
     if (Object.keys(options).length > 0) args.push(options)

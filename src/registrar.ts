@@ -6,10 +6,16 @@ import Nurse from './nurse.ts'
 import type Manager from './manager.ts'
 import * as plans from './plans.ts'
 import * as types from './types.ts'
+import { delay } from './tools.ts'
+import Db from './db.ts'
 
 const events = {
   error: 'error'
 }
+
+// How long stop() waits to mark the instance stopped. A database that stopped answering on an open
+// connection never settles the update.
+const STOP_UPDATE_TIMEOUT_MS = 2000
 
 // The constructor options recorded in the registry, so instances sharing a database can be compared.
 // An allowlist on purpose: the table is readable by anything that can read the schema, and an option
@@ -49,6 +55,7 @@ class Registrar extends EventEmitter implements types.EventsMixin {
   #startedOn: Date | null = null
   #nurse = new Nurse()
   #recount: types.ClockTimer | undefined
+  #recounting: Promise<void> | null = null
   #active = false
   #startAttempt = 1
 
@@ -73,35 +80,56 @@ class Registrar extends EventEmitter implements types.EventsMixin {
     this.#nurse.start()
 
     try {
-      await this.#register()
+      await this.#register().catch(err => { this.emit(events.error, err) })
+      this.#timer = this.#config.clock.setInterval(() => { this.#beat() }, this.#config.instanceHeartbeatSeconds! * 1000)
     } catch (err) {
-      this.emit(events.error, err)
+      await this.#deactivate()
+      throw err
     }
-
-    this.#timer = this.#config.clock.setInterval(() => { this.#beat() }, this.#config.instanceHeartbeatSeconds! * 1000)
   }
 
-  async stop () {
-    if (!this.#timer) return
-
+  async #deactivate () {
     this.#active = false
-    this.#config.clock.clearInterval(this.#timer)
-    this.#timer = undefined
+
+    if (this.#timer !== undefined) {
+      this.#config.clock.clearInterval(this.#timer)
+      this.#timer = undefined
+    }
 
     if (this.#recount !== undefined) {
       this.#config.clock.clearTimeout(this.#recount)
       this.#recount = undefined
     }
 
-    await this.#beating
+    // A running recount still has a query to send. The pool can close once this returns.
+    // With no error listener, a failure in either one rejects. The pool still has to close.
+    await Promise.allSettled([this.#recounting, this.#beating])
     this.#nurse.stop()
+  }
+
+  async stop () {
+    if (this.#active) await this.#deactivate()
+    if (this.#startedOn === null) return
+
+    this.#startedOn = null
 
     // Best effort and silent: a stop that cannot reach the database leaves a row that goes quiet
     // after three missed heartbeats, which is the same ending a crash gets, and a host that closed
     // its own adapter before stopping pg-boss should not hear about it.
+    // The signal closes the connection, because the pool cannot end while a query holds it. A custom
+    // adapter has no connection to close. Its query is left behind.
+    const ac = new AbortController()
+    const deadline = delay(STOP_UPDATE_TIMEOUT_MS)
+
     try {
-      await this.#db.executeSql(plans.stopInstance(this.#config.schema), [this.id])
-    } catch {}
+      const sql = plans.stopInstance(this.#config.schema)
+      const update = this.#db instanceof Db
+        ? this.#db.executeSql(sql, [this.id], { signal: ac.signal })
+        : this.#db.executeSql(sql, [this.id])
+      await Promise.race([update, deadline.then(() => { ac.abort() })])
+    } catch {} finally {
+      deadline.abort()
+    }
   }
 
   async getInstances (limit: number, after?: string): Promise<types.Instance[]> {
@@ -149,7 +177,15 @@ class Registrar extends EventEmitter implements types.EventsMixin {
 
     this.#recount = clock.setTimeout(() => {
       this.#recount = undefined
-      this.#countCrashRestarts().catch(err => this.emit(events.error, err))
+      this.#recounting = (async () => {
+        try {
+          await this.#countCrashRestarts()
+        } catch (err) {
+          this.emit(events.error, err)
+        } finally {
+          this.#recounting = null
+        }
+      })()
     }, Math.max(1000, at - clock.now() + 1000))
   }
 

@@ -13,6 +13,21 @@ describe('queues', function () {
     await expect(ctx.boss.deleteQueue(`${ctx.schema}_missing`)).resolves.toBeUndefined()
   })
 
+  it('createQueue() and updateQueue() treat options set to undefined as not set', async function () {
+    ctx.boss = await helper.start({ ...ctx.bossConfig, noDefault: true })
+
+    await ctx.boss.createQueue(ctx.schema, { retryLimit: undefined, deadLetter: undefined, policy: undefined })
+    const created = await ctx.boss.getQueue(ctx.schema)
+    assertTruthy(created)
+    expect(created.policy).toBe('standard')
+
+    await ctx.boss.updateQueue(ctx.schema, { retryLimit: 5, deadLetter: undefined, retryDelay: undefined })
+    const updated = await ctx.boss.getQueue(ctx.schema)
+    expect(updated?.retryLimit).toBe(5)
+
+    await expect(ctx.boss.updateQueue(ctx.schema, { retryLimit: undefined })).rejects.toThrow('no properties found to update')
+  })
+
   it('loads a queue another instance created on its first use', async function () {
     ctx.boss = await helper.start({ ...ctx.bossConfig, noDefault: true })
     const other = await helper.start({ ...ctx.bossConfig, noDefault: true })
@@ -273,6 +288,26 @@ describe('queues', function () {
 
       expect(await ctx.boss!.getQueue(ctx.schema)).toBeNull()
       expect(await tableExists(table)).toBe(false)
+    })
+
+    it('deletes while another partitioned queue is in use', async function () {
+      const table = await partitioned()
+      const other = ctx.schema + '-other'
+      await ctx.boss!.createQueue(other, { partition: true })
+      const otherQueue = await ctx.boss!.getQueue(other)
+      assertTruthy(otherQueue)
+      // What a fetch on the other queue holds while it runs.
+      const release = await holdLock(`LOCK TABLE ${ctx.schema}.${otherQueue.table} IN ROW EXCLUSIVE MODE`)
+
+      try {
+        await ctx.boss!.deleteQueue(ctx.schema)
+        expect(await ctx.boss!.getQueue(ctx.schema)).toBeNull()
+        expect(await tableExists(table)).toBe(false)
+      } finally {
+        await release()
+      }
+
+      expect(await tableExists(otherQueue.table)).toBe(true)
     })
 
     it('gives up when its tables stay locked, and leaves the queue in place', async function () {
