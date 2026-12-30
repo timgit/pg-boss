@@ -22,7 +22,7 @@ interface WorkerOptions<T> {
   name: string
   options: types.WorkOptions
   resolveInterval: (lastFetchCount: number) => number
-  getNextDeferredDelay?: (since: string | null) => Promise<NextDeferredCheck | null>
+  getNextDeferredDelay?: (since: string | null, inclusive?: boolean) => Promise<NextDeferredCheck | null>
   fetch: () => Promise<types.Job<T>[]>
   onFetch: (jobs: types.Job<T>[]) => Promise<void>
   onError: (err: any) => void
@@ -38,7 +38,7 @@ class Worker<T = unknown> {
   readonly onFetch: (jobs: types.Job<T>[]) => Promise<void>
   readonly onError: (err: any) => void
   readonly resolveInterval: (lastFetchCount: number) => number
-  readonly getNextDeferredDelay?: (since: string | null) => Promise<NextDeferredCheck | null>
+  readonly getNextDeferredDelay?: (since: string | null, inclusive?: boolean) => Promise<NextDeferredCheck | null>
   readonly clock: types.Clock
 
   jobs: types.Job<T>[] = []
@@ -69,8 +69,8 @@ class Worker<T = unknown> {
   private loopDelayPromise: AbortablePromise<void> | null = null
   private deferredTimer: types.ClockTimer | null = null
   private deferredDueAt: number | null = null
+  // Database time the next lookup of due jobs starts from. Null until the first lookup.
   private deferredSince: string | null = null
-  private lastFetchHadJobs = false
   private lastFetchFailed = false
   private beenNotified = false
   private runPromise: Promise<void> | null = null
@@ -108,28 +108,17 @@ class Worker<T = unknown> {
       let hadJobs = false
       let nextDueDelay: number | null = null
       let fetched = false
-      let checkedBeforeFetch = false
-      let preCheckNow: string | null = null
 
       this.beenNotified = false
       this.clearDeferredTimer()
 
-      // Check future jobs before an initial or idle fetch so a job that crosses job_now() between
-      // fetch() and a post-fetch lookup still wakes on time. Skip right after a failed fetch so a
-      // broken connection is not queried twice per poll.
-      if (!this.stopping && !this.lastFetchFailed && this.getNextDeferredDelay && (this.deferredSince === null || !this.lastFetchHadJobs)) {
+      // The first lookup only sets where the next one starts. Every later round fetches first, because
+      // a job that comes due after an empty fetch is found by the lookup that follows. Skipped after a
+      // failed fetch, which keeps a broken connection to one query per poll.
+      if (!this.stopping && !this.lastFetchFailed && this.getNextDeferredDelay && this.deferredSince === null) {
         try {
           const check = await this.getNextDeferredDelay(null)
-          if (check) {
-            checkedBeforeFetch = true
-            preCheckNow = check.now
-            if (check.delayMs !== null) {
-              this.notifyDeferred(check.delayMs)
-            }
-            if (this.deferredSince === null) {
-              this.deferredSince = check.now
-            }
-          }
+          if (check) this.deferredSince = check.now
         } catch (err: any) {
           this.reportError(err, `Queue: ${this.name}, Worker: ${this.id}, next deferred job lookup`)
         }
@@ -156,17 +145,9 @@ class Worker<T = unknown> {
 
         fetched = true
         this.lastFetchFailed = false
-        this.lastFetchHadJobs = hadJobs
       } catch (err: any) {
         this.lastFetchFailed = true
         this.reportError(err, `Queue: ${this.name}, Worker: ${this.id}`)
-      }
-
-      if (fetched && !hadJobs && checkedBeforeFetch) {
-        // Advance the watermark on an idle round so unclaimable due jobs from before this check
-        // do not pin the watermark. Non-empty rounds keep the earlier watermark so a job that
-        // arrived alongside a retried sibling is still picked up right away.
-        this.deferredSince = preCheckNow
       }
 
       if (
@@ -174,14 +155,16 @@ class Worker<T = unknown> {
         !this.stopping &&
         !this.beenNotified &&
         this.getNextDeferredDelay &&
-        (this.resolveInterval(fetchedCount) - (Date.now() - started)) > MIN_SLEEP_MS &&
-        (hadJobs || !checkedBeforeFetch)
+        (this.resolveInterval(fetchedCount) - (Date.now() - started)) > MIN_SLEEP_MS
       ) {
         try {
-          const check = await this.getNextDeferredDelay(this.deferredSince)
+          const check = await this.getNextDeferredDelay(this.deferredSince, hadJobs)
           if (check) {
             nextDueDelay = check.delayMs
             const dueNow = check.delayMs !== null && check.delayMs <= 0
+            // Kept while batches come back and more jobs are due, because the next fetch may take only
+            // one of them. Moved after an empty fetch, and the next lookup then leaves out jobs due at
+            // that exact time. A due job the worker can't claim gets one more fetch and not a loop.
             if (!hadJobs || !dueNow) {
               this.deferredSince = check.now
             }

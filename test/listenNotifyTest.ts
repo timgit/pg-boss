@@ -670,6 +670,34 @@ helper.describeListenNotify('listen/notify deferred wake-up', function () {
     await vi.waitFor(() => expect(processed).toEqual([1, 2]), { timeout: 5000 })
   })
 
+  it('a notify worker does not fetch in a loop for a job it cannot claim while a test clock stands still', async function () {
+    const clock = new TestClock(Date.parse('2026-01-01T12:00:00Z'))
+    ctx.boss = await helper.start({ ...ctx.bossConfig, useListenNotify: true, noDefault: true, clock })
+    const queue = ctx.schema
+    await ctx.boss.createQueue(queue, { policy: 'key_strict_fifo', notify: true })
+
+    // The second job is due now and waits behind the first, which failed and holds the key.
+    const processed: number[] = []
+    await ctx.boss.send(queue, { n: 1 }, { singletonKey: 'A', retryLimit: 0 })
+    await clock.tick(1000)
+    await ctx.boss.send(queue, { n: 2 }, { singletonKey: 'A', retryLimit: 0 })
+    await delay(250)
+
+    const executeSql = vi.spyOn(ctx.boss.getDb(), 'executeSql')
+    await ctx.boss.work<{ n: number }>(queue, { pollingIntervalSeconds: 30, notifyPollingIntervalSeconds: 30 }, async ([job]) => {
+      processed.push(job.data.n)
+      throw new Error('hold the key')
+    })
+    await delay(500)
+
+    const fetches = executeSql.mock.calls.filter(([text]) => /SKIP LOCKED/.test(text) && /started_on/.test(text)).length
+    executeSql.mockRestore()
+
+    expect(processed).toEqual([1])
+    expect(fetches).toBeGreaterThan(0)
+    expect(fetches).toBeLessThanOrEqual(4)
+  })
+
   it('runs a lower-priority ready job promptly after a higher-priority job retries with no delay', async function () {
     ctx.boss = await helper.start({ ...ctx.bossConfig, useListenNotify: true, noDefault: true })
     const queue = ctx.schema

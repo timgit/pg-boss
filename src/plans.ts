@@ -1323,19 +1323,17 @@ export function notifyQueue (schema: string, name: string): string {
 }
 
 // Earliest start_after among unblocked queued jobs on a notify-enabled queue, as ms from job_now(),
-// alongside job_now() formatted at microsecond precision as a watermark for the next lookup. With
-// `since`, $1 holds that watermark and jobs that came due at or after it count too, such as retries
-// with no delay, multiple deferred jobs that came due during a handler, or a job whose sibling
-// deleted itself. Without `since`, only future jobs count, which keeps a worker from looping on a
-// due job it cannot claim.
+// with job_now() as microsecond text for the next lookup to start from. With `since`, $1 holds that
+// text and jobs that came due after it count too. `inclusive` adds jobs due at that exact time, such
+// as a retry with no delay under a test clock nobody advances. Without `since`, only future jobs count.
 //
 // Two single-state LIMIT 1 probes keep exact prefix equality on job_i14
 // (name, state, blocked, start_after). Each probe reads the first matching index entry, which keeps
 // the lookup cheap on a large deferred backlog. Computing the delta in SQL avoids clock skew between
 // Postgres and the worker.
-export function nextDeferredStartAfter (schema: string, table: string, name: string, since = false): string {
+export function nextDeferredStartAfter (schema: string, table: string, name: string, since = false, inclusive = false): string {
   const due = since
-    ? '>= $1::timestamptz'
+    ? `${inclusive ? '>=' : '>'} $1::timestamptz`
     : `> ${schema}.job_now()`
 
   return `

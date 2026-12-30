@@ -230,6 +230,40 @@ describe('worker', function () {
     expect(errors).toEqual(['lookup refused (Queue: queue, Worker: worker-id, next deferred job lookup)'])
   })
 
+  it('reports a failed lookup after a fetch and keeps polling', async function () {
+    const clock = new TestClock(Date.parse('2026-01-01T12:00:00Z'))
+    const errors: string[] = []
+    let fetches = 0
+    let lookups = 0
+
+    const worker = new Worker<unknown>({
+      id: 'worker-id',
+      workId: 'work-id',
+      name: 'queue',
+      options: {},
+      resolveInterval: () => 60_000,
+      getNextDeferredDelay: async () => {
+        if (++lookups === 2) throw new Error('lookup refused')
+        return { delayMs: null, now: new Date(clock.now()).toISOString() }
+      },
+      fetch: async () => {
+        fetches++
+        return []
+      },
+      onFetch: async () => {},
+      onError: (err: any) => { errors.push(err.message) },
+      clock
+    })
+
+    worker.start()
+    await clock.tick(100)
+    await clock.tick(60_000)
+    await worker.stop()
+
+    expect(fetches).toBe(2)
+    expect(errors).toEqual(['lookup refused (Queue: queue, Worker: worker-id, next deferred job lookup)'])
+  })
+
   it('skips the next deferred job lookup after a failed fetch', async function () {
     const clock = new TestClock(Date.parse('2026-01-01T12:00:00Z'))
     const errors: string[] = []
@@ -258,18 +292,18 @@ describe('worker', function () {
     worker.start()
     await clock.tick(100)
     expect(fetches).toBe(1)
-    expect(lookups).toBe(1)
+    // One before the first fetch and one after it.
+    expect(lookups).toBe(2)
 
-    // Wake to trigger a failing fetch. Round 2's pre-fetch runs before fetch() fails; after the
-    // failure, neither round 2's post-fetch nor round 3's pre-fetch may run while backing off.
+    // Wake to trigger a failing fetch. No lookup follows it, in this round or the next.
     worker.notify()
     await clock.tick(100)
     expect(fetches).toBe(2)
-    const lookupsAfterFailure = lookups
+    expect(lookups).toBe(2)
 
     await clock.tick(60_000)
     expect(fetches).toBe(3)
-    expect(lookups).toBe(lookupsAfterFailure)
+    expect(lookups).toBe(2)
 
     await worker.stop()
 
@@ -279,7 +313,7 @@ describe('worker', function () {
     ])
   })
 
-  it('wakes for a deferred job that becomes due between pre-fetch lookup and empty fetch', async function () {
+  it('wakes for a deferred job that becomes due between the first lookup and an empty fetch', async function () {
     const start = Date.parse('2026-01-01T12:00:00Z')
     const clock = new TestClock(start)
     let dbNow = start
@@ -326,6 +360,41 @@ describe('worker', function () {
     await worker.stop()
   })
 
+  it('fetches before it looks up due jobs once the first round is done', async function () {
+    const clock = new TestClock(Date.parse('2026-01-01T12:00:00Z'))
+    const calls: string[] = []
+
+    const worker = new Worker<number>({
+      id: 'worker-id',
+      workId: 'work-id',
+      name: 'queue',
+      options: {},
+      resolveInterval: () => 30_000,
+      getNextDeferredDelay: async () => {
+        calls.push('lookup')
+        return { delayMs: null, now: new Date(clock.now()).toISOString() }
+      },
+      fetch: async () => {
+        calls.push('fetch')
+        return []
+      },
+      onFetch: async () => {},
+      onError: () => {},
+      clock
+    })
+
+    worker.start()
+    await clock.tick(100)
+    expect(calls).toEqual(['lookup', 'fetch', 'lookup'])
+
+    calls.length = 0
+    worker.notify()
+    await clock.tick(100)
+    expect(calls).toEqual(['fetch', 'lookup'])
+
+    await worker.stop()
+  })
+
   it('advances the watermark on an empty fetch so an unclaimable due job does not hot-loop', async function () {
     const start = Date.parse('2026-01-01T12:00:00Z')
     const clock = new TestClock(start)
@@ -340,8 +409,9 @@ describe('worker', function () {
       name: 'queue',
       options: {},
       resolveInterval: () => 30_000,
-      getNextDeferredDelay: async (since) => {
-        const matches = since === null ? unclaimableDueAt > dbNow : unclaimableDueAt >= Date.parse(since)
+      getNextDeferredDelay: async (since, inclusive) => {
+        const from = since === null ? dbNow : Date.parse(since)
+        const matches = inclusive ? unclaimableDueAt >= from : unclaimableDueAt > from
         return {
           delayMs: matches ? unclaimableDueAt - dbNow : null,
           now: new Date(dbNow).toISOString()
@@ -478,9 +548,10 @@ describe('worker', function () {
         name: 'q',
         options: {},
         resolveInterval: () => BACKSTOP_MS,
-        getNextDeferredDelay: async (since) => {
+        getNextDeferredDelay: async (since, inclusive) => {
           const now = dbNow()
-          const candidates = jobs.filter(j => since === null ? j.dueAt > now : j.dueAt >= Date.parse(since))
+          const from = since === null ? now : Date.parse(since)
+          const candidates = jobs.filter(j => inclusive ? j.dueAt >= from : j.dueAt > from)
           if (!candidates.length) return { delayMs: null, now: new Date(now).toISOString() }
           const earliest = Math.min(...candidates.map(j => j.dueAt))
           return { delayMs: earliest - now, now: new Date(now).toISOString() }
