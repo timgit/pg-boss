@@ -1377,10 +1377,9 @@ export function getDeadLetterReferrer (schema: string) {
 // a queue already gone is left alone. The table's BAM commands that have not completed go with it: run
 // against a dropped table they would fail on every poll, and hold the commands queued after them on
 // that table.
-export function deleteQueueBody (schema: string, name: string, partitioned = false) {
-  if (!partitioned) return `SELECT ${schema}.delete_queue('${name}')`
-
-  return `
+export function deleteQueue (schema: string, name: string, noAdvisoryLocks?: boolean, partitioned = false) {
+  const sql = partitioned
+    ? `
       DO $$
       DECLARE
         v_table text;
@@ -1402,40 +1401,9 @@ export function deleteQueueBody (schema: string, name: string, partitioned = fal
         END IF;
       END $$
     `
-}
+    : `SELECT ${schema}.delete_queue('${name}')`
 
-export function deleteQueue (schema: string, name: string, noAdvisoryLocks?: boolean, partitioned = false) {
-  return locked(schema, deleteQueueBody(schema, name, partitioned), 'delete-queue', noAdvisoryLocks)
-}
-
-export function lockTable (schema: string, table: string, nowait = false): string {
-  return `LOCK TABLE ${schema}.${table} IN ACCESS EXCLUSIVE MODE${nowait ? ' NOWAIT' : ''}`
-}
-
-export function lockQueueTable (schema: string, name: string, nowait = false): string {
-  const mode = nowait ? 'ACCESS EXCLUSIVE MODE NOWAIT' : 'ACCESS EXCLUSIVE MODE'
-  return `
-    DO $$
-    DECLARE
-      v_table text;
-      v_partition bool;
-    BEGIN
-      SELECT table_name, partition FROM ${schema}.queue WHERE name = ${sqlLiteral(name)} INTO v_table, v_partition;
-      IF v_partition AND to_regclass(format('${schema}.%I', v_table)) IS NOT NULL THEN
-        EXECUTE format('LOCK TABLE ${schema}.%I IN ${mode}', v_table);
-      END IF;
-    END $$
-  `
-}
-
-export function getExistingQueueTable (schema: string): string {
-  return `
-    SELECT table_name AS "table"
-    FROM ${schema}.queue
-    WHERE name = $1
-      AND partition
-      AND to_regclass(format('${schema}.%I', table_name)) IS NOT NULL
-  `
+  return locked(schema, sql, 'delete-queue', noAdvisoryLocks)
 }
 
 function createPrimaryKeyJob (schema: string) {
@@ -1942,12 +1910,11 @@ export function deleteJobsById (schema: string, table: string, attempts?: Attemp
       WHERE name = $1
         AND id = ANY($2::uuid[])
         ${attempts ? attemptFence(3, attempts) : ''}
-      RETURNING id, state, completed_on, blocking
+      RETURNING id, state, completed_on
     )
     SELECT COUNT(*), COALESCE(array_agg(id), '{}'::uuid[]) AS ids,
       (COUNT(*) FILTER (WHERE state IN ('${JOB_STATES.completed}', '${JOB_STATES.cancelled}')
-        AND completed_on <= ${retainedOn(schema)}))::int AS retained,
-      COALESCE(array_agg(id) FILTER (WHERE blocking AND state = '${JOB_STATES.completed}'), '{}'::uuid[]) AS "blockingIds"
+        AND completed_on <= ${retainedOn(schema)}))::int AS retained
     FROM results
   `
 }
@@ -4400,28 +4367,6 @@ export function completeJobsDistributed (schema: string, table: string, includeQ
   `
 }
 
-export function getDependentChildQueues (schema: string): string {
-  return `
-    SELECT DISTINCT child_name AS "childName"
-    FROM ${schema}.job_dependency
-    WHERE parent_name = $1
-      AND parent_id = ANY($2::uuid[])
-  `
-}
-
-export function getBlockingParentIds (schema: string, table: string, after?: boolean): string {
-  return `
-    SELECT id
-    FROM ${schema}.${table}
-    WHERE name = $1
-      AND blocking
-      AND state = '${JOB_STATES.completed}'
-      ${after ? 'AND id > $2::uuid' : ''}
-    ORDER BY id
-    LIMIT ${FLOW_BATCH_SIZE}
-  `
-}
-
 // Decrement pending_dependencies for children of the given completed parent jobs, unblocking
 // any that reach zero. Only the final UPDATE mutates job, so this is a single mutation acceptable
 // to CockroachDB. Used by the distributed flow resolver path. $1 is the parent queue name, $2 the
@@ -4461,7 +4406,8 @@ export function getFlowParentQueues (schema: string): string {
 // parents' dependency rows. The statement opens only the tables it names and never every partition
 // through job. $n holds the queue names in the nth table. A parent with no dependency rows left is
 // released by maintenance (clearEdgelessBlocking).
-export function getQueuesToResolve (schema: string, groups: Array<{ table: string, names: string[] }>): SqlQuery {
+// With `ids`, only those parents, for a delete that is about to remove them.
+export function getQueuesToResolve (schema: string, groups: Array<{ table: string, names: string[] }>, ids?: string[]): SqlQuery {
   return {
     text: groups.map((group, i) => `(
       SELECT DISTINCT p.name, d.child_name AS "childName"
@@ -4471,8 +4417,9 @@ export function getQueuesToResolve (schema: string, groups: Array<{ table: strin
       WHERE p.blocking
         AND p.state = '${JOB_STATES.completed}'
         AND p.name = ANY($${i + 1}::text[])
+        ${ids ? `AND p.id = ANY($${groups.length + 1}::uuid[])` : ''}
     )`).join(' UNION ALL '),
-    values: groups.map(group => group.names)
+    values: ids ? [...groups.map(group => group.names), ids] : groups.map(group => group.names)
   }
 }
 
@@ -4515,8 +4462,8 @@ export function clearEdgelessBlocking (schema: string, table: string): string {
 // that reach zero, and clears `blocking` on the resolved parents so they leave the job_i9 index
 // and are never reprocessed. $1 is the chunk of queue names (for partition pruning), $2 the queue
 // names of their children (see lockedChildrenCte and childrenListed). Returns the number of parents
-// resolved so the caller can loop until a batch drains.
-export function resolveFlowJobs (schema: string, table: string, names: string[], childNames: string[]): SqlQuery {
+// resolved so the caller can loop until a batch drains. `ids` limits it to those parents.
+export function resolveFlowJobs (schema: string, table: string, names: string[], childNames: string[], ids?: string[]): SqlQuery {
   return {
     text: `
     WITH locked_parents AS (
@@ -4525,6 +4472,7 @@ export function resolveFlowJobs (schema: string, table: string, names: string[],
       WHERE j.blocking
         AND j.state = '${JOB_STATES.completed}'
         AND j.name = ANY($1::text[])
+        ${ids ? 'AND j.id = ANY($3::uuid[])' : ''}
         AND ${childrenListed(schema, 'j', '$2')}
       ORDER BY j.name, j.id
       FOR UPDATE OF j SKIP LOCKED
@@ -4552,7 +4500,7 @@ export function resolveFlowJobs (schema: string, table: string, names: string[],
     )
     SELECT COUNT(*)::int AS resolved FROM cleared
   `,
-    values: [names, childNames]
+    values: ids ? [names, childNames, ids] : [names, childNames]
   }
 }
 
@@ -4560,7 +4508,7 @@ export function resolveFlowJobs (schema: string, table: string, names: string[],
 // parents without mutating, so the caller can run the single-mutation decrementDependents() and
 // clearBlocking() separately within one transaction. $1 is the chunk of queue names, $2 the queue
 // names of their children (see childrenListed); SKIP LOCKED is omitted under noSkipLocked.
-export function selectBlockingParents (schema: string, table: string, names: string[], childNames: string[], noSkipLocked?: boolean): SqlQuery {
+export function selectBlockingParents (schema: string, table: string, names: string[], childNames: string[], noSkipLocked?: boolean, ids?: string[]): SqlQuery {
   return {
     text: `
       SELECT j.name, j.id
@@ -4568,12 +4516,13 @@ export function selectBlockingParents (schema: string, table: string, names: str
       WHERE j.blocking
         AND j.state = '${JOB_STATES.completed}'
         AND j.name = ANY($1::text[])
+        ${ids ? 'AND j.id = ANY($3::uuid[])' : ''}
         AND ${childrenListed(schema, 'j', '$2')}
       ORDER BY j.name, j.id
       FOR UPDATE${noSkipLocked ? '' : ' SKIP LOCKED'}
       LIMIT ${FLOW_BATCH_SIZE}
     `,
-    values: [names, childNames]
+    values: ids ? [names, childNames, ids] : [names, childNames]
   }
 }
 
@@ -4907,12 +4856,14 @@ export function deleteQueuedJobs (schema: string, table: string, name: string, o
   return deleteJobsBatch(schema, table, name, `state < '${JOB_STATES.active}'`, options)
 }
 
+// deleteStoredJobs() releases the children of the queue's completed parents first. A parent that
+// completes during the walk stays for the flow resolver, as in deletion().
 export function deleteStoredJobs (schema: string, table: string, name: string, options: WalkBatchOptions = {}): string {
-  return deleteJobsBatch(schema, table, name, `state > '${JOB_STATES.active}'`, { ...options, releaseDependents: true })
+  return deleteJobsBatch(schema, table, name, `state > '${JOB_STATES.active}' AND NOT (blocking AND state = '${JOB_STATES.completed}')`, options)
 }
 
 export function deleteAllJobs (schema: string, table: string, name: string, options: WalkBatchOptions = {}): string {
-  return deleteJobsBatch(schema, table, name, 'true', { ...options, releaseDependents: true })
+  return deleteJobsBatch(schema, table, name, 'true', options)
 }
 
 // A walk batch's key, its size, and the backend, which decides how the batch is bounded.
@@ -4954,8 +4905,8 @@ function walkBatchBound (column: string, keys: string, batchSize: number, backen
 //
 // Literals rather than bind parameters, since deletion() wraps the statement in a multi-statement
 // transaction. The result row is told apart from the advisory lock's by "walkCursor".
-function deleteJobsBatch (schema: string, table: string, name: string, predicate: string, options: WalkBatchOptions & { retainedBefore?: number, releaseDependents?: boolean }): string {
-  const { after, batchSize = DELETION_BATCH_SIZE, retainedBefore, releaseDependents, backend } = options
+function deleteJobsBatch (schema: string, table: string, name: string, predicate: string, options: WalkBatchOptions & { retainedBefore?: number }): string {
+  const { after, batchSize = DELETION_BATCH_SIZE, retainedBefore, backend } = options
   const queue = sqlLiteral(name)
   const cursor = after ? `AND id > ${sqlLiteral(after)}::uuid` : ''
   const range = `name = ${queue} ${cursor}
@@ -4976,15 +4927,12 @@ function deleteJobsBatch (schema: string, table: string, name: string, predicate
       DELETE FROM ${schema}.${table}
       WHERE ${range}
         AND ${predicate}
-      RETURNING ${releaseDependents ? 'id, state, completed_on, blocking' : 'state, completed_on'}
+      RETURNING state, completed_on
     )
     SELECT
       (SELECT id FROM edge) AS "walkCursor",
       (SELECT count(*) FROM removed)::int AS deleted,
-      (SELECT count(*) FROM removed WHERE ${held})::int AS "deletedRetained"${releaseDependents
-        ? `,
-      COALESCE((SELECT array_agg(id) FROM removed WHERE blocking AND state = '${JOB_STATES.completed}'), '{}'::uuid[]) AS "blockingIds"`
-        : ''}${retainedBefore !== undefined
+      (SELECT count(*) FROM removed WHERE ${held})::int AS "deletedRetained"${retainedBefore !== undefined
         ? `,
       ((SELECT count(*) FROM ${schema}.${table} WHERE ${range} AND ${before})
         - (SELECT count(*) FROM removed WHERE ${before}))::int AS retained`
@@ -5844,7 +5792,7 @@ export function advisoryLockKey (schema: string, key?: string) {
   return `('x' || encode(sha224((current_database() || '.pgboss.${normalizeSchemaName(schema)}${key || ''}')::bytea), 'hex'))::bit(64)::bigint`
 }
 
-export function advisoryLock (schema: string, key?: string) {
+function advisoryLock (schema: string, key?: string) {
   return `SELECT pg_advisory_xact_lock(${advisoryLockKey(schema, key)})`
 }
 
