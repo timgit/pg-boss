@@ -272,6 +272,11 @@ describe('rrule', function () {
     expect(() => assertRrule('FREQ=DAILY;X-FOO=a=b;BYHOUR=9', 'UTC')).not.toThrow()
   })
 
+  it('keeps evaluating a stored rule with a second "="', function () {
+    const day = occurrencesInWindow('FREQ=DAILY;BYHOUR=9=17', new Date('2026-01-01T00:00:00Z'), new Date('2026-01-02T00:00:00Z'), 'UTC')
+    expect(day).toEqual([new Date('2026-01-01T09:00:00Z')])
+  })
+
   it('rejects a repeated part instead of evaluating the last one', function () {
     // A second BYHOUR replaces the first rather than widening it, so this is a schedule that skips
     // the morning without a word.
