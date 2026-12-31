@@ -3645,7 +3645,10 @@ function keyIsFree (schema: string, table: string, from: string, holders: Array<
 // "retained" is how many of the resumed jobs the queue's retained_count held, read from the
 // completed_on each had before the update, which the caller takes off it with reduceRetainedCount.
 // The next monitor pass then counts them among the live jobs.
-export function resumeJobs (schema: string, table: string) {
+//
+// When `notify` is set, one NOTIFY commits with the update, as in insertJobs. The final WHERE
+// references the `notified` CTE, which makes Postgres evaluate it.
+export function resumeJobs (schema: string, table: string, notify = false) {
   const keyFree = keyIsFree(schema, table, JOB_STATES.cancelled, [
     [QUEUE_POLICIES.short, `k.state = '${JOB_STATES.created}'`],
     [QUEUE_POLICIES.stately, `k.state = '${JOB_STATES.created}'`],
@@ -3672,10 +3675,11 @@ export function resumeJobs (schema: string, table: string) {
       WHERE j.name = $1
         AND j.id = r.id
         AND j.state = '${JOB_STATES.cancelled}'
-      RETURNING r.completed_on
-    )
+      RETURNING r.completed_on, j.start_after, j.blocked
+    )${notify ? `, ${notifyRequeued(schema)}` : ''}
     SELECT COUNT(*), (COUNT(*) FILTER (WHERE completed_on <= ${retainedOn(schema)}))::int AS retained
     FROM results
+    ${notify ? 'WHERE (SELECT count(*) FROM notified) >= 0' : ''}
   `
 }
 
@@ -3889,6 +3893,29 @@ function notifyPayload (schema: string, name: string, startAfter: string): strin
 // bool_or() is null, which sends nothing.
 function notifyDue (schema: string, startAfter: string): string {
   return `bool_or(${startAfter} <= ${schema}.job_now() + ${NOTIFY_DEFERRED_CUTOFF})`
+}
+
+// The NOTIFY for the jobs retryJobs() and resumeJobs() put back in queue $1, read from their
+// `results` CTE. A blocked job sends none, because no worker can fetch it yet.
+function notifyRequeued (schema: string): string {
+  return `notified AS (
+      SELECT pg_notify(${notifyChannelSql(schema)}, ${notifyPayload(schema, '$1::text', 'start_after')})
+      FROM results
+      WHERE NOT blocked
+      HAVING ${notifyDue(schema, 'start_after')}
+    )`
+}
+
+// One NOTIFY for each notify-enabled queue that a redrive put jobs in, read from its `ins` CTE. A
+// redrive can fan out to many queues. Their `notify` is read from the queue table, as their other
+// settings are. A redriven job can always run at once, and its payload is the bare queue name.
+function notifyRedriven (schema: string): string {
+  return `notified AS (
+      SELECT pg_notify(${notifyChannelSql(schema)}, q.name)
+      FROM ${schema}.queue q
+      WHERE q.notify
+        AND q.name IN (SELECT name FROM ins)
+    )`
 }
 export function insertJobs (schema: string, { table, name, returnId = true, notify = false, slots = false, upsertByKey = false, minDelay }: InsertJobsOptions) {
   // When notify is enabled we always RETURN start_after so the wrapper below can gate
@@ -4862,7 +4889,9 @@ function redriveConflictSet (schema: string): string {
 // re-created: a data-modifying CTE cannot see the others' writes, so there is no other way to tell
 // within one statement. `candidates` is referenced more than once and is FOR UPDATE, so it is
 // materialized, and each row keeps the one id it was given.
-export function redriveJobs (schema: string, table: string): string {
+//
+// When `notify` is set, the workers of the destination queues are woken (see notifyRedriven).
+export function redriveJobs (schema: string, table: string, notify = false): string {
   return `
     WITH candidates AS (
       SELECT j.id, gen_random_uuid() AS new_id
@@ -4881,7 +4910,7 @@ export function redriveJobs (schema: string, table: string): string {
         JOIN ${schema}.queue q ON q.name = COALESCE($2, m.source_name)
       ORDER BY m.created_on, m.id
       ON CONFLICT DO NOTHING
-      RETURNING id
+      RETURNING id, name
     ),
     settled AS (
       SELECT c.id, (i.id IS NOT NULL) AS inserted
@@ -4912,8 +4941,9 @@ export function redriveJobs (schema: string, table: string): string {
         AND NOT s.inserted
         AND q.name = COALESCE($2, j.source_name)
         AND ${redriveConflictFailable(schema, table, 'm.name = $1 AND m.id IN (SELECT id FROM settled WHERE NOT inserted)')}
-    )
+    )${notify ? `, ${notifyRedriven(schema)}` : ''}
     SELECT count(*)::int AS moved FROM ins
+    ${notify ? 'WHERE (SELECT count(*) FROM notified) >= 0' : ''}
   `
 }
 
@@ -4941,9 +4971,10 @@ export function selectRedriveCandidates (schema: string, table: string): string 
 }
 
 // $1 candidate ids, $2 destination override, $3 the new id for each candidate, in the same order,
-// $4 the dead letter queue. Returns the new ids of the jobs that were re-created.
-export function insertRedrivenJobs (schema: string, table: string): string {
-  return `
+// $4 the dead letter queue. Returns the new ids of the jobs that were re-created. `notify` works as
+// it does in redriveJobs.
+export function insertRedrivenJobs (schema: string, table: string, notify = false): string {
+  const insert = `
     INSERT INTO ${schema}.job ${REDRIVE_INSERT_COLUMNS}
     SELECT ${redriveInsertValues(schema, 'p.new_id', '$2')}
     FROM unnest($1::uuid[], $3::uuid[]) AS p (id, new_id)
@@ -4951,7 +4982,19 @@ export function insertRedrivenJobs (schema: string, table: string): string {
       JOIN ${schema}.queue q ON q.name = COALESCE($2, m.source_name)
     ORDER BY m.created_on, m.id
     ON CONFLICT DO NOTHING
-    RETURNING id
+    RETURNING id, name
+  `
+
+  if (!notify) {
+    return insert
+  }
+
+  return `
+    WITH ins AS (
+      ${insert}
+    ),
+    ${notifyRedriven(schema)}
+    SELECT id FROM ins WHERE (SELECT count(*) FROM notified) >= 0
   `
 }
 
@@ -5149,8 +5192,9 @@ export function reduceRetainedCount (schema: string): string {
   `
 }
 
-// start_after moves up to now, as in resumeJobs, and keep_until moves with it.
-export function retryJobs (schema: string, table: string) {
+// start_after moves up to now, as in resumeJobs, and keep_until moves with it. `notify` also works
+// as it does there.
+export function retryJobs (schema: string, table: string, notify = false) {
   const keyFree = keyIsFree(schema, table, JOB_STATES.failed, [
     [QUEUE_POLICIES.stately, `k.state = '${JOB_STATES.retry}'`],
     [QUEUE_POLICIES.exclusive, `k.state <= '${JOB_STATES.active}'`]
@@ -5168,9 +5212,10 @@ export function retryJobs (schema: string, table: string) {
         AND j.id = ANY($2::uuid[])
         AND j.state = '${JOB_STATES.failed}'
         AND ${keyFree}
-      RETURNING 1
-    )
+      RETURNING j.start_after, j.blocked
+    )${notify ? `, ${notifyRequeued(schema)}` : ''}
     SELECT COUNT(*) from results
+    ${notify ? 'WHERE (SELECT count(*) FROM notified) >= 0' : ''}
   `
 }
 

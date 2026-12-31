@@ -609,7 +609,7 @@ const { app, boss } = await createProxyService({
 - Return `true` to let the call through. `false` refuses it with `403 Forbidden`. `{ status, message }` refuses it with that status. Anything else, including returning nothing, refuses the call with `403`.
 - The refusal keeps any headers you set on the context before returning, such as `WWW-Authenticate`.
 - `/meta` is authorized as the method `meta`. Requests for the root page, the docs and the OpenAPI spec don't reach `authorize`, because they aren't API routes.
-- An `authorize` hook that throws answers `500`. The response includes the message only when `exposeErrors` is on. An `HTTPException` below `500` keeps its status and message in every case.
+- An `authorize` hook that throws answers `500`. The response includes the message only when `exposeErrors` is on. An `HTTPException` below `500` keeps its status and message whether or not `exposeErrors` is on.
 - A request for a method removed by `routes.allow` or `routes.deny` answers `404` before `authorize` is called, because the method has no route.
 
 ### Mounting several services

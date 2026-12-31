@@ -13,6 +13,17 @@ describe('copyText on plain HTTP', () => {
     vi.unstubAllGlobals()
   })
 
+  it('gives focus back to the button that was pressed', async () => {
+    const button = document.createElement('button')
+    document.body.append(button)
+    button.focus()
+    document.execCommand = vi.fn(() => document.activeElement instanceof HTMLTextAreaElement)
+
+    await copyText('value')
+    expect(document.activeElement).toBe(button)
+    button.remove()
+  })
+
   it('rejects when the browser refuses to copy', async () => {
     document.execCommand = vi.fn(() => false)
 

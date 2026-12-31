@@ -507,7 +507,7 @@ class Manager extends EventEmitter implements types.EventsMixin {
     }
   }
 
-  async #trackJobsFailed<T> (name: string, jobs: types.Job<T>[], err: Error): Promise<void> {
+  async #trackJobsFailed<T> (name: string, jobs: types.Job<T>[], err?: Error): Promise<void> {
     const spy = this.config.__test__enableSpies ? this.#spies.get(name) : undefined
     if (!spy) return
 
@@ -522,24 +522,17 @@ class Manager extends EventEmitter implements types.EventsMixin {
     for (const job of jobs) {
       const persisted = await this.getJobById<object>(name, job.id)
       if (persisted?.state === 'failed') {
-        spy.addJob(job.id, name, job.data as object, 'failed', persisted.output ?? { message: err?.message, stack: err?.stack })
+        spy.addJob(job.id, name, job.data as object, 'failed', persisted.output ?? (err && { message: err.message, stack: err.stack }))
       }
       // 'retry' / 'created' (retries remaining) have no terminal spy state, so they are skipped.
     }
   }
 
-  #trackJobsSettled<T> (
-    name: string,
-    completed: { job: types.Job<T>, output: unknown }[],
-    failed: { job: types.Job<T>, output: unknown }[]
-  ): void {
+  #trackJobsCompletedWithOutputs<T> (name: string, completed: { job: types.Job<T>, output: unknown }[]): void {
     const spy = this.config.__test__enableSpies ? this.#spies.get(name) : undefined
     if (!spy) return
     for (const { job, output } of completed) {
       spy.addJob(job.id, name, job.data as object, 'completed', output as object)
-    }
-    for (const { job, output } of failed) {
-      spy.addJob(job.id, name, job.data as object, 'failed', stringify(output) as object)
     }
   }
 
@@ -566,16 +559,15 @@ class Manager extends EventEmitter implements types.EventsMixin {
   // (each output carried per-id via a JSON recordset), so batch size never drives the statement
   // count. Any batch job the handler omits (or returns with an invalid shape) is failed with a
   // descriptive error so it retries / dead-letters per queue config.
-  // Resolves with the error the whole batch was failed with, or undefined.
-  async #settlePerJob<T> (name: string, jobs: types.Job<T>[], result: unknown, outcome: BatchOutcome): Promise<Error | undefined> {
+  // Resolves with the jobs it failed, and the error when the whole batch was failed with one.
+  async #settlePerJob<T> (name: string, jobs: types.Job<T>[], result: unknown, outcome: BatchOutcome): Promise<{ failed: types.Job<T>[], error?: Error }> {
     if (!Array.isArray(result)) {
       // The handler opted into perJobResults but did not return an array: a contract violation.
       // Fail the whole batch so the mistake surfaces and the jobs are retried.
-      const err = new Error('perJobResults handler must resolve with an array of job results')
+      const error = new Error('perJobResults handler must resolve with an array of job results')
       outcome.failed = jobs.length
-      await this.#settleRetrying(() => this.fail(name, jobs, err))
-      await this.#trackJobsFailed(name, jobs, err)
-      return err
+      await this.#settleRetrying(() => this.fail(name, jobs, error))
+      return { failed: jobs, error }
     }
 
     // Index the handler's dispositions by job id, keeping only valid entries that reference a job
@@ -630,8 +622,9 @@ class Manager extends EventEmitter implements types.EventsMixin {
       return entries.filter(entry => settled.has(entry.job.id))
     }
 
-    // Dead lettered jobs end in the same terminal `failed` state as failed jobs on the source queue.
-    this.#trackJobsSettled(name, landed(completed, completedIds), [...landed(failed, failedIds), ...landed(deadLettered, deadLetteredIds)])
+    this.#trackJobsCompletedWithOutputs(name, landed(completed, completedIds))
+
+    return { failed: [...landed(failed, failedIds), ...landed(deadLettered, deadLetteredIds)].map(({ job }) => job) }
   }
 
   // Complete a set of active jobs, each with its own output, in a constant number of statements
@@ -861,8 +854,9 @@ class Manager extends EventEmitter implements types.EventsMixin {
     let completedAffected = 0
     let failedError: any
     let didFail = false
-    // A perJobResults batch #settlePerJob failed as a whole. Kept apart from failedError, since
-    // #settlePerJob has already failed and tracked those jobs itself.
+    // The jobs #settlePerJob failed, and its error when it failed the whole batch. Kept apart from
+    // failedError because #settlePerJob has already failed those jobs itself.
+    let perJobFailed: types.Job<T>[] = []
     let perJobError: Error | undefined
     // Only for a transactional worker, and only from the begin below until it settles. rollback()
     // is idempotent, so the catch can settle it without tracking whether the commit got there
@@ -939,10 +933,11 @@ class Manager extends EventEmitter implements types.EventsMixin {
       if (!transaction) await stopHeartbeat()
 
       if (perJobResults) {
-        // #settlePerJob settles each job individually and does its own (synchronous,
-        // lookup-free) spy tracking via #trackJobsSettled, so the deferred tracker below
-        // is skipped for this path.
-        perJobError = await this.#settlePerJob(name, jobs, result, outcome)
+        // #settlePerJob settles each job individually and records the completed ones on the spy.
+        // The deferred tracker below looks up the failed ones.
+        const settled = await this.#settlePerJob(name, jobs, result, outcome)
+        perJobFailed = settled.failed
+        perJobError = settled.error
       } else {
         // Read out before the completion below, which goes through the same complete() and would
         // otherwise record pg-boss's own settle as one the handler made.
@@ -1014,9 +1009,9 @@ class Manager extends EventEmitter implements types.EventsMixin {
     if (this.config.__test__enableSpies && this.#spies.has(name)) {
       if (didFail) {
         await this.#trackJobsFailed(name, jobs, failedError)
-      } else if (!perJobResults) {
-        // perJobResults already tracked inside #settlePerJob; tracking again here would
-        // double-record (and overwrite per-job outputs with the batch's slow-path lookup).
+      } else if (perJobResults) {
+        await this.#trackJobsFailed(name, perJobFailed, perJobError)
+      } else {
         await this.#trackJobsCompleted(name, jobs, completedResult, completedAffected)
       }
     }
@@ -2650,6 +2645,13 @@ class Manager extends EventEmitter implements types.EventsMixin {
       await this.#rethrowInsertError(err, [...byQueue.keys()], !options.db)
     }
 
+    // Recorded after the insert because a rejected flow creates no jobs.
+    if (this.config.__test__enableSpies) {
+      for (const job of flowJobs) {
+        this.#spies.get(job.name)?.addJob(refToId[job.ref], job.name, (job.data ?? {}) as object, 'created')
+      }
+    }
+
     return refToId
   }
 
@@ -3360,6 +3362,8 @@ class Manager extends EventEmitter implements types.EventsMixin {
 
     const db = this.assertDb(options)
     const { table } = await this.getQueueCache(name)
+    // Which destination queues have `notify` on is read in the statement.
+    const notify = !this.config.noListenNotify
 
     // CockroachDB rejects the single-statement version, which has a DELETE and an INSERT on one
     // table. The same move runs as statements in one transaction. See plans.selectRedriveCandidates.
@@ -3371,7 +3375,7 @@ class Manager extends EventEmitter implements types.EventsMixin {
 
         const ids: string[] = rows.map((row: { id: string }) => row.id)
         const newIds: string[] = rows.map((row: { new_id: string }) => row.new_id)
-        const { rows: inserted } = await tx.executeSql(plans.insertRedrivenJobs(this.config.schema, table), [ids, filter[0], newIds, name])
+        const { rows: inserted } = await tx.executeSql(plans.insertRedrivenJobs(this.config.schema, table, notify), [ids, filter[0], newIds, name])
 
         const created = new Set(inserted.map((row: { id: string }) => row.id))
         const moved = ids.filter((_, i) => created.has(newIds[i]))
@@ -3388,7 +3392,7 @@ class Manager extends EventEmitter implements types.EventsMixin {
       })
     }
 
-    const sql = plans.redriveJobs(this.config.schema, table)
+    const sql = plans.redriveJobs(this.config.schema, table, notify)
     const result = await db.executeSql(sql, [name, ...filter, limit])
     return Number(result.rows[0].moved)
   }
@@ -3446,8 +3450,8 @@ class Manager extends EventEmitter implements types.EventsMixin {
     Attorney.assertQueueName(name)
     const db = this.assertDb(options)
     const ids = this.mapCompletionIdArg(id, 'resume')
-    const { table } = await this.getQueueCache(name)
-    const sql = plans.resumeJobs(this.config.schema, table)
+    const { table, notify } = await this.getQueueCache(name)
+    const sql = plans.resumeJobs(this.config.schema, table, this.#notifyEnabled(notify))
     const result = await db.executeSql(sql, [name, ids])
     await this.#reduceRetained(options, name, result, false)
     return this.mapCommandResponse(ids, result)
@@ -3486,8 +3490,8 @@ class Manager extends EventEmitter implements types.EventsMixin {
     Attorney.assertQueueName(name)
     const db = options.db || this.db
     const ids = this.mapCompletionIdArg(id, 'retry')
-    const { table } = await this.getQueueCache(name)
-    const sql = plans.retryJobs(this.config.schema, table)
+    const { table, notify } = await this.getQueueCache(name)
+    const sql = plans.retryJobs(this.config.schema, table, this.#notifyEnabled(notify))
     const result = await db.executeSql(sql, [name, ids])
     return this.mapCommandResponse(ids, result)
   }

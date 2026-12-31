@@ -163,14 +163,35 @@ describe('perJobResults', function () {
           : { id: job.id, status: 'completed' as const, output: { ok: true } }
       }))
 
-    await spy.waitForJobWithId(jobId, 'failed')
     await spy.waitForJobWithId(jobId, 'completed')
+
+    const recordedFailure = await Promise.race([spy.waitForJobWithId(jobId, 'failed').then(() => true), delay(0).then(() => false)])
+    expect(recordedFailure).toBe(false)
 
     const job = await ctx.boss.getJobById(ctx.schema, jobId)
     assertTruthy(job)
     expect(job.state).toBe('completed')
     expect(job.retryCount).toBe(1)
     expect((job.output as { ok: boolean }).ok).toBe(true)
+  })
+
+  it('tells a spy a per-job failure failed once its retries run out', async function () {
+    ctx.boss = await helper.start({ ...ctx.bossConfig, __test__enableSpies: true })
+    const spy = ctx.boss.getSpy(ctx.schema)
+
+    const jobId = await ctx.boss.send(ctx.schema, {}, { retryLimit: 1, retryDelay: 0 })
+    assertTruthy(jobId)
+
+    let attempts = 0
+    await ctx.boss.work(ctx.schema, { batchSize: 10, perJobResults: true, pollingIntervalSeconds: 0.5 }, async jobs => {
+      attempts++
+      return jobs.map(job => ({ id: job.id, status: 'failed' as const, output: new Error(`attempt ${attempts}`) }))
+    })
+
+    const failed = await spy.waitForJobWithId(jobId, 'failed')
+
+    expect(attempts).toBe(2)
+    expect((failed.output as { message: string }).message).toBe('attempt 2')
   })
 
   it('routes a per-job failure to the dead letter queue with its own output', async function () {

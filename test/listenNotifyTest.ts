@@ -4,6 +4,7 @@ import * as helper from './testHelper.ts'
 import { ctx } from './hooks.ts'
 import { delay } from '../src/tools.ts'
 import { PgBoss, TestClock } from '../src/index.ts'
+import type { SendOptions } from '../src/types.ts'
 import * as plans from '../src/plans.ts'
 
 // Ends this schema's LISTEN backend only. A LIKE 'LISTEN %' match would end the listeners of every
@@ -493,6 +494,158 @@ helper.describeListenNotify('listen/notify update', function () {
       await listener.close()
     }
   })
+})
+
+helper.describeListenNotify('listen/notify requeue', function () {
+  type Requeue = 'retry' | 'resume' | 'redrive'
+  const REQUEUES: Requeue[] = ['retry', 'resume', 'redrive']
+
+  // Sends a job and leaves it where `requeue` can put it back: failed, cancelled or dead-lettered.
+  async function park (boss: PgBoss, queue: string, requeue: Requeue, options: SendOptions = {}): Promise<string> {
+    const id = await boss.send(queue, {}, { retryLimit: 0, ...options })
+    helper.assertTruthy(id)
+
+    if (requeue === 'resume') {
+      await boss.cancel(queue, id)
+    } else {
+      await boss.fetch(queue, { ignoreStartAfter: true })
+      await boss.fail(queue, id)
+    }
+
+    return id
+  }
+
+  for (const requeue of REQUEUES) {
+    it(`wakes a notify worker for a job put back by ${requeue}()`, async function () {
+      ctx.boss = await helper.start({ ...ctx.bossConfig, useListenNotify: true, noDefault: true })
+      const queue = ctx.schema
+      const deadLetter = `${ctx.schema}_dlq`
+      await ctx.boss.createQueue(deadLetter)
+      await ctx.boss.createQueue(queue, { notify: true, deadLetter })
+      const id = await park(ctx.boss, queue, requeue)
+
+      let processed = 0
+      await ctx.boss.work(queue, { notifyPollingIntervalSeconds: 30 }, async () => { processed++ })
+      // Let the worker finish its initial fetch and settle into the 30 second backstop.
+      await delay(500)
+      expect(processed).toBe(0)
+
+      if (requeue === 'redrive') {
+        expect(await ctx.boss.redrive(deadLetter)).toBe(1)
+      } else {
+        expect((await ctx.boss[requeue](queue, id)).affected).toBe(1)
+      }
+
+      await vi.waitFor(() => expect(processed).toBe(1), { timeout: 5000 })
+    })
+  }
+
+  for (const requeue of ['retry', 'resume'] as const) {
+    helper.itPglite(`${requeue}() sends one NOTIFY for a set of jobs`, async function () {
+      ctx.boss = await helper.start({ ...ctx.bossConfig, noDefault: true })
+      const queue = ctx.schema
+      await ctx.boss.createQueue(queue, { notify: true })
+      const ids = [await park(ctx.boss, queue, requeue), await park(ctx.boss, queue, requeue)]
+
+      const listener = await helper.rawListener(ctx.schema)
+
+      try {
+        expect((await ctx.boss[requeue](queue, ids)).affected).toBe(2)
+        // Neither job is failed or cancelled any more.
+        expect((await ctx.boss[requeue](queue, ids)).affected).toBe(0)
+        await delay(500)
+        expect(listener.received).toEqual([queue])
+      } finally {
+        await listener.close()
+      }
+    })
+
+    helper.itPglite(`${requeue}() carries the delay of a future-dated job, and sends nothing past the cutoff`, async function () {
+      ctx.boss = await helper.start({ ...ctx.bossConfig, noDefault: true })
+      const queue = ctx.schema
+      await ctx.boss.createQueue(queue, { notify: true })
+      const later = await park(ctx.boss, queue, requeue, { startAfter: 60 })
+      const soon = await park(ctx.boss, queue, requeue, { startAfter: 20 })
+
+      const listener = await helper.rawListener(ctx.schema)
+
+      try {
+        await ctx.boss[requeue](queue, later)
+        await ctx.boss[requeue](queue, soon)
+        await delay(500)
+        expect(listener.received).toHaveLength(1)
+        const [name, delayMs] = listener.received[0].split('|')
+        expect(name).toBe(queue)
+        expect(Number(delayMs)).toBeGreaterThan(0)
+        expect(Number(delayMs)).toBeLessThanOrEqual(20_000)
+      } finally {
+        await listener.close()
+      }
+    })
+
+    helper.itPglite(`${requeue}() sends no NOTIFY on a non-notify queue`, async function () {
+      ctx.boss = await helper.start({ ...ctx.bossConfig, noDefault: true })
+      const queue = ctx.schema
+      await ctx.boss.createQueue(queue, { notify: false })
+      const id = await park(ctx.boss, queue, requeue)
+
+      const listener = await helper.rawListener(ctx.schema)
+
+      try {
+        expect((await ctx.boss[requeue](queue, id)).affected).toBe(1)
+        await delay(500)
+        expect(listener.received).toHaveLength(0)
+      } finally {
+        await listener.close()
+      }
+    })
+  }
+
+  helper.itPglite('resume() sends no NOTIFY for a job still blocked by its flow parent', async function () {
+    ctx.boss = await helper.start({ ...ctx.bossConfig, noDefault: true })
+    const queue = ctx.schema
+    await ctx.boss.createQueue(queue, { notify: true })
+    const { child } = await ctx.boss.flow([
+      { ref: 'parent', name: queue },
+      { ref: 'child', name: queue, dependsOn: ['parent'] }
+    ])
+    await ctx.boss.cancel(queue, child)
+
+    const listener = await helper.rawListener(ctx.schema)
+
+    try {
+      expect((await ctx.boss.resume(queue, child)).affected).toBe(1)
+      await delay(500)
+      expect(listener.received).toHaveLength(0)
+    } finally {
+      await listener.close()
+    }
+  })
+
+  for (const distributed of [false, true]) {
+    helper.itPglite(`redrive() sends one NOTIFY to each notify-enabled queue it moved jobs into${distributed ? ' (distributed)' : ''}`, async function () {
+      ctx.boss = await helper.start({ ...ctx.bossConfig, noDefault: true, __test__distributed: distributed })
+      const deadLetter = `${ctx.schema}_dlq`
+      const [first, second, plain, idle] = ['first', 'second', 'plain', 'idle'].map(name => `${ctx.schema}_${name}`)
+      await ctx.boss.createQueue(deadLetter, { notify: true })
+      await ctx.boss.createQueue(first, { notify: true, deadLetter })
+      await ctx.boss.createQueue(second, { notify: true, deadLetter })
+      await ctx.boss.createQueue(plain, { notify: false, deadLetter })
+      await ctx.boss.createQueue(idle, { notify: true, deadLetter })
+      for (const queue of [first, first, second, plain]) await park(ctx.boss, queue, 'redrive')
+
+      const listener = await helper.rawListener(ctx.schema)
+
+      try {
+        expect(await ctx.boss.redrive(deadLetter)).toBe(4)
+        expect(await ctx.boss.redrive(deadLetter)).toBe(0)
+        await delay(500)
+        expect([...listener.received].sort()).toEqual([first, second])
+      } finally {
+        await listener.close()
+      }
+    })
+  }
 })
 
 helper.describeListenNotify('listen/notify deferred wake-up', function () {
