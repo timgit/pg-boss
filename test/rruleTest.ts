@@ -260,6 +260,18 @@ describe('rrule', function () {
     expect(() => assertRrule('FREQ=DAILY;BYHOUR=', 'UTC')).toThrow('rrule part "BYHOUR=" has no value')
   })
 
+  it('rejects a part with a second "=", which the parser reads past', function () {
+    // The parser keeps the value before the second "=", so this runs at nine and loses the
+    // evening send without a word.
+    expect(() => assertRrule('FREQ=DAILY;BYHOUR=9=17', 'UTC'))
+      .toThrow('rrule part "BYHOUR=9=17" has more than one "="')
+    expect(() => assertRrule('FREQ=DAILY=FOO', 'UTC')).toThrow(/more than one "="/)
+    expect(() => assertRrule('FREQ=DAILY;INTERVAL=2=3', 'UTC')).toThrow(/more than one "="/)
+
+    // an X- value is the extension's to define, so it is still passed through
+    expect(() => assertRrule('FREQ=DAILY;X-FOO=a=b;BYHOUR=9', 'UTC')).not.toThrow()
+  })
+
   it('rejects a repeated part instead of evaluating the last one', function () {
     // A second BYHOUR replaces the first rather than widening it, so this is a schedule that skips
     // the morning without a word.
