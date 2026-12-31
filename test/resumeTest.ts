@@ -59,6 +59,36 @@ describe('cancel', function () {
     expect(stillAhead.startAfter.getTime()).toBe(future.startAfter.getTime())
   })
 
+  it('should resume the newer of two jobs with one key when the older one has a taken throttle slot', async function () {
+    ctx.boss = await helper.start({ ...ctx.bossConfig, noDefault: true })
+    await ctx.boss.createQueue(ctx.schema, { policy: 'short' })
+
+    const cancelled = async () => {
+      const id = await ctx.boss!.send(ctx.schema, null, { singletonKey: 'a' })
+      assertTruthy(id)
+      await ctx.boss!.cancel(ctx.schema, id)
+      return id
+    }
+
+    const older = await cancelled()
+    const newer = await cancelled()
+    const holder = await ctx.boss.send(ctx.schema, null, { singletonKey: 'a' })
+    assertTruthy(holder)
+    await ctx.boss.fetch(ctx.schema)
+    await ctx.boss.complete(ctx.schema, holder)
+
+    // The completed job no longer holds the key, and it still holds the older job's slot.
+    const db = await helper.getDb()
+    await db.executeSql(`UPDATE ${ctx.schema}.job SET singleton_on = '2020-01-01' WHERE id = ANY($1::uuid[])`, [[older, holder]])
+    await db.executeSql(`UPDATE ${ctx.schema}.job SET singleton_on = '2020-01-02' WHERE id = $1`, [newer])
+    await db.close()
+
+    expect((await ctx.boss.resume(ctx.schema, [older, newer])).affected).toBe(1)
+
+    const states = Object.fromEntries((await ctx.boss.findJobs(ctx.schema)).map(job => [job.id, job.state]))
+    expect(states).toEqual({ [older]: 'cancelled', [newer]: 'created', [holder]: 'completed' })
+  })
+
   it('should skip a job whose throttle slot was taken while it was cancelled', async function () {
     ctx.boss = await helper.start(ctx.bossConfig)
 

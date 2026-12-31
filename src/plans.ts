@@ -3605,33 +3605,48 @@ export function cancelJobs (schema: string, table: string, attempts?: Attempts) 
 
 // resume() and retry() move jobs back into a state where a policy index (job_i1, job_i3 or job_i6)
 // or the throttle index (job_i4) allows one job per key. A job whose key another job holds would
-// collide there and fail the statement for every id in it. These conditions leave that job as it is.
-// Of the jobs in $2 that share a key, only the oldest moves.
+// collide there and fail the statement for every id in it. This selects the jobs of $2 that can move,
+// with their id and completed_on. Of the jobs that share a free key, only the oldest moves.
 //
 // "holders" pairs a policy with the states that hold its key. Each policy has an EXISTS of its own
 // because its index then answers it. The policy is compared inside the EXISTS because a dead letter
-// copy has none.
-function keyIsFree (schema: string, table: string, from: string, holders: Array<[string, string]>, throttled = false): string {
-  const collides = (condition: string) => `EXISTS (
-          SELECT 1 FROM ${schema}.${table} k
-          WHERE k.name = j.name
-            AND COALESCE(k.singleton_key, '') = COALESCE(j.singleton_key, '')
-            AND k.id <> j.id
-            AND ${condition}
-        )`
-  const olderInBatch = `k.state = '${from}' AND k.id = ANY($2::uuid[]) AND (k.created_on, k.id) < (j.created_on, j.id)`
+// copy has none. `throttled` applies the same rule to the throttle slot.
+//
+// The batch is ranked rather than compared with itself, which takes quadratic time. The ranks count
+// only the jobs that pass the EXISTS checks, so a job that can't move never holds back a newer one.
+function selectJobsWithFreeKey (schema: string, table: string, from: string, holders: Array<[string, string]>, { throttled = false }: { throttled?: boolean } = {}): string {
+  const notHeld = (condition: string) => `
+          AND NOT EXISTS (
+            SELECT 1 FROM ${schema}.${table} k
+            WHERE k.name = j.name
+              AND COALESCE(k.singleton_key, '') = COALESCE(j.singleton_key, '')
+              AND k.id <> j.id
+              AND ${condition}
+          )`
+  const rank = (column: string) => `row_number() OVER (PARTITION BY j.${column}, COALESCE(j.singleton_key, '') ORDER BY j.created_on, j.id)`
+  const policies = holders.map(([policy]) => `'${policy}'`).join(', ')
 
-  const conditions = holders.flatMap(([policy, states]) => {
-    const samePolicy = `j.policy = '${policy}' AND k.policy = '${policy}'`
-    return [`${samePolicy} AND ${states}`, `${samePolicy} AND ${olderInBatch}`]
-  })
+  const checks = holders.map(([policy, states]) => notHeld(`j.policy = '${policy}' AND k.policy = '${policy}' AND ${states}`))
+  const ranks = [`${rank('policy')} AS key_rank`]
+  const first = [`(f.key_rank = 1 OR f.policy IS NULL OR f.policy NOT IN (${policies}))`]
 
   if (throttled) {
-    const sameSlot = 'k.singleton_on = j.singleton_on'
-    conditions.push(`${sameSlot} AND k.state <> '${JOB_STATES.cancelled}'`, `${sameSlot} AND ${olderInBatch}`)
+    checks.push(notHeld(`k.singleton_on = j.singleton_on AND k.state <> '${JOB_STATES.cancelled}'`))
+    ranks.push(`${rank('singleton_on')} AS slot_rank`)
+    first.push('(f.slot_rank = 1 OR f.singleton_on IS NULL)')
   }
 
-  return conditions.map(condition => `NOT ${collides(condition)}`).join('\n        AND ')
+  return `
+      SELECT f.id, f.completed_on
+      FROM (
+        SELECT j.id, j.completed_on, j.policy, j.singleton_on,
+          ${ranks.join(',\n          ')}
+        FROM ${schema}.${table} j
+        WHERE j.name = $1
+          AND j.id = ANY($2::uuid[])
+          AND j.state = '${from}'${checks.join('')}
+      ) f
+      WHERE ${first.join('\n        AND ')}`
 }
 
 // A resumed job's start_after moves up to now, as a released flow child's does, so its wait (in the
@@ -3649,20 +3664,14 @@ function keyIsFree (schema: string, table: string, from: string, holders: Array<
 // When `notify` is set, one NOTIFY commits with the update, as in insertJobs. The final WHERE
 // references the `notified` CTE, which makes Postgres evaluate it.
 export function resumeJobs (schema: string, table: string, notify = false) {
-  const keyFree = keyIsFree(schema, table, JOB_STATES.cancelled, [
+  const resumable = selectJobsWithFreeKey(schema, table, JOB_STATES.cancelled, [
     [QUEUE_POLICIES.short, `k.state = '${JOB_STATES.created}'`],
     [QUEUE_POLICIES.stately, `k.state = '${JOB_STATES.created}'`],
     [QUEUE_POLICIES.exclusive, `k.state <= '${JOB_STATES.active}'`]
-  ], true)
+  ], { throttled: true })
 
   return `
-    WITH resumable as (
-      SELECT j.id, j.completed_on
-      FROM ${schema}.${table} j
-      WHERE j.name = $1
-        AND j.id = ANY($2::uuid[])
-        AND j.state = '${JOB_STATES.cancelled}'
-        AND ${keyFree}
+    WITH resumable as (${resumable}
     ),
     results as (
       UPDATE ${schema}.${table} j
@@ -5195,23 +5204,25 @@ export function reduceRetainedCount (schema: string): string {
 // start_after moves up to now, as in resumeJobs, and keep_until moves with it. `notify` also works
 // as it does there.
 export function retryJobs (schema: string, table: string, notify = false) {
-  const keyFree = keyIsFree(schema, table, JOB_STATES.failed, [
+  const retryable = selectJobsWithFreeKey(schema, table, JOB_STATES.failed, [
     [QUEUE_POLICIES.stately, `k.state = '${JOB_STATES.retry}'`],
     [QUEUE_POLICIES.exclusive, `k.state <= '${JOB_STATES.active}'`]
   ])
 
   return `
-    WITH results as (
+    WITH retryable as (${retryable}
+    ),
+    results as (
       UPDATE ${schema}.${table} j
       SET state = '${JOB_STATES.retry}',
         retry_limit = j.retry_limit + 1,
         completed_on = NULL,
         start_after = GREATEST(j.start_after, ${schema}.job_now()),
         keep_until = GREATEST(j.start_after, ${schema}.job_now()) + ${retentionWindow('j.keep_until', 'j.start_after')}
+      FROM retryable r
       WHERE j.name = $1
-        AND j.id = ANY($2::uuid[])
+        AND j.id = r.id
         AND j.state = '${JOB_STATES.failed}'
-        AND ${keyFree}
       RETURNING j.start_after, j.blocked
     )${notify ? `, notified AS (${notifyRequeued(schema, { from: 'results', name: '$1::text' })})` : ''}
     SELECT COUNT(*) from results

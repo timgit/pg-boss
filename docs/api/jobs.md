@@ -745,6 +745,8 @@ await boss.cancel('email-send', [jobId1, jobId2])
 
 Resumes a cancelled job. Its `startAfter` moves up to the time of the resume unless the current value is already later. The job's wait in [`getQueueStats()`](./queues.md#getqueuestats-name-options) counts from that `startAfter`.
 
+A job stays cancelled, and `affected` is 0, while another job holds its `singletonKey` in the [states of the queue's policy](./queues.md#job-states-that-hold-a-key), or holds its `singletonSeconds` time slot.
+
 ```js
 await boss.resume('email-send', jobId)
 ```
@@ -762,6 +764,8 @@ await boss.resume('email-send', [jobId1, jobId2])
 ### `retry(name, id, options)`
 
 Retries a failed job. Its `startAfter` moves up to the time of the retry unless the current value is already later. The job's wait in [`getQueueStats()`](./queues.md#getqueuestats-name-options) counts from that `startAfter`.
+
+On a `stately` or `exclusive` queue, a job stays failed, and `affected` is 0, while another job holds its `singletonKey` in the [states of the queue's policy](./queues.md#job-states-that-hold-a-key).
 
 ```js
 await boss.retry('email-send', jobId)
