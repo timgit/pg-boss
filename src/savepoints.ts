@@ -33,7 +33,6 @@ function isDollarTagPart (code: number): boolean {
 }
 
 function matchDollarTag (sql: string, start: number): string | null {
-  if (sql[start] !== '$') return null
   if (sql[start + 1] === '$') return '$$'
 
   let i = start + 1

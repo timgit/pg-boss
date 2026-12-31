@@ -771,6 +771,45 @@ describeTransactional('transactional work', function () {
     expect(rows.map(row => row.attempt)).toEqual([1])
   })
 
+  it('should fall back to affected count in #assertClaimHeld when an adapter omits settled ids', async function () {
+    ctx.boss = await helper.start(ctx.bossConfig)
+    const boss = ctx.boss
+
+    const jobId = await boss.send(ctx.schema, { work: true }, { retryLimit: 0 })
+    helper.assertTruthy(jobId)
+
+    const db = boss.getDb()
+    const origBegin = db.beginTransaction!.bind(db)
+    let stripped = false
+    db.beginTransaction = async () => {
+      const handle = await origBegin()
+      const origExec = handle.db.executeSql.bind(handle.db)
+      handle.db = {
+        executeSql: async (text: string, values?: unknown[]) => {
+          const res = await origExec(text, values)
+          if (res.rows?.[0] && 'ids' in res.rows[0] && res.rows[0].count === '0') {
+            stripped = true
+            const { ids: _omitted, ...rest } = res.rows[0]
+            return { ...res, rows: [rest] }
+          }
+          return res
+        }
+      }
+      return handle
+    }
+
+    try {
+      await boss.work(ctx.schema, { transactional: true }, async ([job], tx) => {
+        await boss.complete(ctx.schema, job.id, { ok: true }, { db: tx })
+      })
+
+      await until(async () => (await boss.getJobById(ctx.schema, jobId))?.state === 'completed')
+      expect(stripped).toBe(true)
+    } finally {
+      db.beginTransaction = origBegin
+    }
+  })
+
   it('should name the handler in the rollback when it settled the job with its own sql', async function () {
     ctx.boss = await helper.start(ctx.bossConfig)
 

@@ -952,7 +952,7 @@ class Manager extends EventEmitter implements types.EventsMixin {
       } else {
         // Read out before the completion below, which goes through the same complete() and would
         // otherwise record pg-boss's own settle as one the handler made.
-        const settledByHandler = transaction ? this.#takeHandlerSettles(transaction, handlerDb) : null
+        const settledByHandler = transaction ? this.#takeHandlerSettles(transaction, handlerDb!) : null
 
         // A transaction's completion is not retried. Its connection held the handler's writes, and a
         // completion on another connection would land without them.
@@ -1263,11 +1263,11 @@ class Manager extends EventEmitter implements types.EventsMixin {
 
   // The ids the handler settled through its transaction. Taken rather than read, so the completion
   // pg-boss runs next on the same transaction does not add itself to the set.
-  #takeHandlerSettles (transaction: types.TransactionHandle, handlerDb: types.IDatabase | null): Set<string> {
+  #takeHandlerSettles (transaction: types.TransactionHandle, handlerDb: types.IDatabase): Set<string> {
     const settled = this.#handlerClaims.get(transaction.db)?.settled ?? new Set<string>()
     this.#handlerClaims.delete(transaction.db)
     this.#handlerClaims.delete(untracked(transaction.db))
-    if (handlerDb) this.#handlerClaims.delete(handlerDb)
+    this.#handlerClaims.delete(handlerDb)
     return settled
   }
 

@@ -87,13 +87,15 @@ describe('savepoints', function () {
     ledger.settled.add('j1')
 
     const benign = [
-      'INSERT INTO ledger VALUES (\'ROLLBACK TO SAVEPOINT sp\')',
+      'SELECT 1',
+      ';; INSERT INTO ledger VALUES (\'ROLLBACK TO SAVEPOINT sp\');',
       'INSERT INTO ledger VALUES (\'it\'\'s; ROLLBACK TO sp\')',
       'INSERT INTO ledger VALUES (E\'it\'\'s; a\\\' ; ROLLBACK TO sp\')',
       'SELECT $$ ; ROLLBACK TO SAVEPOINT sp ; $$',
-      'SELECT $tag$ ; ROLLBACK TO SAVEPOINT sp ; $tag$',
+      'SELECT $tag1$ ; ROLLBACK TO SAVEPOINT sp ; $tag1$',
       'SELECT $$ unterminated ROLLBACK TO SAVEPOINT sp',
       'SELECT $1; RELEASE something extra',
+      'SELECT $not_closed ROLLBACK TO SAVEPOINT sp',
       '-- ROLLBACK TO SAVEPOINT sp\nSELECT 1',
       '/* outer /* nested */ ROLLBACK TO SAVEPOINT sp */ SELECT 1',
       'SELECT 1; "rollback" to sp',
