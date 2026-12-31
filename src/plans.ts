@@ -3676,7 +3676,7 @@ export function resumeJobs (schema: string, table: string, notify = false) {
         AND j.id = r.id
         AND j.state = '${JOB_STATES.cancelled}'
       RETURNING r.completed_on, j.start_after, j.blocked
-    )${notify ? `, ${notifyRequeued(schema)}` : ''}
+    )${notify ? `, notified AS (${notifyRequeued(schema, { from: 'results', name: '$1::text' })})` : ''}
     SELECT COUNT(*), (COUNT(*) FILTER (WHERE completed_on <= ${retainedOn(schema)}))::int AS retained
     FROM results
     ${notify ? 'WHERE (SELECT count(*) FROM notified) >= 0' : ''}
@@ -3895,28 +3895,28 @@ function notifyDue (schema: string, startAfter: string): string {
   return `bool_or(${startAfter} <= ${schema}.job_now() + ${NOTIFY_DEFERRED_CUTOFF})`
 }
 
-// The NOTIFY for the jobs retryJobs() and resumeJobs() put back in queue $1, read from their
-// `results` CTE. A blocked job sends none, because no worker can fetch it yet.
-function notifyRequeued (schema: string): string {
-  return `notified AS (
-      SELECT pg_notify(${notifyChannelSql(schema)}, ${notifyPayload(schema, '$1::text', 'start_after')})
-      FROM results
+// One NOTIFY for the jobs put back in the queue `name`. `from` is the caller's CTE of those jobs, with
+// their start_after and blocked columns. A blocked job sends none, because no worker can fetch it yet.
+function notifyRequeued (schema: string, { from, name }: { from: string, name: string }): string {
+  return `
+      SELECT pg_notify(${notifyChannelSql(schema)}, ${notifyPayload(schema, name, 'start_after')})
+      FROM ${from}
       WHERE NOT blocked
-      HAVING ${notifyDue(schema, 'start_after')}
-    )`
+      HAVING ${notifyDue(schema, 'start_after')}`
 }
 
-// One NOTIFY for each notify-enabled queue that a redrive put jobs in, read from its `ins` CTE. A
-// redrive can fan out to many queues. Their `notify` is read from the queue table, as their other
-// settings are. A redriven job can always run at once, and its payload is the bare queue name.
-function notifyRedriven (schema: string): string {
-  return `notified AS (
+// One NOTIFY for each notify-enabled queue that a redrive put jobs in. `from` is the caller's CTE of
+// those jobs, with their queue in a name column. A redrive can fan out to many queues. Their `notify`
+// is read from the queue table, as their other settings are. A redriven job can always run at once,
+// and its payload is the bare queue name.
+function notifyRedriven (schema: string, { from }: { from: string }): string {
+  return `
       SELECT pg_notify(${notifyChannelSql(schema)}, q.name)
       FROM ${schema}.queue q
       WHERE q.notify
-        AND q.name IN (SELECT name FROM ins)
-    )`
+        AND q.name IN (SELECT name FROM ${from})`
 }
+
 export function insertJobs (schema: string, { table, name, returnId = true, notify = false, slots = false, upsertByKey = false, minDelay }: InsertJobsOptions) {
   // When notify is enabled we always RETURN start_after so the wrapper below can gate
   // the NOTIFY on immediate availability, regardless of whether the caller wants ids.
@@ -4941,7 +4941,7 @@ export function redriveJobs (schema: string, table: string, notify = false): str
         AND NOT s.inserted
         AND q.name = COALESCE($2, j.source_name)
         AND ${redriveConflictFailable(schema, table, 'm.name = $1 AND m.id IN (SELECT id FROM settled WHERE NOT inserted)')}
-    )${notify ? `, ${notifyRedriven(schema)}` : ''}
+    )${notify ? `, notified AS (${notifyRedriven(schema, { from: 'ins' })})` : ''}
     SELECT count(*)::int AS moved FROM ins
     ${notify ? 'WHERE (SELECT count(*) FROM notified) >= 0' : ''}
   `
@@ -4993,7 +4993,7 @@ export function insertRedrivenJobs (schema: string, table: string, notify = fals
     WITH ins AS (
       ${insert}
     ),
-    ${notifyRedriven(schema)}
+    notified AS (${notifyRedriven(schema, { from: 'ins' })})
     SELECT id FROM ins WHERE (SELECT count(*) FROM notified) >= 0
   `
 }
@@ -5213,7 +5213,7 @@ export function retryJobs (schema: string, table: string, notify = false) {
         AND j.state = '${JOB_STATES.failed}'
         AND ${keyFree}
       RETURNING j.start_after, j.blocked
-    )${notify ? `, ${notifyRequeued(schema)}` : ''}
+    )${notify ? `, notified AS (${notifyRequeued(schema, { from: 'results', name: '$1::text' })})` : ''}
     SELECT COUNT(*) from results
     ${notify ? 'WHERE (SELECT count(*) FROM notified) >= 0' : ''}
   `
