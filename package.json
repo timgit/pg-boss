@@ -12,16 +12,16 @@
     "node": ">=22.12.0"
   },
   "dependencies": {
-    "cron-parser": "^5.10.7",
+    "cron-parser": "^5.12.1",
     "pg": "^8.23.1",
-    "rrule-temporal": "^2.3.2",
+    "rrule-temporal": "^2.4.0",
     "serialize-error": "^13.1.0"
   },
   "peerDependencies": {
     "@opentelemetry/api": "^1.9.0"
   },
   "devDependencies": {
-    "@electric-sql/pglite": "^0.6.3",
+    "@electric-sql/pglite": "^0.6.4",
     "@opentelemetry/api": "^1.10.0",
     "@opentelemetry/core": "^3.1.2",
     "@opentelemetry/sdk-metrics": "^3.2.0",
@@ -31,7 +31,7 @@
     "@prisma/client": "^7.10.1",
     "@tsconfig/node-ts": "^23.6.5",
     "@tsconfig/node22": "^22.0.8",
-    "@types/bun": "^1.4.5",
+    "@types/bun": "^1.5.0",
     "@types/luxon": "^3.7.6",
     "@types/node": "^22.20.8",
     "@types/pg": "^8.23.1",
@@ -40,14 +40,14 @@
     "drizzle-orm": "^1.0.0-rc.5-ab785fc",
     "eslint": "^10.17.0",
     "knex": "^3.3.0",
-    "kysely": "^0.29.9",
+    "kysely": "^0.29.10",
     "luxon": "^3.7.2",
     "neostandard": "^0.14.2",
-    "postgres": "^4.3.0",
+    "postgres": "^4.4.0",
     "prisma": "^7.10.1",
-    "tsx": "^4.23.16",
+    "tsx": "^4.23.18",
     "typescript": "^6.0.3",
-    "vite": "^8.4.4",
+    "vite": "^8.4.6",
     "vitest": "^5.1.2"
   },
   "scripts": {
