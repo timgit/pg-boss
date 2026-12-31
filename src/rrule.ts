@@ -168,7 +168,7 @@ function assertParts (rule: string): void {
       continue
     }
 
-    const [name, value = ''] = part.toUpperCase().split('=')
+    const [name, value = '', ...rest] = part.toUpperCase().split('=')
 
     // A part is NAME=VALUE, and the name on its own passes the allowlist below, so without this the
     // parser is handed a part with no value and dies inside on it.
@@ -177,6 +177,11 @@ function assertParts (rule: string): void {
     // X- names are the extension mechanism RFC 5545 3.3.10 leaves open, so they are passed through
     // to the parser rather than judged here.
     assert(name in PART_OPTIONS || name.startsWith('X-'), `Unsupported part "${part}" in rrule expression`)
+
+    // A second "=" leaves the text after it unread. The parser keeps the value before it, so
+    // `BYHOUR=9=17` runs at nine and loses the evening send without a word. An X- part is left
+    // alone because its value is the extension's to define.
+    assert(rest.length === 0 || name.startsWith('X-'), `rrule part "${part}" has more than one "="`)
 
     // RFC 5545 3.3.10 gives a part one appearance. A second does not widen the first, it replaces
     // it, so `BYHOUR=9;BYHOUR=17` is a schedule that skips the morning without a word.
