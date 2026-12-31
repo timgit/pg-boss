@@ -3603,6 +3603,37 @@ export function cancelJobs (schema: string, table: string, attempts?: Attempts) 
   `
 }
 
+// resume() and retry() move jobs back into a state where a policy index (job_i1, job_i3 or job_i6)
+// or the throttle index (job_i4) allows one job per key. A job whose key another job holds would
+// collide there and fail the statement for every id in it. These conditions leave that job as it is.
+// Of the jobs in $2 that share a key, only the oldest moves.
+//
+// "holders" pairs a policy with the states that hold its key. Each policy has an EXISTS of its own
+// because its index then answers it. The policy is compared inside the EXISTS because a dead letter
+// copy has none.
+function keyIsFree (schema: string, table: string, from: string, holders: Array<[string, string]>, throttled = false): string {
+  const collides = (condition: string) => `EXISTS (
+          SELECT 1 FROM ${schema}.${table} k
+          WHERE k.name = j.name
+            AND COALESCE(k.singleton_key, '') = COALESCE(j.singleton_key, '')
+            AND k.id <> j.id
+            AND ${condition}
+        )`
+  const olderInBatch = `k.state = '${from}' AND k.id = ANY($2::uuid[]) AND (k.created_on, k.id) < (j.created_on, j.id)`
+
+  const conditions = holders.flatMap(([policy, states]) => {
+    const samePolicy = `j.policy = '${policy}' AND k.policy = '${policy}'`
+    return [`${samePolicy} AND ${states}`, `${samePolicy} AND ${olderInBatch}`]
+  })
+
+  if (throttled) {
+    const sameSlot = 'k.singleton_on = j.singleton_on'
+    conditions.push(`${sameSlot} AND k.state <> '${JOB_STATES.cancelled}'`, `${sameSlot} AND ${olderInBatch}`)
+  }
+
+  return conditions.map(condition => `NOT ${collides(condition)}`).join('\n        AND ')
+}
+
 // A resumed job's start_after moves up to now, as a released flow child's does, so its wait (in the
 // monitor's histograms and ready_oldest_seconds) counts from when it could run again rather than
 // from when it was first sent. A start_after still in the future is kept. It also loses upsert_by_key,
@@ -3615,13 +3646,20 @@ export function cancelJobs (schema: string, table: string, attempts?: Attempts) 
 // completed_on each had before the update, which the caller takes off it with reduceRetainedCount.
 // The next monitor pass then counts them among the live jobs.
 export function resumeJobs (schema: string, table: string) {
+  const keyFree = keyIsFree(schema, table, JOB_STATES.cancelled, [
+    [QUEUE_POLICIES.short, `k.state = '${JOB_STATES.created}'`],
+    [QUEUE_POLICIES.stately, `k.state = '${JOB_STATES.created}'`],
+    [QUEUE_POLICIES.exclusive, `k.state <= '${JOB_STATES.active}'`]
+  ], true)
+
   return `
     WITH resumable as (
-      SELECT id, completed_on
-      FROM ${schema}.${table}
-      WHERE name = $1
-        AND id = ANY($2::uuid[])
-        AND state = '${JOB_STATES.cancelled}'
+      SELECT j.id, j.completed_on
+      FROM ${schema}.${table} j
+      WHERE j.name = $1
+        AND j.id = ANY($2::uuid[])
+        AND j.state = '${JOB_STATES.cancelled}'
+        AND ${keyFree}
     ),
     results as (
       UPDATE ${schema}.${table} j
@@ -5113,17 +5151,23 @@ export function reduceRetainedCount (schema: string): string {
 
 // start_after moves up to now, as in resumeJobs, and keep_until moves with it.
 export function retryJobs (schema: string, table: string) {
+  const keyFree = keyIsFree(schema, table, JOB_STATES.failed, [
+    [QUEUE_POLICIES.stately, `k.state = '${JOB_STATES.retry}'`],
+    [QUEUE_POLICIES.exclusive, `k.state <= '${JOB_STATES.active}'`]
+  ])
+
   return `
     WITH results as (
-      UPDATE ${schema}.job
+      UPDATE ${schema}.${table} j
       SET state = '${JOB_STATES.retry}',
-        retry_limit = retry_limit + 1,
+        retry_limit = j.retry_limit + 1,
         completed_on = NULL,
-        start_after = GREATEST(start_after, ${schema}.job_now()),
-        keep_until = GREATEST(start_after, ${schema}.job_now()) + ${retentionWindow('keep_until', 'start_after')}
-      WHERE name = $1
-        AND id = ANY($2::uuid[])
-        AND state = '${JOB_STATES.failed}'
+        start_after = GREATEST(j.start_after, ${schema}.job_now()),
+        keep_until = GREATEST(j.start_after, ${schema}.job_now()) + ${retentionWindow('j.keep_until', 'j.start_after')}
+      WHERE j.name = $1
+        AND j.id = ANY($2::uuid[])
+        AND j.state = '${JOB_STATES.failed}'
+        AND ${keyFree}
       RETURNING 1
     )
     SELECT COUNT(*) from results
