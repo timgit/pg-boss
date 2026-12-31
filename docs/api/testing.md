@@ -256,7 +256,7 @@ const job = await waitPromise // Resolves correctly
 
 | State | When tracked |
 | - | - |
-| `created` | Job inserted via `send()` or `insert()` |
+| `created` | Job inserted via `send()`, `insert()`, `upsert()` or `flow()` |
 | `active` | Job fetched by a worker and handler started |
 | `completed` | Handler finished successfully |
 | `failed` | The job failed for good, with no retries left |

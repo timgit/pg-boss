@@ -624,7 +624,7 @@ export interface ConstructorOptions extends DatabaseOptions, SchedulingOptions, 
    */
   clock?: Clock;
   /**
-   * Wakes workers on queues with `notify` through LISTEN/NOTIFY when a job is created, while polling continues.
+   * Wakes workers on queues with `notify` through LISTEN/NOTIFY when a job is created or put back, while polling continues.
    * Holds one dedicated, session-pinned connection, which PgBouncer in transaction pooling mode can't provide.
    * @default false
    * @see https://pgboss.io/api/constructor#uselistennotify
@@ -1106,10 +1106,9 @@ export interface Queue extends QueueOptions {
    */
   heartbeatSeconds?: number;
   /**
-   * When `true`, creating a job on this queue emits a Postgres NOTIFY so workers wake
-   * immediately rather than waiting for their next poll. Requires the instance-level
-   * `useListenNotify` option to be enabled for the listener to act on it. Polling still
-   * runs as a fallback.
+   * When `true`, creating a job on this queue, or putting one back with `retry()`, `resume()` or
+   * `redrive()`, emits a Postgres NOTIFY that wakes workers before their next poll. It takes effect
+   * only with the instance-level `useListenNotify` option, and polling still runs as a fallback.
    * @default false
    */
   notify?: boolean;
