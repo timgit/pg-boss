@@ -930,6 +930,13 @@ describe('timekeeper clock domain', function () {
     await expect(tk.schedule('q', '* * * * *')).resolves.toBeUndefined()
   })
 
+  it('schedule() rejects a cron expression with a hash token', async function () {
+    const tk = makeTk(0)
+
+    await expect(tk.schedule('q', 'H * * * *')).rejects.toThrow('cron expression must not use hash (H) tokens')
+    await expect(tk.schedule('q', 'H * * * * *', null, { precision: 'second' })).rejects.toThrow('cron expression must not use hash (H) tokens')
+  })
+
   it('schedule() reports a bad cron expression as a cron error even when the time zone is also bad', async function () {
     const tk = makeTk(0)
 
@@ -1104,6 +1111,29 @@ describe('timekeeper clock domain', function () {
     expect(jobs.map(job => job.name)).toEqual(['healthy'])
     expect(warnings.map(w => w.data.queue).sort()).toEqual(['blank', 'empty'])
     expect(warnings.every(w => w.message.includes('cron expression must be a non-empty string'))).toBe(true)
+  })
+
+  // A row stored before schedule() refused hash tokens is still in the table. The second-precision
+  // row must not reach the per-second cache, which parses its expression once for the lease.
+  it('a stored schedule with a hash token is skipped with a warning under either precision', async function () {
+    const jobs: any[] = []
+    const tk = makeTk(0)
+    ;(tk as any).stopped = false
+    ;(tk as any).manager = cursorManager([], jobs).manager
+    ;(tk as any).getSchedules = async () => ([
+      { name: 'minute', key: '', data: null, options: {}, kind: 'cron', cron: 'H * * * *', timezone: 'UTC' },
+      { name: 'second', key: '', data: null, options: { precision: 'second' }, kind: 'cron', cron: 'H * * * * *', timezone: 'UTC' },
+      { name: 'healthy', key: '', data: null, options: {}, kind: 'cron', cron: '* * * * *', timezone: 'UTC' }
+    ])
+
+    const warnings: any[] = []
+    tk.on('warning', (w: any) => warnings.push(w))
+
+    await tk.cron()
+
+    expect(jobs.map(job => job.name)).toEqual(['healthy'])
+    expect(warnings.map(w => w.data.queue).sort()).toEqual(['minute', 'second'])
+    expect(warnings.every(w => w.message.includes('cron expression must not use hash (H) tokens'))).toBe(true)
   })
 
   it('a repaired schedule row warns again if it breaks a second time', async function () {

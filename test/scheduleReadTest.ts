@@ -148,6 +148,20 @@ describe('previewSchedule', function () {
     }
   })
 
+  it('should reject hash tokens and still accept day names that contain an H', function () {
+    const tk = makeTk()
+
+    for (const expression of ['H * * * *', 'H H * * *', '0 H * * * *', 'H/15 * * * *', 'H(0-29) * * * *', '5,H * * * *', '1-H * * * *', '0 0 HL * *', '0 0 * * H#2']) {
+      expect(() => tk.previewSchedule(expression), expression).toThrow('cron expression must not use hash (H) tokens')
+    }
+
+    for (const expression of ['0 9 * * THU', '0 9 * * MON-THU', '0 9 * * Thu,FRI', '@hourly']) {
+      expect(() => tk.previewSchedule(expression), expression).not.toThrow()
+    }
+
+    expect(() => tk.previewSchedule('FREQ=WEEKLY;BYDAY=TH;BYHOUR=9')).not.toThrow()
+  })
+
   it('should report the expression rather than the count when both are wrong', function () {
     const tk = makeTk()
 

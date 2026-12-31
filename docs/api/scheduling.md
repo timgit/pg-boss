@@ -28,6 +28,8 @@ Set `clockMonitorIntervalSeconds` to change the clock monitoring interval. Becau
 }
 ```
 
+Hash tokens such as `H * * * *` and `H/15 * * * *` are not supported. `schedule()` and `previewSchedule()` reject an expression that has one.
+
 For more cron documentation and examples, see the docs for the [cron-parser package](https://www.npmjs.com/package/cron-parser).
 
 ## Schedules with second precision
