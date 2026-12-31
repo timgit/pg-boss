@@ -89,14 +89,17 @@ describe('savepoints', function () {
     const benign = [
       'INSERT INTO ledger VALUES (\'ROLLBACK TO SAVEPOINT sp\')',
       'INSERT INTO ledger VALUES (\'it\'\'s; ROLLBACK TO sp\')',
-      'INSERT INTO ledger VALUES (E\'a\\\' ; ROLLBACK TO sp\')',
+      'INSERT INTO ledger VALUES (E\'it\'\'s; a\\\' ; ROLLBACK TO sp\')',
       'SELECT $$ ; ROLLBACK TO SAVEPOINT sp ; $$',
       'SELECT $tag$ ; ROLLBACK TO SAVEPOINT sp ; $tag$',
+      'SELECT $$ unterminated ROLLBACK TO SAVEPOINT sp',
+      'SELECT $1; RELEASE something extra',
       '-- ROLLBACK TO SAVEPOINT sp\nSELECT 1',
       '/* outer /* nested */ ROLLBACK TO SAVEPOINT sp */ SELECT 1',
       'SELECT 1; "rollback" to sp',
       'ROLLBACK',
-      'ROLLBACK WORK'
+      'ROLLBACK WORK',
+      'ROLLBACK TO SAVEPOINT sp extra'
     ]
     for (const sql of benign) {
       applySavepoints(sql, ledger)
