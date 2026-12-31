@@ -512,12 +512,13 @@ for (const distributed of [false, true]) {
     describe('claim lost while the handler runs', function () {
       // Holds a batch of `count` jobs in one handler until released. `respond` builds the handler's
       // return value; `during` runs inside the handler before it waits, with the batch it was given.
-      async function holdBatch (count: number, options: Record<string, unknown> = {}, during?: (jobs: types.Job[]) => Promise<void>) {
+      // `retryLimits` holds the retry limit of each job, 5 by default.
+      async function holdBatch (count: number, options: Record<string, unknown> = {}, during?: (jobs: types.Job[]) => Promise<void>, retryLimits: number[] = []) {
         const boss = ctx.boss!
         const ids: string[] = []
 
         for (let i = 0; i < count; i++) {
-          const id = await boss.send(ctx.schema, { i }, { retryLimit: 5, retryDelay: 0 })
+          const id = await boss.send(ctx.schema, { i }, { retryLimit: retryLimits[i] ?? 5, retryDelay: 0 })
           assertTruthy(id)
           ids.push(id)
         }
@@ -688,7 +689,7 @@ for (const distributed of [false, true]) {
           ctx.boss = await helper.start(config({ __test__enableSpies: true }))
           const spy = ctx.boss.getSpy(ctx.schema)
 
-          const { ids: [lostId, heldId], release } = await holdBatch(2, { perJobResults: true })
+          const { ids: [lostId, heldId], release } = await holdBatch(2, { perJobResults: true }, undefined, [5, 0])
 
           await lose(lostId)
           release(jobs => jobs.map(job => ({ id: job.id, status, output: { by: 'batch' } })))
