@@ -105,6 +105,7 @@ Any instance on a release that supports rules can read a rule. During a rolling 
 
 * an unknown part such as `BYHOURS=9`, or an unknown property such as `DTSRAT`, which a parser drops before evaluating the rest
 * a value out of range, such as `BYHOUR=25` or the `25` in `BYHOUR=9,25`, which a parser also drops quietly
+* a list separated by spaces, such as `BYHOUR=9 17`, which a parser reads as 9 only
 * a part named twice, such as `BYHOUR=9;BYHOUR=17`, where the second replaces the first rather than widening it
 * an expression with no `RRULE` to recur on, such as `DTSTART` and `RDATE` lines on their own
 * a second `DTSTART` or `RRULE`

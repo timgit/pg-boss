@@ -40,7 +40,7 @@ Creates a new job and returns the job id.
 
 * **retryDelay**, int
 
-  Default: 0. Delay between retries of failed jobs, in seconds.
+  Default: 0. Delay between retries of failed jobs, in seconds. On a queue that uses [LISTEN/NOTIFY](./workers.md#low-latency-dispatch-with-listen-notify), a retry with no delay can run at once.
 
 * **retryBackoff**, bool
 
@@ -424,7 +424,7 @@ const flow = await boss.flow([
 const loadJobId = flow.load
 ```
 
-Dependent jobs are created in a `blocked` state. `fetch()` skips them until all their parent jobs have completed. If a parent job fails or is cancelled, the child stays blocked. You can `cancel` or `fail` the blocked child yourself. A parent that failed into a dead letter queue resumes its flow when it's [redriven](#redrive-name-options).
+Dependent jobs are created in a `blocked` state. `fetch()` skips them until all their parent jobs have completed. If a parent job fails or is cancelled, the child stays blocked. You can `cancel` or `fail` the blocked child yourself. Deleting a completed parent releases its children, which still wait for any other parents. Deleting a parent that hasn't completed leaves them blocked. A parent that failed into a dead letter queue resumes its flow when it's [redriven](#redrive-name-options).
 
 A dependent job with `startAfter` can be fetched only once all its dependencies have completed and `startAfter` has passed. When its last dependency resolves, its `startAfter` moves up to that moment unless it's already later. `startAfter` then reads as the time the job could first run. The job's wait in [`getQueueStats()`](./queues.md#getqueuestats-name-options) counts from that time.
 

@@ -144,7 +144,7 @@ Bool, default false
 
 Enables a `LISTEN/NOTIFY` listener that wakes workers on notify-enabled queues the moment a job is created, before their `pollingIntervalSeconds` runs out. The listener lowers latency on top of polling. A missed notification doesn't lose a job, because polling always stays active as a fallback. See [Low-latency dispatch with LISTEN/NOTIFY](./workers.md#low-latency-dispatch-with-listen-notify) for how it works and for the per-queue `notify` option that controls which queues emit notifications.
 
-This option holds one dedicated database connection open for listening. It needs a session-pinned connection, which the built-in connection pool and a `db` adapter that implements `listen` both provide. The listener can't run through PgBouncer in transaction or statement pooling mode, because those modes disable `LISTEN/NOTIFY`. When pg-boss can't establish a listener, it emits a [`warning`](./events.md#warning) event of type `listen_notify_unavailable` and polls while it retries the listener with backoff. It emits [`listening`](./events.md#listening) once the listener is established.
+This option holds one dedicated database connection open for listening. It needs a session-pinned connection, which the built-in connection pool and a `db` adapter that implements `listen` both provide. The listener can't run through PgBouncer in transaction or statement pooling mode, because those modes disable `LISTEN/NOTIFY`. When pg-boss can't establish a listener, it emits a [`warning`](./events.md#warning) event of type `listen_notify_unavailable` and polls while it retries the listener with backoff. It emits [`listening`](./events.md#listening) once the listener is established, and [`notListening`](./events.md#notlistening) when an established listener loses its connection.
 
 ### `notifyHeartbeatIntervalMs`
 
@@ -222,9 +222,9 @@ How often pg-boss checks [schedules](./scheduling.md) for occurrences that are d
 
 ### `cronWorkerIntervalSeconds`
 
-Int, default 5 seconds, between 1 and 45
+Int, between 1 and 45
 
-How often the worker that sends scheduled jobs polls for them.
+Deprecated. It has no effect, and the next major rejects it. Set [`cronMonitorIntervalSeconds`](#cronmonitorintervalseconds) to change how often schedules are checked.
 
 ### `clockMonitorIntervalSeconds`
 

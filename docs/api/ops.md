@@ -36,11 +36,13 @@ Once started, pg-boss keeps running when the database drops and comes back. Work
 
 ### `stop(options)`
 
-Stops all background processing, such as maintenance and scheduling, as well as all polling workers started with `work()`.
+Stops all background processing, such as maintenance and scheduling, as well as all polling workers started with `work()`, including workers registered before `start()`. `work()` then rejects until you call `start()`.
 
 By default, `stop()` with no arguments waits for all workers to finish their active jobs before it resolves. It emits a `stopped` event if needed.
 
 If a worker is still claiming a job when you call `stop()`, the job's handler runs as for any active job, as long as the job is ready to start within the timeout. For a [`transactional`](./workers.md#work-name-options-handler) worker, ready includes opening its transaction. A job that isn't ready when the timeout runs out is failed without starting its handler. Failing it spends an attempt like any failure (with retries left it goes to `retry`). `stop()` waits for that failure to settle, which can extend shutdown past the timeout. With `graceful: false`, such a job is failed at once.
+
+With [`registerInstance`](./constructor.md#registerinstance) on, `stop()` also marks the instance as stopped. When the database doesn't answer, `stop()` gives up on that update after 2 seconds.
 
 **Arguments**
 
@@ -100,7 +102,7 @@ Gets the database schema version.
 
 ```js
 const version = await boss.schemaVersion()
-// 46
+// 49
 ```
 
 ### `supervise(name, options)`

@@ -178,6 +178,8 @@ The CLI reads the database connection from these sources, in order of precedence
 
    Supported: `PGBOSS_DATABASE_URL`, `PGBOSS_HOST`, `PGBOSS_PORT`, `PGBOSS_DATABASE`, `PGBOSS_USER`, `PGBOSS_PASSWORD`, `PGBOSS_SCHEMA`, `PGBOSS_BACKEND`.
 
+   The CLI exits with an error when the port is invalid. In Kubernetes, a service named `pgboss` sets `PGBOSS_PORT` to a `tcp://` URL in the pods of its namespace. Pass `--port` in those pods.
+
    With these variables, admin credentials for migrations sit beside the application's own database credentials (for example, `DATABASE_URL` for the app and `PGBOSS_DATABASE_URL` for migrations).
 
 3. **Config file** (pgboss.json, .pgbossrc or .pgbossrc.json in current directory, or specify with `--config`)
