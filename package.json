@@ -50,6 +50,11 @@
     "vite": "^8.4.6",
     "vitest": "^5.1.2"
   },
+  "overrides": {
+    "prisma": {
+      "mysql2": "^3.26.1"
+    }
+  },
   "scripts": {
     "build": "npm run clean && tsc --project tsconfig.build.json",
     "clean": "node -e \"fs.rmSync('dist',{recursive:true,force:true})\"",
