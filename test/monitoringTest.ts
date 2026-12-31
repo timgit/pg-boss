@@ -261,7 +261,7 @@ describe('monitoring', function () {
     // Verify old warning exists using the getWarningsCount plan
     const countSql = plans.getWarningsCount(ctx.schema)
     const beforeResult = await db.executeSql(countSql, ['test_old'])
-    expect(beforeResult.rows[0].count).toBe(1)
+    expect(Number(beforeResult.rows[0].count)).toBe(1)
 
     // Wait for the supervise interval to run maintainWarnings
     await delay(2000)
@@ -270,7 +270,7 @@ describe('monitoring', function () {
     const afterResult = await db.executeSql(countSql, ['test_old'])
 
     // The old warning (2 days old) should be deleted since retention is 1 day
-    expect(afterResult.rows[0].count).toBe(0)
+    expect(Number(afterResult.rows[0].count)).toBe(0)
 
     // Stop the boss before closing the database to avoid errors from the supervisor
     await ctx.boss.stop()
@@ -300,8 +300,8 @@ describe('monitoring', function () {
     const expired = await db.executeSql(countSql, ['test_expired'])
     const kept = await db.executeSql(countSql, ['test_kept'])
 
-    expect(expired.rows[0].count).toBe(0)
-    expect(kept.rows[0].count).toBe(1)
+    expect(Number(expired.rows[0].count)).toBe(0)
+    expect(Number(kept.rows[0].count)).toBe(1)
 
     await ctx.boss.stop()
     await db.close()

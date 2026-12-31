@@ -306,7 +306,9 @@ describe('key_strict_fifo', function () {
       await ctx.boss.createQueue(ctx.schema, { policy: 'key_strict_fifo', partition })
 
       // The older job is deferred, so the newer ready job runs first via the deferred-job carve-out
-      const deferred = await ctx.boss.send(ctx.schema, { order: 1 }, { singletonKey: 'A', startAfter: 1 })
+      // It must still be deferred at the first fetch, and two sends can take seconds on CockroachDB
+      const deferral = helper.isCockroachDb ? 10 : 1
+      const deferred = await ctx.boss.send(ctx.schema, { order: 1 }, { singletonKey: 'A', startAfter: deferral })
       const ready = await ctx.boss.send(ctx.schema, { order: 2 }, { singletonKey: 'A', retryLimit: 1, retryDelay: 0 })
 
       const [job] = await ctx.boss.fetch(ctx.schema)
@@ -314,7 +316,7 @@ describe('key_strict_fifo', function () {
       await ctx.boss.fail(ctx.schema, job.id)
 
       // Let the deferred job's startAfter pass so it competes for the key head
-      await delay(1500)
+      await delay(deferral * 1000 + 500)
 
       // The retry job must remain the key's head; if the deferred job claimed it,
       // the key would deadlock (head blocked by the retry sibling, retry not the head)
@@ -633,9 +635,11 @@ describe('key_strict_fifo', function () {
     // Direct SQL insert with NULL singleton_key should be rejected by CHECK constraint
     const db = ctx.boss.getDb()
     const schema = ctx.bossConfig.schema || 'pgboss'
+    // CockroachDB has one job table and no partitions
+    const table = helper.isCockroachDb ? 'job' : 'job_common'
 
     await expect(db.executeSql(`
-      INSERT INTO ${schema}.job_common (name, data, policy)
+      INSERT INTO ${schema}.${table} (name, data, policy)
       VALUES ($1, $2::text::jsonb, 'key_strict_fifo')
     `, [ctx.schema, JSON.stringify({ test: 'data' })]))
       .rejects.toThrow(/singleton_key/)

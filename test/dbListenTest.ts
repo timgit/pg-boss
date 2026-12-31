@@ -21,7 +21,8 @@ async function terminateListener (db: any, channel: string): Promise<void> {
 // The built-in Db.listen path is the pg.Pool/pg.Client driver: a dedicated session-pinned client,
 // pg_terminate_backend, and capped-backoff reconnection. None of that exists for embedded
 // single-connection PGlite, so skip the whole file there (PGlite's listen is covered via fromPglite).
-helper.describePglite('db listen/notify', function () {
+// CockroachDB has no LISTEN.
+helper.describeMultiConnectionOnly('db listen/notify', function () {
   it('detects a silent half-open listener and restores the subscription', async function () {
     const config = helper.getConfig()
     if (!config.host || !config.port) throw new Error('Postgres host and port are required')

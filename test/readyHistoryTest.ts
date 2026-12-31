@@ -15,7 +15,8 @@ describe('readyHistory', function () {
     const readHistory = async (): Promise<number[]> => {
       const { rows } = await db.executeSql(
         `SELECT ready_history FROM ${ctx.schema}.queue WHERE name = $1`, [queue])
-      return rows[0].ready_history
+      // CockroachDB returns integer arrays as strings
+      return rows[0].ready_history.map(Number)
     }
     // The monitor only runs for queues whose monitor_claim_on is older than monitorIntervalSeconds;
     // age it so each manual supervise() actually performs a cycle. (monitor_on is written by the

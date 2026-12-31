@@ -684,7 +684,7 @@ describe('flows', function () {
         { ref: 'parent', name: ctx.schema, options: { id: 'not-a-uuid' } },
         { ref: 'child', name: ctx.schema, dependsOn: ['parent'] }
       ])
-    }).rejects.toThrow('invalid input syntax for type uuid')
+    }).rejects.toThrow(/invalid input syntax for type uuid|could not parse "not-a-uuid" as type uuid/)
 
     const fetched = await ctx.boss.fetch(ctx.schema, { batchSize: 10 })
     expect(fetched.length).toBe(0)

@@ -320,7 +320,7 @@ describe('ops', function () {
       // the connection belongs to the caller, so pg-boss must not have closed it, and with
       // nothing to close the second stop must not shut anything down again either
       const { rows } = await db.executeSql('select 1 as one')
-      expect(rows[0].one).toBe(1)
+      expect(Number(rows[0].one)).toBe(1)
       expect(stoppedCount).toBe(1)
     } finally {
       await db.close()
@@ -416,7 +416,8 @@ describe('ops', function () {
     expect(ctx.boss.isTimekeeping()).toBe(false)
   })
 
-  it('should leave the maintenance flag set when a supervise pass is skipped', async function () {
+  // The vacuum check it holds doesn't run on CockroachDB
+  helper.itPostgresOnly('should leave the maintenance flag set when a supervise pass is skipped', async function () {
     // The same property as the cron pass one in scheduleTest, on the other flag stop() waits for.
     // A supervise pass anchors its timer partway through, before a tail that ends in DDL, so the
     // next attempt can fire while the tail is still running. That attempt must leave the flag
@@ -489,7 +490,8 @@ describe('ops', function () {
     expect(ctx.boss.isMaintaining()).toBe(false)
   })
 
-  it('should run a manual supervise() after the background pass in flight, not alongside it', async function () {
+  // The vacuum check it holds doesn't run on CockroachDB
+  helper.itPostgresOnly('should run a manual supervise() after the background pass in flight, not alongside it', async function () {
     const clock = new TestClock()
     ctx.boss = await helper.start({ ...ctx.bossConfig, clock, supervise: true, superviseIntervalSeconds: 1 })
 
