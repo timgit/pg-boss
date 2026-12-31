@@ -846,7 +846,11 @@ describe('failure', function () {
       expect(await drain(ctx.schema)).toEqual(order)
     })
 
-    it(`jobs failed together keep their order in a key_strict_fifo dead letter queue (${path})`, async function () {
+    // PGlite's clock has millisecond steps. The distributed path writes each copy with its own
+    // statement, and two copies written in one millisecond have no order.
+    const itOrdered = distributed ? helper.itPglite : it
+
+    itOrdered(`jobs failed together keep their order in a key_strict_fifo dead letter queue (${path})`, async function () {
       ctx.boss = await helper.start({ ...ctx.bossConfig, noDefault: true, __test__distributed: distributed })
 
       const deadLetter = `${ctx.schema}_dlq`
@@ -860,6 +864,8 @@ describe('failure', function () {
         const id: string | null = await ctx.boss.send(ctx.schema, { n }, { singletonKey: 'A', retryLimit: 0 })
         assertTruthy(id)
         ids.unshift(id)
+        // Keeps two sends out of one millisecond
+        await delay(2)
       }
 
       const { affected } = await ctx.boss.fail(ctx.schema, ids)
