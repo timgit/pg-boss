@@ -58,7 +58,7 @@ await db.transaction(async (tx) => {
 
 ## Prisma
 
-Requires Prisma v7+ with `@prisma/adapter-pg`.
+Requires Prisma v7 with `@prisma/adapter-pg`.
 
 ```ts
 import { fromPrisma } from 'pg-boss'

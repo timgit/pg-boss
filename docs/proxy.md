@@ -20,6 +20,8 @@ npm install @pg-boss/proxy
 DATABASE_URL="postgres://user:password@localhost:5432/mydb" npx @pg-boss/proxy
 ```
 
+The command listens on every IPv4 interface, and [basic authentication](#authentication) is off until you configure it. Set [`HOST=localhost`](#env-host) to accept only local connections.
+
 Then visit:
 
 - `http://localhost:3000`: proxy home page with links to all endpoints
@@ -366,7 +368,7 @@ The proxy also reads these environment variables.
 | - | - |
 | [`DATABASE_URL`](#database-url) | |
 | [`PORT`](#env-port) | `3000` |
-| [`HOST`](#env-host) | `localhost` |
+| [`HOST`](#env-host) | `0.0.0.0` for the `pg-boss-proxy` command, otherwise `localhost` |
 | [`PGBOSS_PROXY_INSTANCE_NAME`](#pgboss-proxy-instance-name) | `pg-boss-proxy` |
 | [`PGBOSS_PROXY_PREFIX`](#pgboss-proxy-prefix) | `/api` |
 | [`PGBOSS_PROXY_REQUEST_LOGGER`](#pgboss-proxy-request-logger) | `true` |
@@ -401,7 +403,9 @@ Default: `3000`
 
 The listening hostname.
 
-Default: `localhost`
+Default: `0.0.0.0`, every IPv4 interface, for the `pg-boss-proxy` command, which `npx @pg-boss/proxy` runs. A server started with `createProxyServerNode()` defaults to `localhost`.
+
+In a container, leave `HOST` unset. To accept connections only from the Docker host, publish the port as `127.0.0.1:3000:3000`.
 
 #### `PGBOSS_PROXY_INSTANCE_NAME`
 
