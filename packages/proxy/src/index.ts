@@ -12,7 +12,6 @@ import {
 } from 'pg-boss'
 import type { Context, MiddlewareHandler } from 'hono'
 import { bodyLimit } from 'hono/body-limit'
-import { HTTPException } from 'hono/http-exception'
 import { basePath } from 'hono/route'
 import type { ContentfulStatusCode } from 'hono/utils/http-status'
 import {
@@ -193,15 +192,17 @@ export async function createProxyService (options: ProxyOptions): Promise<ProxyS
   }
 
   app.onError(async (error, context) => {
-    // A refusal keeps its status and the headers a client acts on, and gets the JSON envelope.
-    if (error instanceof HTTPException && error.status < 500) {
-      const refusal = error.getResponse()
+    // A refusal keeps its status and the headers a client acts on, and gets the JSON envelope. An
+    // HTTPException is known by its getResponse(), as in Hono's own handler, because one from another
+    // copy of hono fails instanceof.
+    const refusal = 'getResponse' in error ? error.getResponse() : null
+    if (refusal && refusal.status < 500) {
       for (const name of ['www-authenticate', 'retry-after']) {
         const value = refusal.headers.get(name)
         if (value) context.header(name, value)
       }
       for (const cookie of refusal.headers.getSetCookie()) context.header('set-cookie', cookie, { append: true })
-      return errorResponse(context, error.status, error.message || await refusal.text())
+      return errorResponse(context, refusal.status as ContentfulStatusCode, error.message || await refusal.text())
     }
 
     const message = exposeErrors && error instanceof Error

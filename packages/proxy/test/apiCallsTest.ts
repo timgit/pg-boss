@@ -1235,6 +1235,21 @@ describe('proxy api routes', () => {
     expect(await response.json()).toEqual({ ok: false, error: { message: 'mw says no' } })
   })
 
+  it('keeps the status of an HTTPException from another copy of hono', async () => {
+    const { boss } = createBossMock()
+    // Another copy's class fails instanceof, and has the same shape.
+    const middleware: MiddlewareHandler = async () => {
+      const message = 'the other copy says no'
+      throw Object.assign(new Error(message), { status: 403, getResponse: () => new Response(message, { status: 403 }) })
+    }
+
+    const { app } = await createProxyService({ options: {}, bossFactory: () => boss as any, middleware })
+
+    const response = await app.fetch(await postJson('http://local/api/send', { name: 'queue' }))
+    expect(response.status).toBe(403)
+    expect(await response.json()).toEqual({ ok: false, error: { message: 'the other copy says no' } })
+  })
+
   it('keeps the retry and cookie headers of an HTTPException refusal', async () => {
     const { boss } = createBossMock()
     const middleware: MiddlewareHandler = async () => {
