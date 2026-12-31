@@ -381,6 +381,77 @@ describe('queuePolicy', function () {
       expect(job3.singletonKey).toBe('a')
     })
 
+    // The state each policy's key is held in for a resumed job
+    const resumeHolders = [
+      { policy: 'short', state: 'created' },
+      { policy: 'stately', state: 'created' },
+      { policy: 'exclusive', state: 'active' }
+    ] as const
+
+    resumeHolders.forEach(({ policy, state }) => {
+      it(`${policy} policy skips a resumed job whose key another job holds using partition=${partition}`, async function () {
+        ctx.boss = await helper.start({ ...ctx.bossConfig, noDefault: true })
+
+        await ctx.boss.createQueue(ctx.schema, { policy, partition })
+
+        const cancelled = async (singletonKey: string) => {
+          const id = await ctx.boss!.send(ctx.schema, null, { singletonKey })
+          assertTruthy(id)
+          await ctx.boss!.cancel(ctx.schema, id)
+          return id
+        }
+
+        const held = await cancelled('held')
+        const oldest = await cancelled('free')
+        const newest = await cancelled('free')
+        const holder = await ctx.boss.send(ctx.schema, null, { singletonKey: 'held' })
+        assertTruthy(holder)
+
+        if (state === 'active') {
+          await ctx.boss.fetch(ctx.schema)
+        }
+
+        const result = await ctx.boss.resume(ctx.schema, [newest, held, oldest])
+        expect(result.requested).toBe(3)
+        expect(result.affected).toBe(1)
+
+        const states = async () => Object.fromEntries((await ctx.boss!.findJobs(ctx.schema)).map(job => [job.id, job.state]))
+        expect(await states()).toEqual({ [held]: 'cancelled', [oldest]: 'created', [newest]: 'cancelled', [holder]: state })
+
+        // The key is free again once its holder has finished
+        await ctx.boss.cancel(ctx.schema, holder)
+        expect((await ctx.boss.resume(ctx.schema, held)).affected).toBe(1)
+      })
+    })
+
+    ;(['stately', 'exclusive'] as const).forEach(policy => {
+      it(`${policy} policy skips a retried job whose key another job holds using partition=${partition}`, async function () {
+        ctx.boss = await helper.start({ ...ctx.bossConfig, noDefault: true })
+
+        await ctx.boss.createQueue(ctx.schema, { policy, partition, retryLimit: 0 })
+
+        const run = async (singletonKey: string, retryLimit = 0) => {
+          const id = await ctx.boss!.send(ctx.schema, null, { singletonKey, retryLimit, retryDelay: 60 })
+          assertTruthy(id)
+          await ctx.boss!.fetch(ctx.schema)
+          await ctx.boss!.fail(ctx.schema, id)
+          return id
+        }
+
+        const held = await run('held')
+        const oldest = await run('free')
+        const newest = await run('free')
+        const holder = await run('held', 1)
+
+        const result = await ctx.boss.retry(ctx.schema, [newest, held, oldest])
+        expect(result.requested).toBe(3)
+        expect(result.affected).toBe(1)
+
+        const states = Object.fromEntries((await ctx.boss.findJobs(ctx.schema)).map(job => [job.id, job.state]))
+        expect(states).toEqual({ [held]: 'failed', [oldest]: 'retry', [newest]: 'failed', [holder]: 'retry' })
+      })
+    })
+
     it(`exclusive policy only allows 1 active,retry,created job using partition=${partition}`, async function () {
       ctx.boss = await helper.start({ ...ctx.bossConfig, noDefault: true })
 

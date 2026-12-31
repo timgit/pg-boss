@@ -59,6 +59,33 @@ describe('cancel', function () {
     expect(stillAhead.startAfter.getTime()).toBe(future.startAfter.getTime())
   })
 
+  it('should skip a job whose throttle slot was taken while it was cancelled', async function () {
+    ctx.boss = await helper.start(ctx.bossConfig)
+
+    const throttled = { singletonSeconds: 3600, singletonKey: 'a' }
+    const singletonOn = new Date(Date.UTC(2020, 0, 1))
+    const first = await ctx.boss.send(ctx.schema, null, throttled)
+    assertTruthy(first)
+    await ctx.boss.cancel(ctx.schema, first)
+
+    const second = await ctx.boss.send(ctx.schema, null, throttled)
+    assertTruthy(second)
+    const other = await ctx.boss.send(ctx.schema)
+    assertTruthy(other)
+    await ctx.boss.cancel(ctx.schema, other)
+
+    // The two sends can fall on either side of an hour. This puts both jobs in one slot.
+    const db = await helper.getDb()
+    await db.executeSql(`UPDATE ${ctx.schema}.job SET singleton_on = $1 WHERE id = ANY($2::uuid[])`, [singletonOn, [first, second]])
+    await db.close()
+
+    const { affected } = await ctx.boss.resume(ctx.schema, [first, other])
+    expect(affected).toBe(1)
+
+    const states = Object.fromEntries((await ctx.boss.findJobs(ctx.schema)).map(job => [job.id, job.state]))
+    expect(states).toEqual({ [first]: 'cancelled', [second]: 'created', [other]: 'created' })
+  })
+
   it('should keep a resumed job past the retention window it had when cancelled', async function () {
     const clock = new TestClock()
     ctx.boss = await helper.start({ ...ctx.bossConfig, clock })

@@ -753,6 +753,8 @@ await boss.resume('email-send', jobId)
 
 Resumes a set of cancelled jobs.
 
+Like `cancel([ids])`, this is a best-effort batch. A job stays cancelled while another job holds its `singletonKey` in the [states of the queue's policy](./queues.md#job-states-that-hold-a-key), or holds its `singletonSeconds` time slot. Of the jobs in the batch that share a key, only the oldest is resumed. `affected` counts the jobs that were resumed.
+
 ```js
 await boss.resume('email-send', [jobId1, jobId2])
 ```
@@ -768,6 +770,8 @@ await boss.retry('email-send', jobId)
 ### `retry(name, [ids], options)`
 
 Retries a set of failed jobs.
+
+Like `cancel([ids])`, this is a best-effort batch. On a `stately` or `exclusive` queue, a job stays failed while another job holds its `singletonKey` in the [states of the queue's policy](./queues.md#job-states-that-hold-a-key). Of the jobs in the batch that share a key, only the oldest is retried. `affected` counts the jobs that were retried.
 
 ```js
 // requeue failed jobs for another attempt
