@@ -3360,6 +3360,8 @@ class Manager extends EventEmitter implements types.EventsMixin {
 
     const db = this.assertDb(options)
     const { table } = await this.getQueueCache(name)
+    // Which destination queues have `notify` on is read in the statement.
+    const notify = !this.config.noListenNotify
 
     // CockroachDB rejects the single-statement version, which has a DELETE and an INSERT on one
     // table. The same move runs as statements in one transaction. See plans.selectRedriveCandidates.
@@ -3371,7 +3373,7 @@ class Manager extends EventEmitter implements types.EventsMixin {
 
         const ids: string[] = rows.map((row: { id: string }) => row.id)
         const newIds: string[] = rows.map((row: { new_id: string }) => row.new_id)
-        const { rows: inserted } = await tx.executeSql(plans.insertRedrivenJobs(this.config.schema, table), [ids, filter[0], newIds, name])
+        const { rows: inserted } = await tx.executeSql(plans.insertRedrivenJobs(this.config.schema, table, notify), [ids, filter[0], newIds, name])
 
         const created = new Set(inserted.map((row: { id: string }) => row.id))
         const moved = ids.filter((_, i) => created.has(newIds[i]))
@@ -3388,7 +3390,7 @@ class Manager extends EventEmitter implements types.EventsMixin {
       })
     }
 
-    const sql = plans.redriveJobs(this.config.schema, table)
+    const sql = plans.redriveJobs(this.config.schema, table, notify)
     const result = await db.executeSql(sql, [name, ...filter, limit])
     return Number(result.rows[0].moved)
   }
@@ -3446,8 +3448,8 @@ class Manager extends EventEmitter implements types.EventsMixin {
     Attorney.assertQueueName(name)
     const db = this.assertDb(options)
     const ids = this.mapCompletionIdArg(id, 'resume')
-    const { table } = await this.getQueueCache(name)
-    const sql = plans.resumeJobs(this.config.schema, table)
+    const { table, notify } = await this.getQueueCache(name)
+    const sql = plans.resumeJobs(this.config.schema, table, this.#notifyEnabled(notify))
     const result = await db.executeSql(sql, [name, ids])
     await this.#reduceRetained(options, name, result, false)
     return this.mapCommandResponse(ids, result)
@@ -3486,8 +3488,8 @@ class Manager extends EventEmitter implements types.EventsMixin {
     Attorney.assertQueueName(name)
     const db = options.db || this.db
     const ids = this.mapCompletionIdArg(id, 'retry')
-    const { table } = await this.getQueueCache(name)
-    const sql = plans.retryJobs(this.config.schema, table)
+    const { table, notify } = await this.getQueueCache(name)
+    const sql = plans.retryJobs(this.config.schema, table, this.#notifyEnabled(notify))
     const result = await db.executeSql(sql, [name, ids])
     return this.mapCommandResponse(ids, result)
   }
