@@ -516,4 +516,25 @@ describe('spy', function () {
     ])
     expect(result).toBe('timeout')
   })
+
+  it('should track the creation of every job in a flow', async function () {
+    ctx.boss = await helper.start({ ...ctx.bossConfig, __test__enableSpies: true })
+
+    const childQueue = ctx.schema + '_child'
+    await ctx.boss.createQueue(childQueue)
+
+    const parentSpy = ctx.boss.getSpy(ctx.schema)
+    const childSpy = ctx.boss.getSpy(childQueue)
+
+    const ids = await ctx.boss.flow([
+      { ref: 'parent', name: ctx.schema, data: { step: 1 } },
+      { ref: 'child', name: childQueue, data: { step: 2 }, dependsOn: ['parent'] }
+    ])
+
+    const parent = await parentSpy.waitForJobWithId(ids.parent, 'created')
+    const child = await childSpy.waitForJobWithId(ids.child, 'created')
+
+    expect(parent.data).toEqual({ step: 1 })
+    expect(child.data).toEqual({ step: 2 })
+  })
 })
