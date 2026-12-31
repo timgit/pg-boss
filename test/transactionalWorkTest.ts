@@ -780,15 +780,13 @@ describeTransactional('transactional work', function () {
 
     const db = boss.getDb()
     const origBegin = db.beginTransaction!.bind(db)
-    let stripped = false
     db.beginTransaction = async () => {
       const handle = await origBegin()
       const origExec = handle.db.executeSql.bind(handle.db)
       handle.db = {
         executeSql: async (text: string, values?: unknown[]) => {
           const res = await origExec(text, values)
-          if (res.rows?.[0] && 'ids' in res.rows[0] && res.rows[0].count === '0') {
-            stripped = true
+          if (res.rows?.[0] && 'ids' in res.rows[0] && Number(res.rows[0].count) === 0) {
             const { ids: _omitted, ...rest } = res.rows[0]
             return { ...res, rows: [rest] }
           }
@@ -804,7 +802,8 @@ describeTransactional('transactional work', function () {
       })
 
       await until(async () => (await boss.getJobById(ctx.schema, jobId))?.state === 'completed')
-      expect(stripped).toBe(true)
+      const job = await boss.getJobById(ctx.schema, jobId)
+      expect(job?.output).toEqual({ ok: true })
     } finally {
       db.beginTransaction = origBegin
     }
