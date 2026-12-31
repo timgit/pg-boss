@@ -513,7 +513,12 @@ for (const distributed of [false, true]) {
       // Holds a batch of `count` jobs in one handler until released. `respond` builds the handler's
       // return value; `during` runs inside the handler before it waits, with the batch it was given.
       // `retryLimits` holds the retry limit of each job, 5 by default.
-      async function holdBatch (count: number, options: Record<string, unknown> = {}, during?: (jobs: types.Job[]) => Promise<void>, retryLimits: number[] = []) {
+      // Every other option goes to work().
+      async function holdBatch (count: number, { during, retryLimits = [], ...options }: {
+        during?: (jobs: types.Job[]) => Promise<void>
+        retryLimits?: number[]
+        [workOption: string]: unknown
+      } = {}) {
         const boss = ctx.boss!
         const ids: string[] = []
 
@@ -602,9 +607,12 @@ for (const distributed of [false, true]) {
         await ctx.boss.updateQueue(ctx.schema, { heartbeatSeconds: 10 })
 
         let earlyId = ''
-        const { ids, byId, release } = await holdBatch(2, { heartbeatRefreshSeconds: 0.3 }, async jobs => {
-          earlyId = jobs[0].id
-          await ctx.boss!.complete(ctx.schema, jobs[0], { early: true })
+        const { ids, byId, release } = await holdBatch(2, {
+          heartbeatRefreshSeconds: 0.3,
+          during: async jobs => {
+            earlyId = jobs[0].id
+            await ctx.boss!.complete(ctx.schema, jobs[0], { early: true })
+          }
         })
         const laterId = ids.find(id => id !== earlyId)!
 
@@ -689,7 +697,7 @@ for (const distributed of [false, true]) {
           ctx.boss = await helper.start(config({ __test__enableSpies: true }))
           const spy = ctx.boss.getSpy(ctx.schema)
 
-          const { ids: [lostId, heldId], release } = await holdBatch(2, { perJobResults: true }, undefined, [5, 0])
+          const { ids: [lostId, heldId], release } = await holdBatch(2, { perJobResults: true, retryLimits: [5, 0] })
 
           await lose(lostId)
           release(jobs => jobs.map(job => ({ id: job.id, status, output: { by: 'batch' } })))
