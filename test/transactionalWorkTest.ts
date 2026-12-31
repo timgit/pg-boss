@@ -630,6 +630,147 @@ describeTransactional('transactional work', function () {
     expect(rows.length).toBe(1)
   })
 
+  it('should roll back when a single job settled inside a rolled-back savepoint loses its claim', async function () {
+    ctx.boss = await helper.start(ctx.bossConfig)
+
+    const ledger = `${ctx.schema}.ledger`
+    const db = ctx.boss.getDb()
+    await db.executeSql(`CREATE TABLE ${ledger} (attempt int)`)
+
+    const jobId = await ctx.boss.send(ctx.schema, { work: true }, { retryLimit: 1, retryDelay: 0 })
+    helper.assertTruthy(jobId)
+
+    await ctx.boss.work(ctx.schema, { transactional: true, pollingIntervalSeconds: 0.5 }, async ([job], tx) => {
+      await tx.executeSql(`INSERT INTO ${ledger} VALUES ($1)`, [job.retryCount])
+
+      if (job.retryCount === 0) {
+        await tx.executeSql('SAVEPOINT sp')
+        await ctx.boss!.complete(ctx.schema, job.id, null, { db: tx })
+        await tx.executeSql('ROLLBACK TO SAVEPOINT sp')
+        // Simulate losing the claim after the savepoint rolled back the manual settle.
+        await ctx.boss!.fail(ctx.schema, job.id, new Error('expired'))
+      }
+    })
+
+    await until(async () => (await ctx.boss!.getJobById(ctx.schema, jobId))?.state === 'completed')
+
+    const { rows } = await db.executeSql(`SELECT attempt FROM ${ledger} ORDER BY attempt`)
+    expect(rows.map(row => row.attempt)).toEqual([1])
+  })
+
+  it('should roll back a batch when a rolled-back manual settle leaves a sibling claim lost', async function () {
+    ctx.boss = await helper.start(ctx.bossConfig)
+
+    const ledger = `${ctx.schema}.ledger`
+    const db = ctx.boss.getDb()
+    await db.executeSql(`CREATE TABLE ${ledger} (id serial)`)
+
+    const id1 = await ctx.boss.send(ctx.schema, { n: 1 }, { retryLimit: 0 })
+    const id2 = await ctx.boss.send(ctx.schema, { n: 2 }, { retryLimit: 0 })
+    helper.assertTruthy(id1)
+    helper.assertTruthy(id2)
+
+    await ctx.boss.work(ctx.schema, { transactional: true, batchSize: 2, pollingIntervalSeconds: 0.5 }, async (jobs, tx) => {
+      await tx.executeSql(`INSERT INTO ${ledger} DEFAULT VALUES`)
+      await tx.executeSql('SAVEPOINT sp')
+      await ctx.boss!.complete(ctx.schema, jobs[0].id, null, { db: tx })
+      await tx.executeSql('ROLLBACK TO SAVEPOINT sp')
+      await ctx.boss!.fail(ctx.schema, jobs[1].id, new Error('lost'))
+    })
+
+    await until(async () => {
+      const jobs = await Promise.all([ctx.boss!.getJobById(ctx.schema, id1), ctx.boss!.getJobById(ctx.schema, id2)])
+      return jobs.every(job => job?.state === 'failed')
+    })
+
+    const { rows } = await db.executeSql(`SELECT id FROM ${ledger}`)
+    expect(rows.length).toBe(0)
+  })
+
+  it('should restore settled ids when recovering from an aborted subtransaction with ROLLBACK TO SAVEPOINT', async function () {
+    ctx.boss = await helper.start(ctx.bossConfig)
+
+    const ledger = `${ctx.schema}.ledger`
+    const db = ctx.boss.getDb()
+    await db.executeSql(`CREATE TABLE ${ledger} (attempt int PRIMARY KEY)`)
+
+    const jobId = await ctx.boss.send(ctx.schema, { work: true }, { retryLimit: 1, retryDelay: 0 })
+    helper.assertTruthy(jobId)
+
+    await ctx.boss.work(ctx.schema, { transactional: true, pollingIntervalSeconds: 0.5 }, async ([job], tx) => {
+      await tx.executeSql(`INSERT INTO ${ledger} VALUES ($1)`, [job.retryCount])
+
+      if (job.retryCount === 0) {
+        await tx.executeSql('SAVEPOINT sp')
+        await ctx.boss!.deleteJob(ctx.schema, job.id, { db: tx })
+        try {
+          await tx.executeSql(`INSERT INTO ${ledger} VALUES ($1)`, [job.retryCount])
+        } catch {
+          await tx.executeSql('ROLLBACK TO SAVEPOINT sp')
+        }
+        await ctx.boss!.fail(ctx.schema, job.id, new Error('expired'))
+      }
+    })
+
+    await until(async () => (await ctx.boss!.getJobById(ctx.schema, jobId))?.state === 'completed')
+
+    const { rows } = await db.executeSql(`SELECT attempt FROM ${ledger} ORDER BY attempt`)
+    expect(rows.map(row => row.attempt)).toEqual([1])
+  })
+
+  it('should track nested savepoints and ignore rollback keywords inside string literals', async function () {
+    ctx.boss = await helper.start(ctx.bossConfig)
+
+    const ledger = `${ctx.schema}.ledger`
+    const db = ctx.boss.getDb()
+    await db.executeSql(`CREATE TABLE ${ledger} (note text)`)
+
+    const jobId = await ctx.boss.send(ctx.schema, { work: true }, { retryLimit: 0 })
+    helper.assertTruthy(jobId)
+
+    await ctx.boss.work(ctx.schema, { transactional: true }, async ([job], tx) => {
+      await tx.executeSql('SAVEPOINT outer_sp')
+      await ctx.boss!.complete(ctx.schema, job.id, { kept: true }, { db: tx })
+      await tx.executeSql(`INSERT INTO ${ledger} VALUES ('ROLLBACK TO SAVEPOINT outer_sp')`)
+      await tx.executeSql('SAVEPOINT inner_sp')
+      await tx.executeSql('RELEASE SAVEPOINT inner_sp')
+    })
+
+    await until(async () => (await ctx.boss!.getJobById(ctx.schema, jobId))?.state === 'completed')
+
+    const { rows } = await db.executeSql(`SELECT note FROM ${ledger}`)
+    expect(rows).toEqual([{ note: 'ROLLBACK TO SAVEPOINT outer_sp' }])
+  })
+
+  it('should roll back when a handler settles via fail inside a rolled-back savepoint and loses its claim', async function () {
+    ctx.boss = await helper.start(ctx.bossConfig)
+
+    const ledger = `${ctx.schema}.ledger`
+    const db = ctx.boss.getDb()
+    await db.executeSql(`CREATE TABLE ${ledger} (attempt int)`)
+
+    const jobId = await ctx.boss.send(ctx.schema, { work: true }, { retryLimit: 1, retryDelay: 0 })
+    helper.assertTruthy(jobId)
+
+    await ctx.boss.work(ctx.schema, { transactional: true, pollingIntervalSeconds: 0.5 }, async ([job], tx) => {
+      await tx.executeSql(`INSERT INTO ${ledger} VALUES ($1)`, [job.retryCount])
+
+      if (job.retryCount === 0) {
+        await tx.executeSql('SAVEPOINT outer_sp')
+        await tx.executeSql('SAVEPOINT outer_sp')
+        await ctx.boss!.fail(ctx.schema, job.id, new Error('inner'), { db: tx })
+        // Rolls back the inner savepoint. The outer savepoint still has an empty settled set.
+        await tx.executeSql('ROLLBACK TO outer_sp')
+        await ctx.boss!.fail(ctx.schema, job.id, new Error('expired'))
+      }
+    })
+
+    await until(async () => (await ctx.boss!.getJobById(ctx.schema, jobId))?.state === 'completed')
+
+    const { rows } = await db.executeSql(`SELECT attempt FROM ${ledger} ORDER BY attempt`)
+    expect(rows.map(row => row.attempt)).toEqual([1])
+  })
+
   it('should name the handler in the rollback when it settled the job with its own sql', async function () {
     ctx.boss = await helper.start(ctx.bossConfig)
 

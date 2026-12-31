@@ -16,6 +16,7 @@ import { delay, isConnectionError, resolveWithinSeconds, toJsonText, toStorableJ
 import * as types from './types.ts'
 import Worker from './worker.ts'
 import { JobSpy, type JobSpyInterface } from './spy.ts'
+import { applySavepoints, type SavepointSnapshot } from './savepoints.ts'
 import { emitWarning, persistWarning, WARNING_TYPES } from './warning.ts'
 import Telemetry, { type TraceCarrier } from './telemetry.ts'
 
@@ -325,7 +326,7 @@ class Manager extends EventEmitter implements types.EventsMixin {
   #spies: Map<string, JobSpy>
   // Job ids are unique within a queue. Each transaction tracks the retryCount of each claim
   // and the ids the handler settled in that queue. The weak keys let the batch go with the transaction.
-  #handlerClaims: WeakMap<types.IDatabase, { name: string, attempts: Map<string, number>, settled: Set<string> }>
+  #handlerClaims: WeakMap<types.IDatabase, { name: string, attempts: Map<string, number>, settled: Set<string>, savepoints: SavepointSnapshot[] }>
   // Which GUC this server bounds a transaction with, resolved on the first transactional batch and
   // kept for the life of the process. Resolving to null means neither is recognised, or the probe
   // itself failed; a failed probe clears the memo and sets the instant before which no batch asks
@@ -862,6 +863,7 @@ class Manager extends EventEmitter implements types.EventsMixin {
     // is idempotent, so the catch can settle it without tracking whether the commit got there
     // first.
     let transaction: types.TransactionHandle | null = null
+    let handlerDb: types.IDatabase | null = null
     // The handler's own promise, kept past the race below so the batch can tell a handler that
     // outran its timeout from one that returned.
     let handling: Promise<unknown> | undefined
@@ -887,13 +889,22 @@ class Manager extends EventEmitter implements types.EventsMixin {
         const timeoutGuc = timeoutMs > 0 ? await this.#resolveTransactionTimeoutGuc() : null
 
         transaction = await this.db.beginTransaction!()
+        const baseDb = untracked(transaction.db)
         const claims = {
           name,
           attempts: new Map(jobs.map(job => [job.id, job.retryCount])),
-          settled: new Set<string>()
+          settled: new Set<string>(),
+          savepoints: [] as SavepointSnapshot[]
         }
-        // The handler gets the untracked view. Settlements on { db: tx } must use the same claims.
-        for (const db of [transaction.db, untracked(transaction.db)]) {
+        handlerDb = {
+          executeSql: async (text: string, values?: unknown[]) => {
+            const result = await baseDb.executeSql(text, values)
+            applySavepoints(text, claims)
+            return result
+          }
+        }
+        // The handler gets the savepoint-aware untracked view. Settlements on { db: tx } must use the same claims.
+        for (const db of [transaction.db, baseDb, handlerDb]) {
           this.#handlerClaims.set(db, claims)
         }
 
@@ -908,7 +919,7 @@ class Manager extends EventEmitter implements types.EventsMixin {
       }
 
       const handler = Promise.resolve(transaction
-        ? (callback as unknown as types.TransactionalWorkHandler<T>)(handlerJobs, untracked(transaction.db))
+        ? (callback as unknown as types.TransactionalWorkHandler<T>)(handlerJobs, handlerDb!)
         : callback(handlerJobs))
 
       handling = handler
@@ -941,7 +952,7 @@ class Manager extends EventEmitter implements types.EventsMixin {
       } else {
         // Read out before the completion below, which goes through the same complete() and would
         // otherwise record pg-boss's own settle as one the handler made.
-        const settledByHandler = transaction ? this.#takeHandlerSettles(transaction) : null
+        const settledByHandler = transaction ? this.#takeHandlerSettles(transaction, handlerDb) : null
 
         // A transaction's completion is not retried. Its connection held the handler's writes, and a
         // completion on another connection would land without them.
@@ -953,7 +964,7 @@ class Manager extends EventEmitter implements types.EventsMixin {
         completedAffected = completion.affected
 
         if (settledByHandler) {
-          this.#assertClaimHeld(jobIds, completion.affected, settledByHandler)
+          this.#assertClaimHeld(jobIds, completion, settledByHandler)
         }
       }
 
@@ -1233,8 +1244,17 @@ class Manager extends EventEmitter implements types.EventsMixin {
    * regression: direct writes to the job table were never supported. The message has to offer that
    * reading anyway, so the diagnosis is not sent after a claim that was never lost.
    */
-  #assertClaimHeld (jobIds: string[], affected: number, settledByHandler: Set<string>) {
-    const accounted = affected + jobIds.filter(id => settledByHandler.has(id)).length
+  #assertClaimHeld (jobIds: string[], completion: types.CommandResponse, settledByHandler: Set<string>) {
+    let accounted: number
+    if (completion.settled) {
+      const settled = new Set(settledByHandler)
+      for (const id of completion.settled) {
+        settled.add(plans.canonicalUuid(id))
+      }
+      accounted = jobIds.filter(id => settled.has(plans.canonicalUuid(id))).length
+    } else {
+      accounted = completion.affected + jobIds.filter(id => settledByHandler.has(plans.canonicalUuid(id))).length
+    }
 
     if (accounted < jobIds.length) {
       throw new Error(`${jobIds.length - accounted} of ${jobIds.length} job(s) were no longer claimed by this worker when the handler returned, so the transaction was rolled back. Either something took the claim away (expireInSeconds, a heartbeat the database stopped seeing, an operator's cancel() or fail(), another instance's supervisor), or the handler settled the job with SQL of its own instead of complete(), fail(), cancel() or deleteJob() on { db: tx }`)
@@ -1243,10 +1263,11 @@ class Manager extends EventEmitter implements types.EventsMixin {
 
   // The ids the handler settled through its transaction. Taken rather than read, so the completion
   // pg-boss runs next on the same transaction does not add itself to the set.
-  #takeHandlerSettles (transaction: types.TransactionHandle): Set<string> {
+  #takeHandlerSettles (transaction: types.TransactionHandle, handlerDb: types.IDatabase | null): Set<string> {
     const settled = this.#handlerClaims.get(transaction.db)?.settled ?? new Set<string>()
     this.#handlerClaims.delete(transaction.db)
     this.#handlerClaims.delete(untracked(transaction.db))
+    if (handlerDb) this.#handlerClaims.delete(handlerDb)
     return settled
   }
 
