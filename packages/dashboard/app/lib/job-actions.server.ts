@@ -9,9 +9,9 @@ const DONE: Record<JobIntent, string> = {
 }
 
 const UNCHANGED: Record<JobIntent, string> = {
-  retry: 'Job could not be retried (only failed jobs can be retried)',
+  retry: 'Job could not be retried (only failed jobs can be retried, and only while no other job holds the same singleton key)',
   cancel: 'Job could not be cancelled (it may already be completed or cancelled)',
-  resume: 'Job could not be resumed (only cancelled jobs can be resumed)',
+  resume: 'Job could not be resumed (only cancelled jobs can be resumed, and only while no other job holds the same singleton key or time slot)',
   delete: 'Job could not be deleted (it may already be deleted)',
 }
 

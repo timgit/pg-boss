@@ -51,7 +51,7 @@ describe('the job page action', () => {
 
     const result = await act('test-queue', jobId!, 'retry')
 
-    expect(result).toEqual({ success: false, message: 'Job could not be retried (only failed jobs can be retried)' })
+    expect(result).toEqual({ success: false, message: 'Job could not be retried (only failed jobs can be retried, and only while no other job holds the same singleton key)' })
     expect(await stateOf('test-queue', jobId!)).toBe('cancelled')
   })
 
