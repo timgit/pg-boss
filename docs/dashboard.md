@@ -151,6 +151,15 @@ Every warning pg-boss emitted while [`persistWarnings`](#enabling-warning-persis
 
 Dashboard 2.x reads a database on pg-boss schema version 32 or later (pg-boss 12.21 or later). Its version doesn't have to match the pg-boss your application runs.
 
+To make changes, such as retrying a job or adding a schedule, the `pg-boss` installed with the dashboard must be on the database's schema version. Each 2.x release accepts a range of `pg-boss` versions:
+
+| Dashboard | `pg-boss` range | Schema versions it can change |
+| - | - | - |
+| 2.1.2 | `^12.44.0` | 49 |
+| 2.0.0 to 2.1.1 | `^12.40.0` | 49 with pg-boss 12.42 to 12.44, 48 with 12.40 or 12.41 |
+
+npm installs the newest `pg-boss` in the range, unless the same project already has an older one that fits.
+
 The dashboard does not migrate your schema. It doesn't appear in [`getInstances()`](./api/ops.md#getinstances-options), because it starts no pg-boss instance of its own.
 
 Releases before 2.0 were each built for one schema version. Through 1.15.x, a release works only against a database on that version. Opening a job on another version fails with `pg-boss database requires migrations`. From 1.16.0, a 1.x release also works against a newer schema, without showing what the newer schema adds. Each release's versions:
