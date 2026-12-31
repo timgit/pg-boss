@@ -95,11 +95,11 @@ By default, a worker fetches 1 job every 2 seconds.
 
   pg-boss doesn't widen a bound the connection already has. Where a role, a managed provider or a pooler has set the GUC to something stricter, that value stands and this option can't raise it. Transactional handlers are the last place to relax someone else's limit, because they run the longest transactions pg-boss opens. If pg-boss can't ask the server which GUC it recognizes, or can't read the connection's existing bound from `pg_settings`, it emits a [`transaction_timeout_probe`](./events.md#warning) warning once. It then runs its batches with no database-side bound and asks again a minute later.
 
-* **priority**, bool, **deprecated, ignored since 12.30.0**
+* **priority**, bool, **deprecated, no effect**
 
   Same as in [`fetch()`](./jobs#fetch-name-options)
 
-* **orderByCreatedOn**, bool, **deprecated, ignored since 12.30.0**
+* **orderByCreatedOn**, bool, **deprecated, no effect**
 
   Same as in [`fetch()`](./jobs#fetch-name-options)
 
@@ -329,7 +329,7 @@ await boss.work('email-welcome', { batchSize: 5 }, (jobs) => myEmailService.send
 
 By default, workers fetch new jobs by polling every `pollingIntervalSeconds`. A new job waits up to one interval before a worker picks it up. pg-boss can also use Postgres [`LISTEN/NOTIFY`](https://www.postgresql.org/docs/current/sql-notify.html) to wake workers the moment a job is created, which cuts the wait to milliseconds.
 
-**LISTEN/NOTIFY is opt-in and runs on top of polling.** A missed notification (during a brief connection drop, for example) doesn't lose a job, because polling keeps running as a safety net. A notification only tells a worker to fetch now instead of waiting. The locking fetch, queue policies and concurrency limits work the same with or without notifications.
+**LISTEN/NOTIFY is opt-in and runs on top of polling.** A missed notification (during a brief connection drop, for example) doesn't lose a job, because polling keeps running as a safety net. A notification only tells a worker to fetch immediately instead of waiting. The locking fetch, queue policies and concurrency limits work the same with or without notifications.
 
 **Enabling LISTEN/NOTIFY requires two opt-ins:**
 
@@ -354,7 +354,7 @@ await boss.send('email-welcome', { to: 'new@user.com' })
 
 **Notes and limitations:**
 
-- A job that can run now sends a notification that wakes the queue's workers. A future-dated job (`startAfter`, `sendAfter()`, debouncing) due within 30 seconds sends a notification that carries its delay. Each worker then sets a timer for the time the job comes due.
+- A job that is ready to run sends a notification that wakes the queue's workers. A future-dated job (`startAfter`, `sendAfter()`, debouncing) due within 30 seconds sends a notification that carries its delay. Each worker then sets a timer for the time the job comes due.
 - A future-dated job due later than 30 seconds sends no notification. Polling finds it.
 - `retry()`, `resume()` and `redrive()` send the same notifications for the jobs they put back. `redrive()` sends one to each notify-enabled queue it moved jobs into.
 - Before it sleeps, a worker also looks up the queue's next future-dated job. The lookup finds jobs sent before the worker started, retries waiting out `retryDelay` and jobs whose notification was lost while the listener reconnected. It also finds every job that came due since the worker's last lookup, such as a retry with a `retryDelay` of 0, and the worker fetches again at once. A retry that another process writes while the worker sleeps waits for the next poll, as does a job due after the next backstop poll.
@@ -427,12 +427,12 @@ setInterval(() => {
 
 ### `notifyWorker(id)`
 
-Wakes a worker by id to fetch now instead of waiting out the rest of its `pollingIntervalSeconds`.
+Wakes a worker by id to fetch immediately instead of waiting out the rest of its `pollingIntervalSeconds`.
 
 ```js
 const workerId = await boss.work('email-welcome', { pollingIntervalSeconds: 60 }, handler)
 
-// a job was just created. Tell the worker to fetch now instead of
+// a job was just created. Tell the worker to fetch immediately instead of
 // waiting out the rest of its polling interval.
 await boss.send('email-welcome', { to: 'new@user.com' })
 boss.notifyWorker(workerId)

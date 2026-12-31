@@ -95,7 +95,7 @@ await boss.schedule('standup', [
 
 * **Stored format**
 
-  `schedule()` works out which format an expression is in once and stores the answer in the schedule table's `kind` column (`cron` or `rrule`). `getSchedules()` returns that column. Validation and later passes can't read the format differently, because every pass reads the expression the way the column says. A row written straight into the table with SQL has to name its own kind, because the column defaults to `cron` (the format of every schedule stored before rules existed).
+  `schedule()` works out which format an expression is in once and stores the answer in the schedule table's `kind` column (`cron` or `rrule`). `getSchedules()` returns that column. Validation and later passes can't read the format differently, because every pass reads the expression the way the column says. A row written straight into the table with SQL has to name its own kind, because the column defaults to `cron`.
 
   The column is only a hint. When an expression can't be read the way the column says but is written in the other format, the pass reads it as written and corrects the column. So a row that lost its label keeps firing. The label can be lost to a schema rollback and re-upgrade, or to an upsert from an instance whose release predates the column.
 

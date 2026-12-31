@@ -29,7 +29,7 @@ Postgres-compatible engines), or `embedded` (in-process PostgreSQL).
 Because pg-boss derives everything above from `backend`, a deployment can't end up with an
 inconsistent combination. The sections below explain each behavior and name the internal flag it
 maps to in the source. Databases without a profile
-(Aurora DSQL, Spanner) are **not yet supported**.
+(Aurora DSQL, Spanner) are **not supported**.
 
 ## Database compatibility
 
@@ -378,7 +378,7 @@ To run the suite yourself, start Citus with `docker compose -f docker-compose.ci
 `create_distributed_table()`, `SELECT FOR UPDATE SKIP LOCKED`
 [only works for single-shard queries](https://docs.citusdata.com/en/stable/develop/reference_workarounds.html).
 A *distributed* job table would then need the CockroachDB-style atomic-`UPDATE` fetch, which the
-`citus` profile doesn't enable. There is no profile for sharded Citus today. A **reference table**
+`citus` profile doesn't enable. There is no profile for sharded Citus. A **reference table**
 (replicated to all nodes) and the default coordinator-local table both work with `backend: 'citus'`.
 
 ### PGlite (embedded)
@@ -549,7 +549,7 @@ latency.
 YugabyteDB is a PostgreSQL-compatible distributed database (it reports as PostgreSQL 15). A
 `yugabytedb` profile exists, but releases are not tested against it. Upgrading an existing
 deployment to a new pg-boss schema version does not work. The blocker is in YugabyteDB itself
-([yugabyte-db#21833](https://github.com/yugabyte/yugabyte-db/issues/21833), still open). For a
+([yugabyte-db#21833](https://github.com/yugabyte/yugabyte-db/issues/21833)). For a
 distributed backend, use CockroachDB or Citus. If you run pg-boss on YugabyteDB, please report your
 findings.
 
@@ -599,7 +599,7 @@ Avoiding the partition DDL (`noTablePartitioning`) is the only thing that works.
 
 ### Not supported: Aurora DSQL
 
-Because Aurora DSQL has no `backend` profile, you can't currently configure pg-boss to run
+Because Aurora DSQL has no `backend` profile, you can't configure pg-boss to run
 against it. The notes below are for contributors evaluating a future profile.
 
 [Amazon Aurora DSQL](https://docs.aws.amazon.com/aurora-dsql/latest/userguide/working-with-postgresql-compatibility.html)
@@ -630,7 +630,7 @@ creation and OCC behavior. If you experiment with Aurora DSQL, please report you
 
 ### Not supported: Spanner
 
-Because Spanner has no `backend` profile, you can't currently configure pg-boss for it. Google Cloud
+Because Spanner has no `backend` profile, you can't configure pg-boss for it. Google Cloud
 Spanner provides PostgreSQL wire compatibility through
 [PGAdapter](https://cloud.google.com/spanner/docs/pgadapter). A profile would likely need
 `noSkipLocked`, `noMultiMutationCte`, `noTablePartitioning`, `noDeferrableConstraints`, and

@@ -283,7 +283,7 @@ You can update these fields:
 
 The job always keeps its `singletonKey` and `singletonOn` (throttle slot). To change only options and keep the payload, pass `undefined` for `data`. Passing `null` clears the payload.
 
-If the updated job can now run (its `startAfter` is in the past) and its queue has `LISTEN`/`NOTIFY` enabled, pg-boss sends a wake-up notification so idle workers fetch it promptly. If the update moves `startAfter` to a time within 30 seconds, the notification carries the delay. Idle workers then fetch the job when it comes due.
+If the updated job is ready to run (its `startAfter` is in the past) and its queue has `LISTEN`/`NOTIFY` enabled, pg-boss sends a wake-up notification so idle workers fetch it promptly. If the update moves `startAfter` to a time within 30 seconds, the notification carries the delay. Idle workers then fetch the job when it comes due.
 
 Returns a `Promise<UpdateResponse>`: `{ jobs, updated }`, where `jobs` are the affected ids and `updated` is the number of jobs updated (equal to `jobs.length`).
 
@@ -428,7 +428,7 @@ Dependent jobs are created in a `blocked` state. `fetch()` skips them until all 
 
 A dependent job with `startAfter` can be fetched only once all its dependencies have completed and `startAfter` has passed. When its last dependency resolves, its `startAfter` moves up to that moment unless it's already later. `startAfter` then reads as the time the job could first run. The job's wait in [`getQueueStats()`](./queues.md#getqueuestats-name-options) counts from that time.
 
-Unblocking happens off the completion hot path. A background resolver wakes shortly after a parent completes (see [`flowIntervalSeconds`](./constructor.md#flowintervalseconds) in the constructor options) and unblocks any dependents that are now ready. So completing a job stays fast however many flows exist. The resolver runs when `supervise` is enabled. Call [`resolveFlow()`](#resolveflow) to force a pass immediately (e.g. in tests).
+Unblocking happens off the completion hot path. A background resolver wakes shortly after a parent completes (see [`flowIntervalSeconds`](./constructor.md#flowintervalseconds) in the constructor options) and unblocks any dependents that are ready. So completing a job stays fast however many flows exist. The resolver runs when `supervise` is enabled. Call [`resolveFlow()`](#resolveflow) to force a pass immediately (e.g. in tests).
 
 ### `resolveFlow()`
 
@@ -457,13 +457,13 @@ Returns an array of jobs from a queue.
 
     Number of jobs to return.
 
-  * `priority`, bool, **deprecated, ignored since 12.30.0**
+  * `priority`, bool, **deprecated, no effect**
 
-    Jobs are always fetched in priority order. This option existed to skip the priority sort for throughput. There is no sort to skip, because the fetch index is ordered to match the fetch. Setting it `false` was measured roughly 180x *slower* than leaving it alone, because no index leads with `created_on`. Setting it to `false` emits a Node `DeprecationWarning` (code `PGBOSS_DEP_FETCH_SORT`) once per option per instance, and the next major will reject it. Run with `--trace-deprecation` to find the call site.
+    Jobs are always fetched in priority order. Setting it to `false` emits a Node `DeprecationWarning` (code `PGBOSS_DEP_FETCH_SORT`) once per option per instance, and the next major will reject it. Run with `--trace-deprecation` to find the call site.
 
-  * `orderByCreatedOn`, bool, **deprecated, ignored since 12.30.0**
+  * `orderByCreatedOn`, bool, **deprecated, no effect**
 
-    Jobs are always fetched in creation order. Disabling the option saved nothing measurable, because the fetch index provides that order directly.
+    Jobs are always fetched in creation order.
 
   * `includeMetadata`, bool, *default: false*
 
