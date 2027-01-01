@@ -162,7 +162,7 @@ You can also set every retry, expiration and retention option on the queue. Each
 
 **Throttle or debounce jobs**
 
-* **singletonSeconds**, int
+* **singletonSeconds**, integer from 1 to 2147483647
 * **singletonNextSlot**, bool
 * **singletonKey** string
 
