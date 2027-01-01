@@ -994,7 +994,7 @@ describeTransactional('transactional work', function () {
       let expectedCommit = true
       let pendingOutcome = new Promise<boolean>(() => {})
 
-      const workerId = await boss.work<{ trial: number }>(ctx.schema, { transactional: true, batchSize: 2, pollingIntervalSeconds: 0.5 }, async (jobs, tx) => {
+      const workerId = await boss.work(ctx.schema, { transactional: true, batchSize: 2, pollingIntervalSeconds: 0.5 }, async (jobs, tx) => {
         await tx.executeSql(`INSERT INTO ${ledger} VALUES ($1)`, [currentTrial])
 
         let refSettled = new Set<string>()
