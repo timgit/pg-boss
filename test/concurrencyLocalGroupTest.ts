@@ -276,4 +276,91 @@ describe('localGroupConcurrency', function () {
     // Premium tier should allow up to 2 concurrent jobs per group
     expect(maxActive).toBeLessThanOrEqual(2)
   })
+
+  // Runs `afterClaim` once, between the worker's claim of `id` and the give-back that follows it.
+  function onClaimOf (id: string, afterClaim: () => Promise<unknown>) {
+    const db = ctx.boss!.getDb()
+    const executeSql = db.executeSql
+    let claimed = false
+
+    db.executeSql = async (text, values) => {
+      const result = await executeSql.call(db, text, values)
+      if (!claimed && result.rows?.some((row: any) => row.id === id && 'expireInSeconds' in row)) {
+        claimed = true
+        await afterClaim()
+      }
+      return result
+    }
+  }
+
+  it('should run a job past localGroupConcurrency when the queue policy refuses its give-back', async function () {
+    const boss = ctx.boss = await helper.start({ ...ctx.bossConfig, noDefault: true, __test__enableSpies: true })
+    await boss.createQueue(ctx.schema, { policy: 'short' })
+    const spy = boss.getSpy(ctx.schema)
+    const group = { id: 'tenant-123' }
+    const job1 = await boss.send(ctx.schema, {}, { group, singletonKey: 'a' })
+    const job2 = await boss.send(ctx.schema, {}, { group, singletonKey: 'b' })
+    assertTruthy(job1)
+    assertTruthy(job2)
+
+    // Once both jobs are active, short takes another created job for each key. The worker keeps one
+    // job within the limit, and the other cannot go back.
+    const later: string[] = []
+    onClaimOf(job1, async () => {
+      for (const singletonKey of ['a', 'b']) {
+        const id = await boss.send(ctx.schema, {}, { group, singletonKey })
+        assertTruthy(id)
+        later.push(id)
+      }
+    })
+
+    const batches: string[][] = []
+    await boss.work(ctx.schema, { localGroupConcurrency: 1, batchSize: 2, pollingIntervalSeconds: 0.5 }, async jobs => {
+      batches.push(jobs.map(job => job.id))
+    })
+
+    await spy.waitForJobWithId(job1, 'completed')
+    await spy.waitForJobWithId(job2, 'completed')
+    expect(later).toHaveLength(2)
+    for (const id of later) await spy.waitForJobWithId(id, 'completed')
+
+    // The refused job's slot is free again afterwards, and the later jobs run one at a time.
+    expect(batches).toHaveLength(3)
+    expect([...batches[0]].sort()).toEqual([job1, job2].sort())
+    expect(batches.slice(1).flat().sort()).toEqual([...later].sort())
+  })
+
+  it('should run the jobs within localGroupConcurrency when the give-back fails', async function () {
+    const boss = ctx.boss = await helper.start({ ...ctx.bossConfig, __test__enableSpies: true })
+    const spy = boss.getSpy(ctx.schema)
+    const group = { id: 'tenant-123' }
+    const job1 = await boss.send(ctx.schema, {}, { group })
+    const job2 = await boss.send(ctx.schema, {}, { group })
+    assertTruthy(job1)
+    assertTruthy(job2)
+
+    const errors: any[] = []
+    boss.on('error', error => errors.push(error))
+
+    const db = boss.getDb()
+    onClaimOf(job2, async () => {
+      const executeSql = db.executeSql
+      db.executeSql = async () => {
+        db.executeSql = executeSql
+        throw new Error('Connection terminated unexpectedly')
+      }
+    })
+
+    const ran: string[] = []
+    await boss.work(ctx.schema, { localGroupConcurrency: 1, batchSize: 2, pollingIntervalSeconds: 0.5 }, async jobs => {
+      ran.push(...jobs.map(job => job.id))
+    })
+
+    await spy.waitForJob(() => true, 'completed')
+
+    expect(ran).toHaveLength(1)
+    expect([job1, job2]).toContain(ran[0])
+    expect(errors).toHaveLength(1)
+    expect(errors[0]).toMatchObject({ message: 'Connection terminated unexpectedly', queue: ctx.schema })
+  })
 })
