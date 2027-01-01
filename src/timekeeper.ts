@@ -1,4 +1,4 @@
-import { CronDate, type CronExpression, CronExpressionParser } from 'cron-parser'
+import { CronDate, type CronExpression, type CronExpressionOptions, CronExpressionParser } from 'cron-parser'
 import assert from 'node:assert'
 import { randomUUID } from 'node:crypto'
 import EventEmitter from 'node:events'
@@ -166,7 +166,7 @@ function isSecondCron (expression: string, options: types.ScheduleOptions | unde
   }
 
   try {
-    const seconds = CronExpressionParser.parse(expression, { strict: false }).fields.second.values
+    const seconds = parseCron(expression, { strict: false }).fields.second.values
 
     return !(seconds.length === 1 && seconds[0] === 0)
   } catch {
@@ -240,7 +240,7 @@ function previousOccurrence (interval: CronExpression, tz: string, cursor: numbe
  * repeated hour in the range is scanned after the walk.
  */
 function latestOccurrenceForward (expression: string, tz: string, after: number, until: number): Date | null {
-  const interval = CronExpressionParser.parse(expression, { tz, strict: false, currentDate: new Date(after) })
+  const interval = parseCron(expression, { tz, strict: false, currentDate: new Date(after) })
   const span = repeatedSpan(tz, after - REPEAT_REACH_MS, until)
   let latest: Date | null = null
 
@@ -437,6 +437,20 @@ function assertPrecision (precision: unknown): void {
     `precision must be one of: ${PRECISIONS.join(', ')}`)
 }
 
+// A hash token (`H`, `H/15`, `H(0-29)`), as Jenkins writes one. An H beside another letter belongs to
+// a name such as THU. HL is the exception, because L is cron syntax.
+const HASH_TOKEN = /(?<![A-Za-z])H(?![A-KM-Za-z])/
+
+/**
+ * Every cron expression is parsed here. cron-parser resolves a hash token to a random value on each
+ * parse, and a schedule is parsed again on every pass. Its occurrences would move between passes.
+ */
+function parseCron (expression: string, options: CronExpressionOptions): CronExpression {
+  assert(!HASH_TOKEN.test(expression), 'cron expression must not use hash (H) tokens, choose a fixed value instead')
+
+  return CronExpressionParser.parse(expression, options)
+}
+
 /**
  * Parses a cron expression the way the cron pass will evaluate it, mapping cron-parser's failures
  * onto messages that name the input actually at fault. Deliberately reuses cron-parser rather than
@@ -451,11 +465,11 @@ function assertPrecision (precision: unknown): void {
  * The returned interval is the one the caller wants anyway, so the walk costs a single parse.
  */
 function parseRecurrence (cron: string, tz: string, currentDate: Date) {
-  CronExpressionParser.parse(cron, { tz: 'UTC', strict: false })
+  parseCron(cron, { tz: 'UTC', strict: false })
 
   assertTimezone(tz)
 
-  return CronExpressionParser.parse(cron, { tz, strict: false, currentDate })
+  return parseCron(cron, { tz, strict: false, currentDate })
 }
 
 // cron-parser reads an empty expression, and undefined or null, as `* * * * *`, and those are nearly
@@ -1049,7 +1063,7 @@ class Timekeeper extends EventEmitter implements types.EventsMixin {
       try {
         const { db, missed, precision, ...sendOptions }: types.ScheduleOptions = options ?? {}
         const second = kind === plans.SCHEDULE_KINDS.cron && isSecondCron(cron, options)
-        const interval = second ? CronExpressionParser.parse(cron, { tz: timezone || 'UTC', strict: false }) : null
+        const interval = second ? parseCron(cron, { tz: timezone || 'UTC', strict: false }) : null
         const job = this.manager.scheduledJobFields(name, data, sendOptions)
         const { notify, policy } = await this.manager.getQueueCache(name)
 
@@ -1158,7 +1172,7 @@ class Timekeeper extends EventEmitter implements types.EventsMixin {
       return occurrencesInWindow(expression, new Date(minute - 1), new Date(minute + MINUTE_MS - 1), tz)[0] ?? null
     }
 
-    const interval = CronExpressionParser.parse(expression, { tz, strict: false, currentDate: new Date(minute - 1) })
+    const interval = parseCron(expression, { tz, strict: false, currentDate: new Date(minute - 1) })
     const next = interval.next().toDate()
 
     return next.getTime() < minute + MINUTE_MS ? next : null
@@ -1480,7 +1494,7 @@ class Timekeeper extends EventEmitter implements types.EventsMixin {
     // America/Havana, since it looks past the skipped occurrence for one that does not exist. That
     // day is read forwards instead, and each day before it the same way, as far back as `after`.
     for (let reference = until.getTime(); reference > after.getTime(); reference -= DAY_MS) {
-      const interval = CronExpressionParser.parse(expression, { tz, strict: false, currentDate: new Date(reference + 1) })
+      const interval = parseCron(expression, { tz, strict: false, currentDate: new Date(reference + 1) })
 
       try {
         const occurrence = previousOccurrence(interval, tz, reference + 1)
@@ -1526,7 +1540,7 @@ class Timekeeper extends EventEmitter implements types.EventsMixin {
     // both ends at once: prev() steps back past it to the one 60 seconds earlier, which is the
     // window's excluded lower bound, and the pass sends nothing at all. A pass whose clock reads a
     // whole minute is rare (`databaseTime % 60000 === 0`) and entirely real.
-    const interval = CronExpressionParser.parse(expression, { tz, strict: false, currentDate: new Date(databaseTime + 1) })
+    const interval = parseCron(expression, { tz, strict: false, currentDate: new Date(databaseTime + 1) })
 
     const previous = previousOccurrence(interval, tz, databaseTime + 1)
 
