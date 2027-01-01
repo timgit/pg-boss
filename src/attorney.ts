@@ -782,14 +782,22 @@ function assertKey (key: string) {
   assertObjectName(key, 'Key')
 }
 
+// The database stores these options as integers. JSON turns Infinity into null, which reads as not set.
+function assertWholeSeconds (config: any, key: string) {
+  assert(!(key in config) || config[key] === null || Number.isInteger(Number(config[key])),
+    `configuration assert: ${key} must be a whole number of seconds`)
+}
+
 function validateRetentionConfig (config: any) {
   assert(!('retentionSeconds' in config) || config.retentionSeconds >= 1,
     'configuration assert: retentionSeconds must be at least every second')
+  assertWholeSeconds(config, 'retentionSeconds')
 }
 
 function validateExpirationConfig (config: any) {
   assert(!('expireInSeconds' in config) || config.expireInSeconds >= 1,
     'configuration assert: expireInSeconds must be at least every second')
+  assertWholeSeconds(config, 'expireInSeconds')
 
   // Keep job deadlines below Node's timer limit without changing maintenance intervals.
   assert(!config.expireInSeconds || config.expireInSeconds / 86400 <= POLICY.MAX_JOB_EXPIRATION_DAYS, `configuration assert: expiration cannot exceed ${POLICY.MAX_JOB_EXPIRATION_DAYS} days`)
@@ -934,6 +942,7 @@ function validateVacuumMonitorConfig (config: any) {
 function validateDeletionConfig (config: any) {
   assert(!('deleteAfterSeconds' in config) || config.deleteAfterSeconds >= 0,
     'configuration assert: deleteAfterSeconds must be at least 0 (0 disables deletion)')
+  assertWholeSeconds(config, 'deleteAfterSeconds')
 }
 
 function applyScheduleConfig (config: any) {

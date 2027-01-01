@@ -58,13 +58,13 @@ Creates a new job and returns the job id.
 
 **Expiration options**
 
-* **expireInSeconds**, number
+* **expireInSeconds**, int
 
   Default: 15 minutes. How many seconds a job can stay active before it's retried or failed. Must be >=1 and <= 1209600 (14 days).
 
 **Retention options**
 
-* **retentionSeconds**, number
+* **retentionSeconds**, int
 
   Default: 14 days. How many seconds a job can stay in created or retry state before it's deleted, counted from when it may start (`startAfter`). A retry, `retry()`, `resume()`, an `update()` that changes `startAfter` and a [flow](#flow-jobs-options) releasing the job each start the count again from the job's new start time. A job sent 30 days ahead with the default retention is kept until 14 days after its start time. Must be >=1.
 

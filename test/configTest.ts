@@ -105,6 +105,23 @@ describe('config', function () {
     })
   })
 
+  describe('options that hold a whole number of seconds', function () {
+    for (const key of ['expireInSeconds', 'retentionSeconds', 'deleteAfterSeconds']) {
+      for (const value of [1.5, Infinity]) {
+        it(`rejects ${key}: ${value}`, function () {
+          expect(() => Attorney.checkSendArgs(['queue', null, { [key]: value }])).toThrow(`${key} must be a whole number of seconds`)
+          expect(() => Attorney.checkUpdateArgs(['queue', null, { id: 'id', [key]: value }])).toThrow(`${key} must be a whole number of seconds`)
+          expect(() => Attorney.validateQueueArgs({ [key]: value })).toThrow(`${key} must be a whole number of seconds`)
+        })
+      }
+
+      it(`accepts ${key}: 60`, function () {
+        expect(() => Attorney.checkSendArgs(['queue', null, { [key]: 60 }])).not.toThrow()
+        expect(() => Attorney.validateQueueArgs({ [key]: 60 })).not.toThrow()
+      })
+    }
+  })
+
   describe('options set to undefined', function () {
     const options = {
       priority: undefined,
