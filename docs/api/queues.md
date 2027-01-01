@@ -171,7 +171,7 @@ Actual detection time is `heartbeatSeconds` plus up to the longer of [`monitorIn
 
 **Expiration options**
 
-* **expireInSeconds**, number
+* **expireInSeconds**, int
 
   How many seconds a job can stay active before pg-boss retries or fails it. Default: 15 minutes. Must be >=1 and <= 1209600 (14 days).
 
@@ -179,7 +179,7 @@ Actual detection time is `heartbeatSeconds` plus up to the longer of [`monitorIn
 
 **Retention options**
 
-* **retentionSeconds**, number
+* **retentionSeconds**, int
 
   How many seconds a job can stay in the created or retry state before pg-boss deletes it, counted from when it may start (`startAfter`). A retry, `retry()`, `resume()`, an `update()` that changes `startAfter` and a [flow](./jobs.md#flow-jobs-options) releasing the job each start the count again from the job's new start time. A job sent 30 days ahead with the default retention is kept until 14 days after its start time. Default: 14 days. Must be >=1.
 
