@@ -154,6 +154,8 @@ By default, a worker fetches 1 job every 2 seconds.
   - A number. `localGroupConcurrency: 2` limits every group to 2 concurrent jobs per node.
   - An object with limits by tier, in the format `groupConcurrency` below describes.
 
+  A worker that fetches more jobs of a group than the limit allows gives the extra jobs back before any handler runs. A `short` or `stately` queue refuses a job whose `singletonKey` another waiting job has taken since the fetch. That job runs at once, past the limit.
+
   > [!NOTE]
   > `localGroupConcurrency` is a per-node limit. In a distributed deployment, each node enforces its own limit independently. Use `groupConcurrency` instead if you need global coordination across nodes.
 

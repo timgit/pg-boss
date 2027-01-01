@@ -1628,20 +1628,36 @@ class Manager extends EventEmitter implements types.EventsMixin {
           await processBatch(jobs, worker)
         } else {
           const { allowed, excess, groupedJobs } = this.#trackLocalGroupStart(name, jobs)
+          let batch = allowed
 
           try {
             if (excess.length > 0) {
-              const excessIds = excess.map(job => job.id)
-              await this.restore(name, excessIds)
+              try {
+                const givenBack = await this.#giveBack(name, excess.map(job => job.id), this.db)
+                batch = jobs.filter(job => !givenBack.has(job.id))
 
-              // A restored job is claimable again at the same retryCount (restore clears started_on,
-              // so the next claim does not increment it), and failWip() fails whatever is left in
-              // worker.jobs: left there, a shutdown would fail another worker's claim on it.
-              if (worker) worker.jobs = allowed
+                // A job its queue policy refused to take back is still this worker's claim. It runs, and
+                // takes a slot past the limit until it ends.
+                for (const job of excess) {
+                  if (givenBack.has(job.id)) continue
+                  this.#incrementLocalGroupCount(name, job.groupId!)
+                  groupedJobs.push(job)
+                }
+              } catch (err) {
+                // The restore may have landed before its connection dropped. Another worker can then
+                // claim the excess jobs, and running them here would run them twice. The jobs within
+                // the limit are still this worker's.
+                onError(err)
+              }
+
+              // A restored job is claimable again at the same retryCount, because restore clears
+              // started_on. failWip() fails whatever is left in worker.jobs. Left there, a shutdown
+              // would fail another worker's claim on it.
+              if (worker) worker.jobs = batch
             }
 
-            if (allowed.length > 0) {
-              await processBatch(allowed, worker)
+            if (batch.length > 0) {
+              await processBatch(batch, worker)
             }
           } finally {
             // A handler stop() abandoned still runs, so its group slots stay taken until it settles.
