@@ -181,6 +181,39 @@ describe('config', function () {
     })
   })
 
+  describe('startAfter validation', function () {
+    it('rejects an invalid Date through send() and update()', function () {
+      expect(() => Attorney.checkSendArgs(['queue', null, { startAfter: new Date('nope') }])).toThrow('startAfter must be a valid Date')
+      expect(() => Attorney.checkUpdateArgs(['queue', null, { id: 'a', startAfter: new Date('nope') }])).toThrow('startAfter must be a valid Date')
+    })
+
+    it('rejects a non-finite number of seconds', function () {
+      for (const startAfter of [NaN, Infinity, -Infinity]) {
+        expect(() => Attorney.checkSendArgs(['queue', null, { startAfter }])).toThrow('startAfter must be a finite number of seconds')
+        expect(() => Attorney.checkUpdateArgs(['queue', null, { id: 'a', startAfter }])).toThrow('startAfter must be a finite number of seconds')
+      }
+    })
+
+    it('rejects values that are not a number, string, or Date', function () {
+      for (const startAfter of [true, {}, []]) {
+        expect(() => Attorney.checkSendArgs(['queue', null, { startAfter }])).toThrow('startAfter must be a number, string, or Date')
+        expect(() => Attorney.checkUpdateArgs(['queue', null, { id: 'a', startAfter }])).toThrow('startAfter must be a number, string, or Date')
+      }
+    })
+
+    it('keeps the values that already worked', function () {
+      const sendStartAfter = (startAfter: any) => Attorney.checkSendArgs(['queue', null, { startAfter }]).options?.startAfter
+      const updateStartAfter = (startAfter: any) => Attorney.checkUpdateArgs(['queue', null, { id: 'a', startAfter }]).options?.startAfter
+
+      expect(sendStartAfter(90)).toBe('90')
+      expect(sendStartAfter(0)).toBeUndefined()
+      expect(sendStartAfter('1 hour')).toBe('1 hour')
+      expect(sendStartAfter(null)).toBeUndefined()
+      expect(updateStartAfter(0)).toBe('0')
+      expect(updateStartAfter(-5)).toBe('-5')
+    })
+  })
+
   describe('reindex', function () {
     const config = { connectionString: 'postgres://localhost/db' }
     const MAX_EXPIRE_SECONDS = Attorney.POLICY.MAX_EXPIRATION_HOURS * 60 * 60
