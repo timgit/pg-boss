@@ -22,7 +22,7 @@ interface WorkerOptions<T> {
   name: string
   options: types.WorkOptions
   resolveInterval: (lastFetchCount: number) => number
-  getNextDeferredDelay?: (since: string | null, inclusive?: boolean) => Promise<NextDeferredCheck | null>
+  getNextDeferredDelay?: (since: string | null, afterBatch?: boolean) => Promise<NextDeferredCheck | null>
   fetch: () => Promise<types.Job<T>[]>
   onFetch: (jobs: types.Job<T>[]) => Promise<void>
   onError: (err: any) => void
@@ -38,7 +38,7 @@ class Worker<T = unknown> {
   readonly onFetch: (jobs: types.Job<T>[]) => Promise<void>
   readonly onError: (err: any) => void
   readonly resolveInterval: (lastFetchCount: number) => number
-  readonly getNextDeferredDelay?: (since: string | null, inclusive?: boolean) => Promise<NextDeferredCheck | null>
+  readonly getNextDeferredDelay?: (since: string | null, afterBatch?: boolean) => Promise<NextDeferredCheck | null>
   readonly clock: types.Clock
 
   jobs: types.Job<T>[] = []
@@ -158,13 +158,16 @@ class Worker<T = unknown> {
         (this.resolveInterval(fetchedCount) - (Date.now() - started)) > MIN_SLEEP_MS
       ) {
         try {
+          // The lookup after a batch counts every due job. The batch may have freed the group or key
+          // that an older job waits for.
           const check = await this.getNextDeferredDelay(this.deferredSince, hadJobs)
           if (check) {
             nextDueDelay = check.delayMs
             const dueNow = check.delayMs !== null && check.delayMs <= 0
-            // Kept while batches come back and more jobs are due, because the next fetch may take only
-            // one of them. Moved after an empty fetch, and the next lookup then leaves out jobs due at
-            // that exact time. A due job the worker can't claim gets one more fetch and not a loop.
+            // Kept when the lookup after a batch finds a due job. The next fetch misses that job while
+            // another transaction locks it. The lookup after that fetch can then find it again. Moved
+            // in every other case. A due job the worker can't claim gets at most two fetches after
+            // each batch.
             if (!hadJobs || !dueNow) {
               this.deferredSince = check.now
             }

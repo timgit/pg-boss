@@ -13,6 +13,23 @@ async function terminateListener (db: { executeSql: (sql: string) => Promise<unk
   await db.executeSql(`SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE query = 'LISTEN "' || ${plans.notifyChannelSql(schema)} || '"'`)
 }
 
+// Waits until the worker has finished `count` more lookups of due jobs than it had at the call.
+function countLookups (db: { executeSql: (text: string, values?: unknown[]) => Promise<any> }) {
+  const executeSql = db.executeSql
+  let finished = 0
+  db.executeSql = async (text, values) => {
+    const result = await executeSql.call(db, text, values)
+    if (text.includes('next_due')) finished++
+    return result
+  }
+  return {
+    next: (count: number) => {
+      const target = finished + count
+      return () => vi.waitFor(() => expect(finished).toBeGreaterThanOrEqual(target), { timeout: 5000 })
+    }
+  }
+}
+
 helper.describeListenNotify('listen/notify', function () {
   helper.itPglite('emits a NOTIFY carrying the queue name for an immediate job on a notify-enabled queue', async function () {
     ctx.boss = await helper.start({ ...ctx.bossConfig, noDefault: true })
@@ -870,6 +887,71 @@ helper.describeListenNotify('listen/notify deferred wake-up', function () {
     await ctx.boss.send(queue, { id: 'B' }, { retryLimit: 2, retryDelay: 0, priority: 5 })
 
     await vi.waitFor(() => expect(hits).toEqual(['A:0', 'A:1', 'B:0']), { timeout: 5000 })
+  })
+
+  it('runs a job that waited for its group once the batch that held the group ends', async function () {
+    ctx.boss = await helper.start({ ...ctx.bossConfig, useListenNotify: true, noDefault: true })
+    const boss = ctx.boss
+    const queue = ctx.schema
+    await boss.createQueue(queue, { notify: true })
+    const group = { id: 'tenant' }
+
+    // This fetch takes the group's only slot. The worker below can't claim the group's second job.
+    await boss.send(queue, {}, { group })
+    const [holder] = await boss.fetch(queue, { groupConcurrency: 1 })
+
+    const lookups = countLookups(boss.getDb())
+    const started = lookups.next(2)
+    await boss.work<{ release?: boolean }>(queue, { groupConcurrency: 1, notifyPollingIntervalSeconds: 30 }, async ([job]) => {
+      if (job.data.release) await boss.complete(queue, holder.id)
+    })
+    await started()
+
+    // The first lookup finds the job. The second one starts after it.
+    const passed = lookups.next(2)
+    const waiting = await boss.send(queue, {}, { group })
+    await passed()
+    expect(await boss.findJobs(queue, { id: waiting! })).toMatchObject([{ state: 'created' }])
+
+    // The handler of an ungrouped job frees the slot. complete() sends no notification.
+    await boss.send(queue, { release: true })
+    await vi.waitFor(async () => {
+      expect(await boss.findJobs(queue, { id: waiting! })).toMatchObject([{ state: 'completed' }])
+    }, { timeout: 5000 })
+  })
+
+  helper.itPglite('runs every job of a transaction that commits after a lookup', async function () {
+    ctx.boss = await helper.start({ ...ctx.bossConfig, useListenNotify: true, noDefault: true })
+    const boss = ctx.boss
+    const queue = ctx.schema
+    await boss.createQueue(queue, { notify: true })
+
+    const lookups = countLookups(boss.getDb())
+    const started = lookups.next(2)
+    const ran: number[] = []
+    await boss.work<{ n: number }>(queue, { notifyPollingIntervalSeconds: 30 }, async ([job]) => { ran.push(job.data.n) })
+    await started()
+
+    const client = new pg.Client(helper.getConnectionString())
+    await client.connect()
+
+    try {
+      const db = { executeSql: (text: string, values?: unknown[]) => client.query(text, values) }
+      await client.query('BEGIN')
+      await boss.send(queue, { n: 1 }, { db })
+      await boss.send(queue, { n: 2 }, { db })
+
+      // The open transaction hides both jobs from the lookup that follows this one.
+      const passed = lookups.next(1)
+      await boss.send(queue, { n: 0 })
+      await vi.waitFor(() => expect(ran).toEqual([0]), { timeout: 5000 })
+      await passed()
+      await client.query('COMMIT')
+    } finally {
+      await client.end()
+    }
+
+    await vi.waitFor(() => expect([...ran].sort()).toEqual([0, 1, 2]), { timeout: 5000 })
   })
 
   it('discovers deferred jobs created before the worker started', async function () {

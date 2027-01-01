@@ -409,9 +409,9 @@ describe('worker', function () {
       name: 'queue',
       options: {},
       resolveInterval: () => 30_000,
-      getNextDeferredDelay: async (since, inclusive) => {
+      getNextDeferredDelay: async (since, afterBatch) => {
         const from = since === null ? dbNow : Date.parse(since)
-        const matches = inclusive ? unclaimableDueAt >= from : unclaimableDueAt > from
+        const matches = afterBatch || unclaimableDueAt > from
         return {
           delayMs: matches ? unclaimableDueAt - dbNow : null,
           now: new Date(dbNow).toISOString()
@@ -434,8 +434,8 @@ describe('worker', function () {
 
     worker.start()
     await clock.tick(100)
-    // One round handles j1, one wakes because unclaimableDueAt >= initial watermark, then the
-    // empty fetch resets the watermark and sleeps for the backstop.
+    // One round handles j1. The lookup after it finds the unclaimable job. The fetches that follow come
+    // back empty, and the worker sleeps for the backstop.
     const settledFetches = fetches
     expect(settledFetches).toBeLessThanOrEqual(3)
 
@@ -548,10 +548,10 @@ describe('worker', function () {
         name: 'q',
         options: {},
         resolveInterval: () => BACKSTOP_MS,
-        getNextDeferredDelay: async (since, inclusive) => {
+        getNextDeferredDelay: async (since, afterBatch) => {
           const now = dbNow()
           const from = since === null ? now : Date.parse(since)
-          const candidates = jobs.filter(j => inclusive ? j.dueAt >= from : j.dueAt > from)
+          const candidates = jobs.filter(j => afterBatch || j.dueAt > from)
           if (!candidates.length) return { delayMs: null, now: new Date(now).toISOString() }
           const earliest = Math.min(...candidates.map(j => j.dueAt))
           return { delayMs: earliest - now, now: new Date(now).toISOString() }
