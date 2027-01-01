@@ -144,6 +144,32 @@ function pinZonelessDateTime (value: string) {
   return ZONELESS_TIME.test(trimmed.slice(10)) ? trimmed + 'Z' : trimmed
 }
 
+// A startAfter the caller supplied has to mean something. A value that is not a valid Date, a
+// finite number of seconds, or a string was dropped to undefined here, which JSON.stringify then
+// removed from the payload. The job ran at once through send(), and an update() edit silently did
+// nothing. Infinity and true took the other path and reached the database as the strings
+// "Infinity" and "true". An invalid Date threw the RangeError from toISOString(), which names
+// neither the option nor the call. Reject all of these where the option is read. Null and
+// undefined still count as not set. A non-positive number through send() still means no delay,
+// and update() keeps it because pulling a job forward to now is the point there.
+function normalizeStartAfter (value: any, keepNonPositive = false): string | undefined {
+  if (value === undefined || value === null) return undefined
+
+  if (typeof value === 'number') {
+    assert(Number.isFinite(value), 'startAfter must be a finite number of seconds')
+    return keepNonPositive || value > 0 ? '' + value : undefined
+  }
+
+  if (typeof value === 'string') return pinZonelessDateTime(value)
+
+  if (typeof value === 'object' && typeof value.toISOString === 'function' && typeof value.getTime === 'function') {
+    assert(Number.isFinite(value.getTime()), 'startAfter must be a valid Date')
+    return value.toISOString()
+  }
+
+  assert(false, 'startAfter must be a number, string, or Date')
+}
+
 // An option set to undefined counts as not set.
 function withoutUndefined<T extends object> (options: T): T {
   return Object.fromEntries(Object.entries(options).filter(([, value]) => value !== undefined)) as T
@@ -181,13 +207,7 @@ function checkSendArgs (args: any): types.Request {
   assert(!('priority' in options) || (Number.isInteger(options.priority)), 'priority must be an integer')
   options.priority = options.priority || 0
 
-  options.startAfter = (options.startAfter instanceof Date && typeof options.startAfter.toISOString === 'function')
-    ? options.startAfter.toISOString()
-    : (+options.startAfter > 0)
-        ? '' + options.startAfter
-        : (typeof options.startAfter === 'string')
-            ? pinZonelessDateTime(options.startAfter)
-            : undefined
+  options.startAfter = normalizeStartAfter(options.startAfter)
 
   validateRetryConfig(options)
   validateExpirationConfig(options)
@@ -247,14 +267,7 @@ function checkUpdateArgs (args: any, { upsert = false } = {}): types.Request {
     // explicitly pulling a deferred job forward to now. The send-style `+startAfter > 0` guard
     // coerced 0 to undefined, which JSON.stringify then dropped, silently making the edit a no-op.
     // Any finite number is passed through as a seconds interval ('0' -> now()); a string is kept.
-    const startAfter = options.startAfter
-    options.startAfter = (startAfter instanceof Date && typeof startAfter.toISOString === 'function')
-      ? startAfter.toISOString()
-      : (typeof startAfter === 'number' && Number.isFinite(startAfter))
-          ? '' + startAfter
-          : (typeof startAfter === 'string')
-              ? pinZonelessDateTime(startAfter)
-              : undefined
+    options.startAfter = normalizeStartAfter(options.startAfter, true)
   }
 
   validateRetryConfig(options)
