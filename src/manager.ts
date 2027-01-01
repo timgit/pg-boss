@@ -2119,7 +2119,7 @@ class Manager extends EventEmitter implements types.EventsMixin {
     options.singletonNextSlot = false
     options.singletonKey = key
 
-    const result = Attorney.checkSendArgs([name, data, options])
+    const result = Attorney.checkSendArgs([name, data, options], { requireSingletonSeconds: true })
 
     return await this.createJob(result)
   }
@@ -2130,7 +2130,7 @@ class Manager extends EventEmitter implements types.EventsMixin {
     options.singletonNextSlot = true
     options.singletonKey = key
 
-    const result = Attorney.checkSendArgs([name, data, options])
+    const result = Attorney.checkSendArgs([name, data, options], { requireSingletonSeconds: true })
 
     return await this.createJob(result)
   }

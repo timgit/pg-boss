@@ -149,7 +149,7 @@ function withoutUndefined<T extends object> (options: T): T {
   return Object.fromEntries(Object.entries(options).filter(([, value]) => value !== undefined)) as T
 }
 
-function checkSendArgs (args: any): types.Request {
+function checkSendArgs (args: any, { requireSingletonSeconds = false } = {}): types.Request {
   let name, data, options
 
   if (typeof args[0] === 'string') {
@@ -179,6 +179,11 @@ function checkSendArgs (args: any): types.Request {
   options = withoutUndefined(options)
 
   assert(!('priority' in options) || (Number.isInteger(options.priority)), 'priority must be an integer')
+  if (requireSingletonSeconds || 'singletonSeconds' in options) {
+    const { singletonSeconds } = options
+    assert(Number.isInteger(singletonSeconds) && singletonSeconds > 0 && singletonSeconds <= 2147483647,
+      'singletonSeconds must be an integer between 1 and 2147483647')
+  }
   options.priority = options.priority || 0
 
   options.startAfter = (options.startAfter instanceof Date && typeof options.startAfter.toISOString === 'function')
