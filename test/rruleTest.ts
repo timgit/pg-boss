@@ -247,6 +247,16 @@ describe('rrule', function () {
       .toThrow('Invalid BYHOUR value')
   })
 
+  it('rejects a space between weekdays that would drop the second day', function () {
+    expect(() => assertRrule('FREQ=WEEKLY;BYDAY=MO TU', 'UTC'))
+      .toThrow('Unsupported value in rrule part "BYDAY=MO TU"')
+    expect(() => assertRrule('FREQ=MONTHLY;BYDAY=1MO,-1FR -1SA', 'UTC'))
+      .toThrow('Unsupported value in rrule part "BYDAY=1MO,-1FR -1SA"')
+
+    expect(() => assertRrule('FREQ=WEEKLY;BYDAY=mo,TU,MO', 'UTC')).not.toThrow()
+    expect(() => assertRrule('FREQ=MONTHLY;BYDAY=1MO,-1FR', 'UTC')).not.toThrow()
+  })
+
   it('reads past an empty part, which a trailing separator leaves behind', function () {
     // A trailing or doubled `;` leaves a part with nothing in it, which is not a part with a
     // mistake in it: there is no name there to have got wrong and no value there to be dropped.
