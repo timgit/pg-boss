@@ -16,6 +16,27 @@ async function debounceTwice (startAfter: number | string) {
 }
 
 describe('throttle', function () {
+  it('rejects invalid singleton intervals before creating jobs', async function () {
+    ctx.boss = await helper.start(ctx.bossConfig)
+
+    for (const seconds of [0, -1, 1.5, NaN, Infinity, 2147483648]) {
+      await expect(ctx.boss.send(ctx.schema, null, { singletonSeconds: seconds })).rejects.toThrow(/singletonSeconds/)
+      await expect(ctx.boss.sendThrottled(ctx.schema, null, null, seconds)).rejects.toThrow(/singletonSeconds/)
+      await expect(ctx.boss.sendDebounced(ctx.schema, null, null, seconds)).rejects.toThrow(/singletonSeconds/)
+    }
+    // JavaScript callers can omit the required interval.
+    await expect(ctx.boss.sendThrottled(ctx.schema, null, null, undefined as any)).rejects.toThrow(/singletonSeconds/)
+    await expect(ctx.boss.sendDebounced(ctx.schema, null, null, undefined as any)).rejects.toThrow(/singletonSeconds/)
+    expect(await ctx.boss.findJobs(ctx.schema)).toHaveLength(0)
+  })
+
+  it('accepts an omitted singleton interval and the largest PostgreSQL integer', async function () {
+    ctx.boss = await helper.start(ctx.bossConfig)
+
+    await expect(ctx.boss.send(ctx.schema, null, { singletonSeconds: undefined })).resolves.toBeTruthy()
+    await expect(ctx.boss.send(ctx.schema, null, { singletonSeconds: 2147483647 })).resolves.toBeTruthy()
+  })
+
   it('should only create 1 job for interval', async function () {
     const clock = new TestClock()
     ctx.boss = await helper.start({ ...ctx.bossConfig, clock })
