@@ -116,6 +116,14 @@ const TRANSACTION_TIMEOUT_REHEARSE = `SELECT ${TRANSACTION_TIMEOUT_TIGHTEST}`
 // asked on every batch for the life of the process either.
 const TRANSACTION_TIMEOUT_PROBE_COOLDOWN_MS = 60_000
 
+// Transaction-local GUC holding ids settled by a transactional handler on its own transaction.
+// PostgreSQL reverts set_config(..., true) on ROLLBACK TO SAVEPOINT, including savepoints issued
+// outside tx.executeSql. Each entry carries a per-batch token prefix. An outer transaction
+// sharing the GUC cannot collide with this batch or lose its own ids.
+const HANDLER_SETTLED_GUC = 'pgboss.handler_settled'
+const HANDLER_SETTLED_APPEND = "SELECT set_config($1, concat_ws(',', NULLIF(current_setting($1, true), ''), $2::text), true)"
+const HANDLER_SETTLED_READ = 'SELECT current_setting($1, true) AS value'
+
 // How long a queue's handler_overrun tally runs before it is written to the warning table, and how
 // many job ids a row samples.
 const HANDLER_OVERRUN_WINDOW_MS = 60 * 60 * 1000
@@ -324,8 +332,8 @@ class Manager extends EventEmitter implements types.EventsMixin {
   pendingOffWorkCleanups: Set<Promise<any>>
   #spies: Map<string, JobSpy>
   // Job ids are unique within a queue. Each transaction tracks the retryCount of each claim
-  // and the ids the handler settled in that queue. The weak keys let the batch go with the transaction.
-  #handlerClaims: WeakMap<types.IDatabase, { name: string, attempts: Map<string, number>, settled: Set<string> }>
+  // and a token for its entries in HANDLER_SETTLED_GUC. The weak keys let the batch go with the transaction.
+  #handlerClaims: WeakMap<types.IDatabase, { name: string, attempts: Map<string, number>, token: string, hasManualSettle: boolean }>
   // Which GUC this server bounds a transaction with, resolved on the first transactional batch and
   // kept for the life of the process. Resolving to null means neither is recognised, or the probe
   // itself failed; a failed probe clears the memo and sets the instant before which no batch asks
@@ -887,15 +895,16 @@ class Manager extends EventEmitter implements types.EventsMixin {
         const timeoutGuc = timeoutMs > 0 ? await this.#resolveTransactionTimeoutGuc() : null
 
         transaction = await this.db.beginTransaction!()
+        const baseDb = untracked(transaction.db)
         const claims = {
           name,
           attempts: new Map(jobs.map(job => [job.id, job.retryCount])),
-          settled: new Set<string>()
+          token: randomUUID(),
+          hasManualSettle: false
         }
-        // The handler gets the untracked view. Settlements on { db: tx } must use the same claims.
-        for (const db of [transaction.db, untracked(transaction.db)]) {
-          this.#handlerClaims.set(db, claims)
-        }
+        // The handler receives the untracked view. Settlements on { db: tx } share the same claims entry.
+        this.#handlerClaims.set(transaction.db, claims)
+        this.#handlerClaims.set(baseDb, claims)
 
         if (timeoutGuc) {
           await this.#applyTransactionTimeout(transaction, timeoutGuc, timeoutMs)
@@ -941,7 +950,7 @@ class Manager extends EventEmitter implements types.EventsMixin {
       } else {
         // Read out before the completion below, which goes through the same complete() and would
         // otherwise record pg-boss's own settle as one the handler made.
-        const settledByHandler = transaction ? this.#takeHandlerSettles(transaction) : null
+        const settledByHandler = transaction ? await this.#takeHandlerSettles(transaction) : null
 
         // A transaction's completion is not retried. Its connection held the handler's writes, and a
         // completion on another connection would land without them.
@@ -953,7 +962,7 @@ class Manager extends EventEmitter implements types.EventsMixin {
         completedAffected = completion.affected
 
         if (settledByHandler) {
-          this.#assertClaimHeld(jobIds, completion.affected, settledByHandler)
+          this.#assertClaimHeld(jobIds, completion, settledByHandler)
         }
       }
 
@@ -1233,27 +1242,51 @@ class Manager extends EventEmitter implements types.EventsMixin {
    * regression: direct writes to the job table were never supported. The message has to offer that
    * reading anyway, so the diagnosis is not sent after a claim that was never lost.
    */
-  #assertClaimHeld (jobIds: string[], affected: number, settledByHandler: Set<string>) {
-    const accounted = affected + jobIds.filter(id => settledByHandler.has(id)).length
+  #assertClaimHeld (jobIds: string[], completion: types.CommandResponse, settledByHandler: Set<string>) {
+    let accounted: number
+    if (completion.settled) {
+      const settled = new Set(settledByHandler)
+      for (const id of completion.settled) {
+        settled.add(plans.canonicalUuid(id))
+      }
+      accounted = jobIds.filter(id => settled.has(plans.canonicalUuid(id))).length
+    } else {
+      accounted = completion.affected + jobIds.filter(id => settledByHandler.has(plans.canonicalUuid(id))).length
+    }
 
     if (accounted < jobIds.length) {
       throw new Error(`${jobIds.length - accounted} of ${jobIds.length} job(s) were no longer claimed by this worker when the handler returned, so the transaction was rolled back. Either something took the claim away (expireInSeconds, a heartbeat the database stopped seeing, an operator's cancel() or fail(), another instance's supervisor), or the handler settled the job with SQL of its own instead of complete(), fail(), cancel() or deleteJob() on { db: tx }`)
     }
   }
 
-  // The ids the handler settled through its transaction. Taken rather than read, so the completion
-  // pg-boss runs next on the same transaction does not add itself to the set.
-  #takeHandlerSettles (transaction: types.TransactionHandle): Set<string> {
-    const settled = this.#handlerClaims.get(transaction.db)?.settled ?? new Set<string>()
+  // The ids the handler settled through its transaction. Read from PostgreSQL before pg-boss
+  // completes the batch. ROLLBACK TO SAVEPOINT has already removed rolled-back entries. Delete
+  // claim entries before complete() runs so pg-boss does not record its own settle.
+  async #takeHandlerSettles (transaction: types.TransactionHandle): Promise<Set<string>> {
+    const claims = this.#handlerClaims.get(transaction.db)!
     this.#handlerClaims.delete(transaction.db)
     this.#handlerClaims.delete(untracked(transaction.db))
+
+    const settled = new Set<string>()
+    if (!claims.hasManualSettle) return settled
+
+    const { rows } = await untracked(transaction.db).executeSql(HANDLER_SETTLED_READ, [HANDLER_SETTLED_GUC])
+    const raw: string | null = rows[0].value
+    if (!raw) return settled
+
+    const prefix = `${claims.token}:`
+    for (const entry of raw.split(',')) {
+      if (entry.startsWith(prefix)) {
+        settled.add(entry.slice(prefix.length))
+      }
+    }
     return settled
   }
 
   // A short count can mean a peer took a claim or the handler already settled part of the batch.
-  // Only the returned ids tell us which jobs this statement settled. Counting every requested id
-  // could hide a lost claim from #assertClaimHeld and let the handler commit duplicate writes.
-  #trackHandlerSettle (name: string, options: types.ConnectionOptions, response: types.CommandResponse) {
+  // Only the returned ids tell us which jobs this statement settled. Recording them in a
+  // transaction-local GUC lets PostgreSQL revert them on ROLLBACK TO SAVEPOINT.
+  async #trackHandlerSettle (name: string, options: types.ConnectionOptions, response: types.CommandResponse) {
     const claims = options.db && this.#handlerClaims.get(options.db)
 
     if (claims?.name !== name) return
@@ -1261,10 +1294,17 @@ class Manager extends EventEmitter implements types.EventsMixin {
     // Without returned ids, only a full count accounts for every requested job.
     // Leave a partial result for #assertClaimHeld to check.
     const landed = response.settled ?? (response.affected < response.requested ? [] : response.jobs)
-
+    const tracked: string[] = []
     for (const id of landed) {
-      claims.settled.add(plans.canonicalUuid(id))
+      const canonical = plans.canonicalUuid(id)
+      if (claims.attempts.has(canonical)) {
+        tracked.push(`${claims.token}:${canonical}`)
+      }
     }
+    if (tracked.length === 0) return
+
+    await options.db!.executeSql(HANDLER_SETTLED_APPEND, [HANDLER_SETTLED_GUC, tracked.join(',')])
+    claims.hasManualSettle = true
   }
 
   // A stale handler could settle a newer attempt by id or with a JobAttempt for another
@@ -3015,7 +3055,7 @@ class Manager extends EventEmitter implements types.EventsMixin {
         response = this.mapCommandResponse(ids, result)
       }
 
-      this.#trackHandlerSettle(name, options, response)
+      await this.#trackHandlerSettle(name, options, response)
 
       return response
     })
@@ -3066,7 +3106,7 @@ class Manager extends EventEmitter implements types.EventsMixin {
         response = this.mapCommandResponse(ids, result)
       }
 
-      this.#trackHandlerSettle(name, options, response)
+      await this.#trackHandlerSettle(name, options, response)
 
       return response
     })
@@ -3311,7 +3351,7 @@ class Manager extends EventEmitter implements types.EventsMixin {
       await this.#reduceRetained(options, name, result, true)
       const response = this.mapCommandResponse(ids, result)
 
-      this.#trackHandlerSettle(name, options, response)
+      await this.#trackHandlerSettle(name, options, response)
 
       return response
     })
@@ -3440,7 +3480,7 @@ class Manager extends EventEmitter implements types.EventsMixin {
       const result = await db.executeSql(sql, attempts ? [name, ids, plans.attemptPairs(ids, attempts)] : [name, ids])
       const response = this.mapCommandResponse(ids, result)
 
-      this.#trackHandlerSettle(name, options, response)
+      await this.#trackHandlerSettle(name, options, response)
 
       return response
     })
