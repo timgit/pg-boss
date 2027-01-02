@@ -1323,18 +1323,21 @@ export function notifyQueue (schema: string, name: string): string {
 }
 
 // Earliest start_after among unblocked queued jobs on a notify-enabled queue, as ms from job_now(),
-// with job_now() as microsecond text for the next lookup to start from. With `since`, $1 holds that
-// text and jobs that came due after it count too. `inclusive` adds jobs due at that exact time, such
-// as a retry with no delay under a test clock nobody advances. Without `since`, only future jobs count.
+// with job_now() as microsecond text for the next lookup to start from. `future` counts only jobs not
+// due yet. `since` adds jobs that came due after $1, which holds the text of an earlier lookup. `any`
+// counts every queued job.
 //
 // Two single-state LIMIT 1 probes keep exact prefix equality on job_i14
 // (name, state, blocked, start_after). Each probe reads the first matching index entry, which keeps
-// the lookup cheap on a large deferred backlog. Computing the delta in SQL avoids clock skew between
-// Postgres and the worker.
-export function nextDeferredStartAfter (schema: string, table: string, name: string, since = false, inclusive = false): string {
-  const due = since
-    ? `${inclusive ? '>=' : '>'} $1::timestamptz`
-    : `> ${schema}.job_now()`
+// the lookup cheap on a large deferred backlog. `any` also reads past the entries of finished jobs
+// that vacuum has not removed yet. Computing the delta in SQL avoids clock skew between Postgres and
+// the worker.
+export function nextDeferredStartAfter (schema: string, table: string, name: string, due: 'future' | 'since' | 'any'): string {
+  const dueFilter = {
+    future: `AND start_after > ${schema}.job_now()`,
+    since: 'AND start_after > $1::timestamptz',
+    any: ''
+  }[due]
 
   return `
     SELECT
@@ -1347,7 +1350,7 @@ export function nextDeferredStartAfter (schema: string, table: string, name: str
         WHERE name = '${name}'
           AND state = '${JOB_STATES.created}'
           AND NOT blocked
-          AND start_after ${due}
+          ${dueFilter}
         ORDER BY start_after ASC
         LIMIT 1
       )
@@ -1358,7 +1361,7 @@ export function nextDeferredStartAfter (schema: string, table: string, name: str
         WHERE name = '${name}'
           AND state = '${JOB_STATES.retry}'
           AND NOT blocked
-          AND start_after ${due}
+          ${dueFilter}
         ORDER BY start_after ASC
         LIMIT 1
       )
