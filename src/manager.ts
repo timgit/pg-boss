@@ -679,8 +679,8 @@ class Manager extends EventEmitter implements types.EventsMixin {
 
     const payload = items.map(item => ({ id: item.id, retry_count: item.retryCount, output: this.mapCompletionDataArg(item.output) }))
     const sql = forceTerminal
-      ? plans.deadLetterJobsByIdWithOutputs(this.config.schema, table)
-      : plans.failJobsByIdWithOutputs(this.config.schema, table)
+      ? plans.deadLetterJobsByIdWithOutputs(this.config.schema, table, this.#deadLettersNotify())
+      : plans.failJobsByIdWithOutputs(this.config.schema, table, this.#deadLettersNotify())
     const result = await this.db.executeSql(sql, [name, JSON.stringify(payload)])
     return this.mapCommandResponse(ids, result)
   }
@@ -2014,6 +2014,13 @@ class Manager extends EventEmitter implements types.EventsMixin {
     return !!queueNotify && !this.config.noListenNotify
   }
 
+  // Whether a failure statement should wake the workers of its dead letter queues. Each job can name
+  // its own dead letter queue, so the statement reads their `notify`. Without a notify-enabled queue
+  // in the cache, the statement leaves that step out and costs no extra planning.
+  #deadLettersNotify (): boolean {
+    return !this.config.noListenNotify && Object.values(this.queues ?? {}).some(queue => queue.notify)
+  }
+
   // Wake every worker on a queue so it fetches now instead of waiting out its poll delay, or
   // bring its deferred wake-up timer forward when the payload carries a relative delay (`name|ms`).
   notifyQueue (payload: string): void {
@@ -3061,7 +3068,7 @@ class Manager extends EventEmitter implements types.EventsMixin {
       if (this.config.noMultiMutationCte) {
         response = await this.failDistributed(name, ids, outputData, table, db, attempts, fifo)
       } else {
-        const sql = plans.failJobsById(this.config.schema, table, attempts, fifo)
+        const sql = plans.failJobsById(this.config.schema, table, attempts, fifo, this.#deadLettersNotify())
         const result = await db.executeSql(sql, attempts ? [name, ids, outputData, plans.attemptPairs(ids, attempts)] : [name, ids, outputData])
         response = this.mapCommandResponse(ids, result)
       }
@@ -3188,7 +3195,7 @@ class Manager extends EventEmitter implements types.EventsMixin {
   // maintenance expiry above. Returns the number of jobs re-inserted.
   private async reinsertFailedJobs (tx: types.IDatabase, table: string, jobs: any[], outputData: any, outputById?: Map<string, any>, forceTerminal = false): Promise<number> {
     const insertSql = plans.insertRetryJob(this.config.schema, table)
-    const dlqSql = plans.insertDeadLetterJob(this.config.schema)
+    const dlqSql = plans.insertDeadLetterJob(this.config.schema, this.#deadLettersNotify())
     let count = 0
 
     for (const job of jobs) {

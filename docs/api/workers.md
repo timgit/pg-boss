@@ -356,6 +356,7 @@ await boss.send('email-welcome', { to: 'new@user.com' })
 
 - A job that is ready to run sends a notification that wakes the queue's workers. A future-dated job (`startAfter`, `sendAfter()`, debouncing) due within 30 seconds sends a notification that carries its delay. Each worker then sets a timer for the time the job comes due.
 - A future-dated job due later than 30 seconds sends no notification. Polling finds it.
+- A job that fails for good sends a notification to its dead letter queue when that queue has `notify` on. The setting of the queue it failed in has no effect on this.
 - `retry()`, `resume()` and `redrive()` send the same notifications for the jobs they put back. `redrive()` sends one to each notify-enabled queue it moved jobs into.
 - Before it sleeps, a worker also looks up the queue's next future-dated job. The lookup finds jobs sent before the worker started, retries waiting out `retryDelay` and jobs whose notification was lost while the listener reconnected. It also finds every job that came due since the worker's last lookup, such as a retry with a `retryDelay` of 0, and the worker fetches again at once. A retry that another process writes while the worker sleeps waits for the next poll, as does a job due after the next backstop poll.
 - Jobs blocked by [flow](./jobs.md) dependencies are picked up by polling once they become eligible.

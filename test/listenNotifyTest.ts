@@ -646,6 +646,108 @@ helper.describeListenNotify('listen/notify requeue', function () {
       }
     })
   }
+
+  it('wakes a notify worker of the dead letter queue for a job that fails for good', async function () {
+    ctx.boss = await helper.start({ ...ctx.bossConfig, useListenNotify: true, noDefault: true })
+    const queue = ctx.schema
+    const deadLetter = `${ctx.schema}_dlq`
+    await ctx.boss.createQueue(deadLetter, { notify: true })
+    await ctx.boss.createQueue(queue, { deadLetter })
+
+    let processed = 0
+    await ctx.boss.work(deadLetter, { notifyPollingIntervalSeconds: 30 }, async () => { processed++ })
+    // Let the worker finish its initial fetch and settle into the 30 second backstop.
+    await delay(500)
+    expect(processed).toBe(0)
+
+    await park(ctx.boss, queue, 'redrive')
+
+    await vi.waitFor(() => expect(processed).toBe(1), { timeout: 5000 })
+  })
+
+  // Each way a job fails for good. Every one of them starts from two active jobs with no retries left.
+  const DEAD_LETTERS: Record<string, (boss: PgBoss, queue: string, ids: string[]) => Promise<unknown>> = {
+    'fail()': (boss, queue, ids) => boss.fail(queue, ids),
+    'an expired job': (boss, queue) => backdate(boss, queue, 'started_on'),
+    'a lost heartbeat': (boss, queue) => backdate(boss, queue, 'heartbeat_on')
+  }
+
+  async function backdate (boss: PgBoss, queue: string, column: 'started_on' | 'heartbeat_on') {
+    await boss.getDb().executeSql(`UPDATE ${ctx.schema}.job SET ${column} = now() - interval '1 hour' WHERE name = $1`, [queue])
+    await boss.supervise(queue)
+  }
+
+  for (const distributed of [false, true]) {
+    const path = distributed ? ' (distributed)' : ''
+
+    for (const [cause, failJobs] of Object.entries(DEAD_LETTERS)) {
+      helper.itPglite(`${cause} sends one NOTIFY to the dead letter queue of a batch${path}`, async function () {
+        ctx.boss = await helper.start({ ...ctx.bossConfig, noDefault: true, __test__distributed: distributed })
+        const queue = ctx.schema
+        const deadLetter = `${ctx.schema}_dlq`
+        await ctx.boss.createQueue(deadLetter, { notify: true })
+        await ctx.boss.createQueue(queue, { deadLetter, retryLimit: 0, heartbeatSeconds: 60 })
+        await ctx.boss.insert(queue, [{}, {}])
+        const jobs = await ctx.boss.fetch(queue, { batchSize: 2 })
+        expect(jobs).toHaveLength(2)
+
+        const listener = await helper.rawListener(ctx.schema)
+
+        try {
+          await failJobs(ctx.boss, queue, jobs.map(job => job.id))
+          expect(await ctx.boss.findJobs(deadLetter)).toHaveLength(2)
+          await delay(500)
+          expect(listener.received).toEqual([deadLetter])
+        } finally {
+          await listener.close()
+        }
+      })
+    }
+
+    for (const status of ['failed', 'deadletter'] as const) {
+      helper.itPglite(`a ${status} result sends a NOTIFY to the dead letter queue${path}`, async function () {
+        ctx.boss = await helper.start({ ...ctx.bossConfig, noDefault: true, __test__distributed: distributed })
+        const queue = ctx.schema
+        const deadLetter = `${ctx.schema}_dlq`
+        await ctx.boss.createQueue(deadLetter, { notify: true })
+        await ctx.boss.createQueue(queue, { deadLetter, retryLimit: status === 'failed' ? 0 : 2 })
+        await ctx.boss.send(queue)
+
+        const listener = await helper.rawListener(ctx.schema)
+
+        try {
+          await ctx.boss.work(queue, { perJobResults: true }, async jobs => jobs.map(job => ({ id: job.id, status })))
+          await vi.waitFor(() => expect(listener.received).toEqual([deadLetter]), { timeout: 5000 })
+        } finally {
+          await listener.close()
+        }
+      })
+    }
+
+    helper.itPglite(`fail() sends no NOTIFY for a job with retries left, or to a dead letter queue without notify${path}`, async function () {
+      ctx.boss = await helper.start({ ...ctx.bossConfig, noDefault: true, __test__distributed: distributed })
+      const queue = ctx.schema
+      const [plain, loud] = ['plain', 'loud'].map(name => `${ctx.schema}_${name}`)
+      await ctx.boss.createQueue(plain)
+      await ctx.boss.createQueue(loud, { notify: true })
+      await ctx.boss.createQueue(queue)
+
+      const listener = await helper.rawListener(ctx.schema)
+
+      try {
+        const retried = await ctx.boss.send(queue, {}, { retryLimit: 1, deadLetter: loud })
+        const quiet = await ctx.boss.send(queue, {}, { retryLimit: 0, deadLetter: plain })
+        await ctx.boss.fetch(queue, { batchSize: 2 })
+        expect((await ctx.boss.fail(queue, [retried!, quiet!])).affected).toBe(2)
+        expect(await ctx.boss.findJobs(plain)).toHaveLength(1)
+        expect(await ctx.boss.findJobs(loud)).toHaveLength(0)
+        await delay(500)
+        expect(listener.received).toEqual([])
+      } finally {
+        await listener.close()
+      }
+    })
+  }
 })
 
 helper.describeListenNotify('listen/notify deferred wake-up', function () {
