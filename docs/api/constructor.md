@@ -150,13 +150,13 @@ This option holds one dedicated database connection open for listening. It needs
 
 Int, defaults to 10000
 
-Interval between heartbeat checks on the dedicated LISTEN/NOTIFY connection. Lower values detect a silently dropped connection sooner, but run more heartbeat queries.
+Interval between heartbeat checks on the dedicated LISTEN/NOTIFY connection. Lower values detect a silently dropped connection sooner, but run more heartbeat queries. Must be from 1 to 2147483647.
 
 ### `notifyHeartbeatTimeoutMs`
 
 Int, defaults to 5000
 
-Timeout for each LISTEN/NOTIFY heartbeat query. If a heartbeat doesn't complete within this window, pg-boss tears down the listener and reconnects it. Raise this on a loaded database where the default is too short.
+Timeout for each LISTEN/NOTIFY heartbeat query. If a heartbeat doesn't complete within this window, pg-boss tears down the listener and reconnects it. Raise this on a loaded database where the default is too short. Must be from 1 to 2147483647.
 
 ### `notifyKeepAliveInitialDelayMs`
 

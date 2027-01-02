@@ -233,6 +233,26 @@ describe('config', function () {
     })
   })
 
+  describe('listener heartbeat', function () {
+    const config = { connectionString: 'postgres://localhost/db' }
+    const MAX_DELAY_MS = 2147483647
+
+    for (const option of ['notifyHeartbeatIntervalMs', 'notifyHeartbeatTimeoutMs']) {
+      for (const value of [0, -5, NaN, 'abc', Infinity, MAX_DELAY_MS + 1]) {
+        it(`rejects ${option}: ${value}`, function () {
+          expect(() => Attorney.getConfig({ ...config, [option]: value }))
+            .toThrow(`${option} must be between 1 and ${MAX_DELAY_MS} milliseconds`)
+        })
+      }
+
+      it(`accepts ${option} at both limits and when it is not set`, function () {
+        for (const value of [1, MAX_DELAY_MS, undefined]) {
+          expect(() => Attorney.getConfig({ ...config, [option]: value })).not.toThrow()
+        }
+      })
+    }
+  })
+
   it('should allow a 50 character custom schema name', async function () {
     const config = ctx.bossConfig
 

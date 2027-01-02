@@ -7,7 +7,8 @@ const POLICY = {
   MAX_EXPIRATION_HOURS: 24,
   MAX_JOB_EXPIRATION_DAYS: 14,
   MIN_POLLING_INTERVAL_MS: 500,
-  MAX_RETENTION_DAYS: 365
+  MAX_RETENTION_DAYS: 365,
+  MAX_TIMER_DELAY_MS: 2 ** 31 - 1
 }
 
 // The internal compatibility flags a backend can toggle. A backend sets only the flags that differ
@@ -541,6 +542,7 @@ function getConfig (value: string | types.ConstructorOptions): types.ResolvedCon
   applyInstanceConfig(config)
   validateWarningConfig(config)
   validateOpenTelemetryConfig(config)
+  validateListenConfig(config)
 
   return config as types.ResolvedConstructorOptions
 }
@@ -598,6 +600,15 @@ function validateOpenTelemetryConfig (config: any) {
 
   assert(otel.propagator === undefined || (typeof otel.propagator?.inject === 'function' && typeof otel.propagator?.extract === 'function'),
     'configuration assert: openTelemetry.propagator must implement inject() and extract()')
+}
+
+// Node.js runs a timer after 1ms when its delay is outside this range. The listener would then send
+// heartbeat queries back to back, or time out every heartbeat that takes longer than 1ms.
+function validateListenConfig (config: any) {
+  for (const key of ['notifyHeartbeatIntervalMs', 'notifyHeartbeatTimeoutMs']) {
+    assert(config[key] == null || (config[key] >= 1 && config[key] <= POLICY.MAX_TIMER_DELAY_MS),
+      `configuration assert: ${key} must be between 1 and ${POLICY.MAX_TIMER_DELAY_MS} milliseconds`)
+  }
 }
 
 function validateWarningConfig (config: any) {
