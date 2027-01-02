@@ -522,13 +522,13 @@ class Boss extends EventEmitter implements types.EventsMixin {
 
       await this.#repeatWhileFull(limit, () => this.#config.noMultiMutationCte
         ? this.#manager.failJobsByTimeoutDistributed(table, queues, limit)
-        : this.#expiryBatch(plans.failJobsByTimeout(this.#config.schema, table, queues, this.#config.noAdvisoryLocks, limit)))
+        : this.#expiryBatch(plans.failJobsByTimeout(this.#config.schema, table, queues, this.#config.noAdvisoryLocks, limit, !this.#config.noListenNotify)))
 
       if (this.#stopping) return
 
       await this.#repeatWhileFull(limit, () => this.#config.noMultiMutationCte
         ? this.#manager.failJobsByHeartbeatDistributed(table, queues, limit)
-        : this.#expiryBatch(plans.failJobsByHeartbeat(this.#config.schema, table, queues, this.#config.noAdvisoryLocks, limit)))
+        : this.#expiryBatch(plans.failJobsByHeartbeat(this.#config.schema, table, queues, this.#config.noAdvisoryLocks, limit, !this.#config.noListenNotify)))
     }
   }
 

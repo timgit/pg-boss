@@ -3914,11 +3914,11 @@ function notifyRequeued (schema: string, { from, name }: { from: string, name: s
       HAVING ${notifyDue(schema, 'start_after')}`
 }
 
-// One NOTIFY for each notify-enabled queue that a redrive put jobs in. `from` is the caller's CTE of
-// those jobs, with their queue in a name column. A redrive can fan out to many queues. Their `notify`
-// is read from the queue table, as their other settings are. A redriven job can always run at once,
-// and its payload is the bare queue name.
-function notifyRedriven (schema: string, { from }: { from: string }): string {
+// One NOTIFY for each notify-enabled queue that a redrive or a dead letter copy put jobs in. `from` is
+// the caller's CTE of those jobs, with their queue in a name column. One statement can fan out to many
+// queues. Their `notify` is read from the queue table, as their other settings are. These jobs can
+// always run at once, and the payload is the bare queue name.
+function notifyQueues (schema: string, { from }: { from: string }): string {
   return `
       SELECT pg_notify(${notifyChannelSql(schema)}, q.name)
       FROM ${schema}.queue q
@@ -4127,11 +4127,11 @@ function keyStrictFifoFailable (schema: string, table: string): string {
 }
 
 // `fifo` is whether the queue is key_strict_fifo. Other queues don't plan the guard on every call.
-export function failJobsById (schema: string, table: string, attempts?: Attempts, fifo?: boolean) {
+export function failJobsById (schema: string, table: string, attempts?: Attempts, fifo?: boolean, notify = false) {
   const where = `name = $1 AND id = ANY($2::uuid[]) AND state < '${JOB_STATES.completed}' ${fifo ? `AND ${keyStrictFifoFailable(schema, table)}` : ''} ${attempts ? attemptFence(4, attempts) : ''}`
   const output = '$3::jsonb'
 
-  return failJobs(schema, table, where, output)
+  return failJobs(schema, table, where, output, notify)
 }
 
 export const EXPIRY_BATCH_SIZE = 1000
@@ -4149,16 +4149,16 @@ function heartbeatLost (schema: string, queues: string[]) {
             AND name = ANY(${serializeArrayParam(queues)})`
 }
 
-export function failJobsByTimeout (schema: string, table: string, queues: string[], noAdvisoryLocks?: boolean, limit = EXPIRY_BATCH_SIZE): string {
+export function failJobsByTimeout (schema: string, table: string, queues: string[], noAdvisoryLocks?: boolean, limit = EXPIRY_BATCH_SIZE, notify = false): string {
   const output = '\'{ "value": { "message": "job timed out" } }\'::jsonb'
 
-  return locked(schema, expireJobs(schema, table, timedOut(schema, queues), output, limit), table + 'failJobsByTimeout', noAdvisoryLocks)
+  return locked(schema, expireJobs(schema, table, timedOut(schema, queues), output, limit, notify), table + 'failJobsByTimeout', noAdvisoryLocks)
 }
 
-export function failJobsByHeartbeat (schema: string, table: string, queues: string[], noAdvisoryLocks?: boolean, limit = EXPIRY_BATCH_SIZE): string {
+export function failJobsByHeartbeat (schema: string, table: string, queues: string[], noAdvisoryLocks?: boolean, limit = EXPIRY_BATCH_SIZE, notify = false): string {
   const output = '\'{ "value": { "message": "job heartbeat timeout" } }\'::jsonb'
 
-  return locked(schema, expireJobs(schema, table, heartbeatLost(schema, queues), output, limit), table + 'failJobsByHeartbeat', noAdvisoryLocks)
+  return locked(schema, expireJobs(schema, table, heartbeatLost(schema, queues), output, limit, notify), table + 'failJobsByHeartbeat', noAdvisoryLocks)
 }
 
 // One batch of a supervisor expiry sweep: fails at most `limit` of the jobs `predicate` matches.
@@ -4169,13 +4169,13 @@ export function failJobsByHeartbeat (schema: string, table: string, queues: stri
 //
 // The predicate is repeated on the DELETE so that a job a worker settled after it was picked is
 // left alone, as before. "expiryPicked" is told apart from the advisory lock's row by its name.
-function expireJobs (schema: string, table: string, predicate: string, output: string, limit: number) {
+function expireJobs (schema: string, table: string, predicate: string, output: string, limit: number, notify: boolean) {
   return `
     WITH picked AS (
       SELECT id FROM ${schema}.${table} WHERE ${predicate} LIMIT ${limit}
     ),
-    ${failJobsBody(schema, table, `${predicate} AND id IN (SELECT id FROM picked)`, output)}
-    SELECT (SELECT count(*) FROM picked)::int AS "expiryPicked"
+    ${failJobsBody(schema, table, `${predicate} AND id IN (SELECT id FROM picked)`, output, { notify })}
+    SELECT (SELECT count(*) FROM picked)::int AS "expiryPicked"${notify ? ' WHERE (SELECT count(*) FROM notified) >= 0' : ''}
   `
 }
 
@@ -4194,10 +4194,10 @@ export function touchJobs (schema: string, table: string, attempts?: Attempts) {
   `
 }
 
-function failJobs (schema: string, table: string, where: string, output: string) {
+function failJobs (schema: string, table: string, where: string, output: string, notify: boolean) {
   return `
-    WITH ${failJobsBody(schema, table, where, output)}
-    ${settledCountAndIds()}
+    WITH ${failJobsBody(schema, table, where, output, { notify })}
+    ${settledCountAndIds(notify)}
   `
 }
 
@@ -4205,8 +4205,9 @@ function failJobs (schema: string, table: string, where: string, output: string)
 // what callers report as `affected`; the ids are what tells a transactional handler's own settle
 // apart from a claim that went away, since a short count alone cannot say which of its jobs landed.
 // Aggregated from the same `results` CTE the count comes from, so it costs no extra round trip.
-function settledCountAndIds () {
-  return "SELECT COUNT(*), COALESCE(array_agg(id), '{}'::uuid[]) AS ids FROM results"
+// With `notify`, the WHERE references the `notified` CTE, which makes Postgres evaluate it.
+function settledCountAndIds (notify = false) {
+  return `SELECT COUNT(*), COALESCE(array_agg(id), '{}'::uuid[]) AS ids FROM results${notify ? ' WHERE (SELECT count(*) FROM notified) >= 0' : ''}`
 }
 
 // A job's retention window, keep_until - start_after, as a number of seconds. Every statement that
@@ -4238,7 +4239,10 @@ function retentionWindow (keepUntil: string, startAfter: string): string {
 // The dead letter copy takes the dead letter queue's policy (see deadLetterPolicy). Under a policy
 // that limits queued jobs, a copy that collides with one already there is not inserted, as send()
 // into that queue would not insert it.
-function failJobsBody (schema: string, table: string, where: string, output: string, forceTerminal = false) {
+//
+// When `notify` is set, a `notified` CTE wakes the workers of the dead letter queues (see
+// notifyQueues), and the caller's trailing SELECT has to reference it.
+function failJobsBody (schema: string, table: string, where: string, output: string, { forceTerminal = false, notify = false }: { forceTerminal?: boolean, notify?: boolean } = {}) {
   const state = forceTerminal
     ? `'${JOB_STATES.failed}'::${schema}.job_state`
     : `CASE
@@ -4464,10 +4468,11 @@ function failJobsBody (schema: string, table: string, where: string, output: str
         JOIN ${schema}.queue q ON q.name = r.dead_letter
       WHERE state = '${JOB_STATES.failed}'
       ON CONFLICT DO NOTHING
-    )`
+      RETURNING name
+    )${notify ? `, notified AS (${notifyQueues(schema, { from: 'dlq_jobs' })})` : ''}`
 }
 
-export function failJobsByIdWithOutputs (schema: string, table: string) {
+export function failJobsByIdWithOutputs (schema: string, table: string, notify = false) {
   // Output is supplied per job via a JSON recordset ($2). `where` and the output expression both
   // reference the output_map CTE so each re-inserted job keeps its own output. Constant number of
   // statements regardless of batch size.
@@ -4478,14 +4483,14 @@ export function failJobsByIdWithOutputs (schema: string, table: string) {
     WITH output_map AS (
       SELECT * FROM json_to_recordset($2::text::json) AS x (id uuid, retry_count int, output jsonb)
     ),
-    ${failJobsBody(schema, table, where, output)}
-    ${settledCountAndIds()}
+    ${failJobsBody(schema, table, where, output, { notify })}
+    ${settledCountAndIds(notify)}
   `
 }
 
 // Like failJobsByIdWithOutputs, but fails every job terminally (forceTerminal) so it routes straight
 // to the dead letter queue, bypassing remaining retries. Backs the perJobResults `deadletter` status.
-export function deadLetterJobsByIdWithOutputs (schema: string, table: string) {
+export function deadLetterJobsByIdWithOutputs (schema: string, table: string, notify = false) {
   const where = `name = $1 AND (id, retry_count) IN (SELECT id, retry_count FROM output_map) AND state = '${JOB_STATES.active}'`
   const output = '(SELECT om.output FROM output_map om WHERE om.id = deleted_jobs.id)'
 
@@ -4493,8 +4498,8 @@ export function deadLetterJobsByIdWithOutputs (schema: string, table: string) {
     WITH output_map AS (
       SELECT * FROM json_to_recordset($2::text::json) AS x (id uuid, retry_count int, output jsonb)
     ),
-    ${failJobsBody(schema, table, where, output, true)}
-    ${settledCountAndIds()}
+    ${failJobsBody(schema, table, where, output, { forceTerminal: true, notify })}
+    ${settledCountAndIds(notify)}
   `
 }
 
@@ -4779,8 +4784,10 @@ function deadLetterPolicy (singletonKey: string): string {
       END`
 }
 
-export function insertDeadLetterJob (schema: string): string {
-  return `
+// When `notify` is set, the dead letter queue's workers are woken (see notifyQueues). Postgres sends
+// one NOTIFY for the equal payloads of a transaction.
+export function insertDeadLetterJob (schema: string, notify = false): string {
+  const insert = `
     INSERT INTO ${schema}.job (name, data, priority, retry_limit, retry_backoff, retry_delay, start_after, created_on, keep_until, deletion_seconds,
       expire_seconds, singleton_key, group_id, group_tier, heartbeat_seconds, policy, dead_letter, retry_delay_max,
       source_name, source_id, source_created_on, source_retry_count, source_output, source_root_id, trace_context)
@@ -4789,6 +4796,17 @@ export function insertDeadLetterJob (schema: string): string {
       $4, $5, $6, $7, $3::text::jsonb, COALESCE($12::uuid, $5::uuid), $13::text::jsonb
     FROM ${schema}.queue q WHERE q.name = $1
     ON CONFLICT DO NOTHING
+  `
+
+  if (!notify) return insert
+
+  return `
+    WITH ins AS (
+      ${insert}
+      RETURNING name
+    ),
+    notified AS (${notifyQueues(schema, { from: 'ins' })})
+    SELECT count(*) FROM notified
   `
 }
 
@@ -4899,7 +4917,7 @@ function redriveConflictSet (schema: string): string {
 // within one statement. `candidates` is referenced more than once and is FOR UPDATE, so it is
 // materialized, and each row keeps the one id it was given.
 //
-// When `notify` is set, the workers of the destination queues are woken (see notifyRedriven).
+// When `notify` is set, the workers of the destination queues are woken (see notifyQueues).
 export function redriveJobs (schema: string, table: string, notify = false): string {
   return `
     WITH candidates AS (
@@ -4950,7 +4968,7 @@ export function redriveJobs (schema: string, table: string, notify = false): str
         AND NOT s.inserted
         AND q.name = COALESCE($2, j.source_name)
         AND ${redriveConflictFailable(schema, table, 'm.name = $1 AND m.id IN (SELECT id FROM settled WHERE NOT inserted)')}
-    )${notify ? `, notified AS (${notifyRedriven(schema, { from: 'ins' })})` : ''}
+    )${notify ? `, notified AS (${notifyQueues(schema, { from: 'ins' })})` : ''}
     SELECT count(*)::int AS moved FROM ins
     ${notify ? 'WHERE (SELECT count(*) FROM notified) >= 0' : ''}
   `
@@ -5002,7 +5020,7 @@ export function insertRedrivenJobs (schema: string, table: string, notify = fals
     WITH ins AS (
       ${insert}
     ),
-    notified AS (${notifyRedriven(schema, { from: 'ins' })})
+    notified AS (${notifyQueues(schema, { from: 'ins' })})
     SELECT id FROM ins WHERE (SELECT count(*) FROM notified) >= 0
   `
 }
